@@ -1,0 +1,6 @@
+/target
+.DS_Store
+node_modules/
+dist/
+release/
+test/screenshots/

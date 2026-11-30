@@ -1,0 +1,522 @@
+//! Streamed replies replayed from a local fake, for every protocol: text,
+//! reasoning, tool calls, broken streams and errors.
+
+mod support;
+
+use iris::event::Event;
+use iris::message::{BlockBody, Entry, Protocol, UserKind};
+use serde_json::{Value, json};
+use support::harness::{Harness, conversation};
+use support::script::{Fault, Point, call, reply, status, text, thinking};
+
+fn retries(harness: &Harness) -> usize {
+    harness.count(|e| matches!(e, Event::Retry { .. }))
+}
+
+fn streamed_text(harness: &Harness) -> String {
+    harness
+        .seen
+        .iter()
+        .filter_map(|e| match e {
+            Event::TextDelta { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn replies(harness: &Harness) -> Vec<iris::message::Assistant> {
+    harness
+        .history()
+        .into_iter()
+        .filter_map(|e| match e {
+            Entry::Assistant(a) => Some(a),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn text_reasoning_and_tool_calls_round_trip() {
+    for protocol in Protocol::ALL {
+        println!("{}", protocol.name());
+        let mut harness = Harness::new(protocol).await;
+        std::fs::write(harness.project.join("a.txt"), "alpha content\n").unwrap();
+        harness.server.push(reply(vec![
+            thinking("I should look at the file"),
+            text("I will read it. 中文 ✓"),
+            call("read_file", json!({"path": "a.txt"})),
+            call(
+                "exec_command",
+                json!({"command": "cat a.txt; echo from-shell"}),
+            ),
+        ]));
+        harness.server.push(reply(vec![text("All done.")]));
+        harness.run("look at a.txt").await;
+        harness.assert_clean();
+
+        let thought: String = harness
+            .seen
+            .iter()
+            .filter_map(|e| match e {
+                Event::ThinkingDelta { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(thought, "I should look at the file");
+        assert_eq!(streamed_text(&harness), "I will read it. 中文 ✓All done.");
+
+        let first = &replies(&harness)[0];
+        let kinds: Vec<&str> = first
+            .blocks
+            .iter()
+            .filter_map(|b| match &b.body {
+                BlockBody::Text { text } if !text.is_empty() => Some("text"),
+                BlockBody::Thinking { text } if !text.is_empty() => Some("thinking"),
+                BlockBody::ToolCall(_) => Some("call"),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(kinds, ["thinking", "text", "call", "call"]);
+
+        let results = harness.tool_results();
+        assert!(results[0].1.contains("alpha content") && !results[0].2);
+        assert!(results[1].1.contains("from-shell") && results[1].1.contains("Exit code: 0"));
+
+        // What must be sent back unchanged is in the second request.
+        let second = harness.server.bodies()[1].to_string();
+        match protocol {
+            Protocol::Anthropic => assert!(second.contains("sig-1-0")),
+            Protocol::OpenaiResponses => {
+                assert!(second.contains("enc-1-0") && second.contains("\"phase\":\"commentary\""))
+            }
+            Protocol::OpenaiChat => assert!(second.contains("\"reasoning_content\":\"I should")),
+            Protocol::Gemini => assert!(second.contains("sig-1-0") && second.contains("sig-1-2")),
+        }
+
+        let request = &harness.server.requests()[0];
+        let (name, value) = match protocol {
+            Protocol::Anthropic => ("x-api-key", "test-key"),
+            Protocol::Gemini => ("x-goog-api-key", "test-key"),
+            _ => ("authorization", "Bearer test-key"),
+        };
+        assert_eq!(request.headers.get(name).map(String::as_str), Some(value));
+        assert!(!request.path.contains("test-key"));
+    }
+}
+
+#[tokio::test]
+async fn a_drop_before_anything_finished_is_retried() {
+    for protocol in Protocol::ALL {
+        for point in [Point::FirstByte, Point::Thinking, Point::Text] {
+            let mut harness = Harness::new(protocol).await;
+            harness.server.push(
+                reply(vec![thinking("first try"), text("broken off")]).at(point, Fault::Close),
+            );
+            harness.server.push(reply(vec![text("whole answer")]));
+            harness.run("go").await;
+            harness.assert_clean();
+            assert_eq!(retries(&harness), 1, "{} {point:?}", protocol.name());
+            let bodies = harness.server.bodies();
+            assert_eq!(bodies[0], bodies[1], "the retry sends the same request");
+            assert_eq!(replies(&harness).len(), 1);
+            assert_eq!(replies(&harness)[0].text(), "whole answer");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_drop_after_a_finished_call_runs_it_once_and_goes_on() {
+    for protocol in Protocol::ALL {
+        println!("{}", protocol.name());
+        let mut harness = Harness::new(protocol).await;
+        harness.server.push(
+            reply(vec![
+                text("running"),
+                call("exec_command", json!({"command": "echo once >> log.txt"})),
+                // On Chat Completions the first call is complete once this starts.
+                call("read_file", json!({"path": "log.txt"})),
+            ])
+            .at(Point::End, Fault::Close),
+        );
+        harness.server.push(reply(vec![text("finished")]));
+        harness.run("go").await;
+        harness.assert_clean();
+        assert_eq!(retries(&harness), 0, "the request must not be sent again");
+        assert_eq!(
+            std::fs::read_to_string(harness.project.join("log.txt")).unwrap(),
+            "once\n"
+        );
+        assert!(
+            harness
+                .seen
+                .iter()
+                .any(|e| matches!(e, Event::Notice { text } if text.contains("incomplete")))
+        );
+        assert!(replies(&harness)[0].interrupted);
+    }
+}
+
+#[tokio::test]
+async fn a_drop_after_finished_text_ends_the_turn() {
+    let mut harness = Harness::new(Protocol::Anthropic).await;
+    harness
+        .server
+        .push(reply(vec![text("a finished block")]).at(Point::End, Fault::Close));
+    harness.run("go").await;
+    harness.assert_clean();
+    assert_eq!(harness.server.requests().len(), 1);
+    assert_eq!(replies(&harness)[0].text(), "a finished block");
+}
+
+#[tokio::test]
+async fn errors_inside_a_stream() {
+    for protocol in Protocol::ALL {
+        let (temporary, permanent) = match protocol {
+            Protocol::Anthropic => ("overloaded_error", "invalid_request_error"),
+            Protocol::Gemini => ("UNAVAILABLE", "INVALID_ARGUMENT"),
+            _ => ("server_error", "invalid_request_error"),
+        };
+        let broken = |code: &str| {
+            reply(vec![thinking("hmm"), text("half")]).at(
+                Point::Text,
+                Fault::Error {
+                    code: code.into(),
+                    message: "something happened".into(),
+                },
+            )
+        };
+        let mut harness = Harness::new(protocol).await;
+        harness.server.push(broken(temporary));
+        harness.server.push(reply(vec![text("recovered")]));
+        harness.run("go").await;
+        harness.assert_clean();
+        assert_eq!(retries(&harness), 1);
+
+        let mut harness = Harness::new(protocol).await;
+        harness.server.push(broken(permanent));
+        harness.run("go").await;
+        assert_eq!(harness.server.requests().len(), 1, "{}", protocol.name());
+        assert!(harness.errors()[0].contains("something happened"));
+        // The conversation goes on afterwards.
+        harness.server.push(reply(vec![text("fine now")]));
+        harness.seen.clear();
+        harness.run("again").await;
+        harness.assert_clean();
+    }
+}
+
+#[tokio::test]
+async fn http_errors() {
+    for protocol in Protocol::ALL {
+        for (step, retried) in [
+            (status(500, &[], "boom"), true),
+            (status(529, &[], "overloaded_error"), true),
+            (
+                status(429, &[("retry-after-ms", "5")], "rate_limit_error"),
+                true,
+            ),
+            (status(400, &[], "invalid_request_error: bad"), false),
+            (status(401, &[], "authentication_error"), false),
+            (status(429, &[], "insufficient_quota"), false),
+            (status(503, &[("x-should-retry", "false")], "no"), false),
+        ] {
+            let mut harness = Harness::new(protocol).await;
+            harness.server.push(step);
+            if retried {
+                harness.server.push(reply(vec![text("ok")]));
+            }
+            harness.run("go").await;
+            assert_eq!(retries(&harness), usize::from(retried));
+            assert_eq!(harness.errors().len(), usize::from(!retried));
+            assert_eq!(harness.server.unused(), 0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn retries_run_out() {
+    let mut harness = Harness::new(Protocol::OpenaiChat).await;
+    for _ in 0..4 {
+        harness.server.push(status(500, &[], "still broken"));
+    }
+    harness.run("go").await;
+    assert_eq!(retries(&harness), 3);
+    assert!(harness.errors()[0].contains("gave up after 3 retries"));
+    assert_eq!(harness.server.requests().len(), 4);
+}
+
+#[tokio::test]
+async fn a_stalled_stream_is_dropped_and_retried() {
+    for protocol in Protocol::ALL {
+        let mut harness = Harness::with(protocol, |_, limits| limits.idle_timeout_ms = 400).await;
+        harness
+            .server
+            .push(reply(vec![text("never finishes")]).pause_at(Point::Text));
+        harness.server.push(reply(vec![text("ok")]));
+        harness.run("go").await;
+        harness.assert_clean();
+        assert_eq!(retries(&harness), 1);
+        harness.server.wait_hung_up(1).await;
+    }
+}
+
+#[tokio::test]
+async fn an_empty_reply_is_an_error() {
+    for protocol in Protocol::ALL {
+        let mut harness = Harness::new(protocol).await;
+        harness.server.push(reply(vec![]));
+        harness.server.push(reply(vec![thinking("only thought")]));
+        harness.server.push(reply(vec![text("something")]));
+        harness.run("go").await;
+        harness.assert_clean();
+        assert_eq!(retries(&harness), 2, "{}", protocol.name());
+        assert_eq!(replies(&harness).len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_call_cut_off_by_the_output_limit_does_not_run() {
+    // Gemini sends calls whole, so it cannot cut one in half.
+    for protocol in [
+        Protocol::Anthropic,
+        Protocol::OpenaiResponses,
+        Protocol::OpenaiChat,
+    ] {
+        let mut harness = Harness::new(protocol).await;
+        harness.server.push(
+            reply(vec![
+                text("writing"),
+                call("exec_command", json!({"command": "touch should-not-exist"})),
+            ])
+            .truncated(),
+        );
+        harness.server.push(reply(vec![text("smaller steps")]));
+        harness.run("go").await;
+        harness.assert_clean();
+        assert!(!harness.project.join("should-not-exist").exists());
+        assert!(harness.tool_results().is_empty(), "{}", protocol.name());
+        assert!(
+            harness
+                .last_body()
+                .to_string()
+                .contains("cut off by the output limit")
+        );
+    }
+}
+
+#[tokio::test]
+async fn pause_turn_sends_the_reply_back_without_a_new_message() {
+    let mut harness = Harness::new(Protocol::Anthropic).await;
+    harness
+        .server
+        .push(reply(vec![thinking("searching"), text("one moment")]).paused_turn());
+    harness.server.push(reply(vec![text("here it is")]));
+    harness.run("go").await;
+    harness.assert_clean();
+    let messages = conversation(&harness.server.bodies()[1]);
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[1]["role"], "assistant");
+}
+
+fn has_summary(harness: &Harness) -> bool {
+    harness.history().iter().any(|e| {
+        matches!(
+            e,
+            Entry::User {
+                kind: UserKind::Summary,
+                ..
+            }
+        )
+    })
+}
+
+#[tokio::test]
+async fn a_full_context_is_compacted_in_the_middle_of_a_task() {
+    for protocol in Protocol::ALL {
+        println!("{}", protocol.name());
+        let mut harness = Harness::new(protocol).await;
+        harness.server.push(
+            reply(vec![
+                thinking("work"),
+                call("exec_command", json!({"command": "echo step-one-output"})),
+            ])
+            .using(98_000),
+        );
+        harness
+            .server
+            .push(reply(vec![text("SUMMARY: ran step one")]));
+        harness.server.push(reply(vec![text("task finished")]));
+        harness.run("do the two steps").await;
+        harness.assert_clean();
+        let bodies = harness.server.bodies();
+        // The summary request still carries the tool result.
+        assert!(bodies[1].to_string().contains("step-one-output"));
+        let after = bodies[2].to_string();
+        assert!(after.contains("SUMMARY: ran step one"));
+        assert!(
+            after.contains("do the two steps"),
+            "the user's words are kept"
+        );
+        assert!(after.contains("Continue the task"));
+        assert!(!after.contains("step-one-output") && !after.contains("sig-1-0"));
+        assert!(has_summary(&harness));
+    }
+}
+
+#[tokio::test]
+async fn context_overflow_errors() {
+    for protocol in Protocol::ALL {
+        // Too long: compact, then go on.
+        let mut harness = Harness::new(protocol).await;
+        harness.server.push(reply(vec![text("first")]));
+        harness.run("one").await;
+        harness
+            .server
+            .push(status(400, &[], "prompt is too long: 210000 > 200000"));
+        harness.server.push(reply(vec![text("SUMMARY")]));
+        harness.server.push(reply(vec![text("second")]));
+        harness.run("two").await;
+        harness.assert_clean();
+        assert!(has_summary(&harness));
+
+        // Too long even to summarize: fall back to a plain transcript.
+        let mut harness = Harness::new(protocol).await;
+        harness.server.push(reply(vec![text("first")]));
+        harness.run("one").await;
+        harness.server.push(status(400, &[], "prompt is too long"));
+        harness.server.push(status(400, &[], "prompt is too long"));
+        harness.server.push(reply(vec![text("SUMMARY")]));
+        harness.server.push(reply(vec![text("second")]));
+        harness.run("two").await;
+        harness.assert_clean();
+        let bodies = harness.server.bodies();
+        assert!(bodies[3].to_string().contains("# The conversation"));
+    }
+}
+
+#[tokio::test]
+async fn the_output_limit_is_lowered_before_compacting() {
+    let mut harness = Harness::new(Protocol::Anthropic).await;
+    harness.server.push(status(
+        400,
+        &[],
+        "input length and `max_tokens` exceed context limit",
+    ));
+    harness.server.push(reply(vec![text("fits now")]));
+    harness.run("go").await;
+    harness.assert_clean();
+    let bodies = harness.server.bodies();
+    assert_eq!(bodies[0]["max_tokens"], 4000);
+    assert_eq!(bodies[1]["max_tokens"], 2000);
+    assert_eq!(conversation(&bodies[0]), conversation(&bodies[1]));
+}
+
+#[tokio::test]
+async fn manual_compaction_and_its_failures() {
+    for protocol in Protocol::ALL {
+        let mut harness = Harness::new(protocol).await;
+        harness.server.push(reply(vec![text("answer")]));
+        harness.run("question").await;
+        let before = harness.history();
+
+        for bad in [
+            reply(vec![call("exec_command", json!({"command": "touch nope"}))]),
+            reply(vec![thinking("no text")]),
+            reply(vec![text("half a summary")]).truncated(),
+        ] {
+            harness.server.push(bad);
+            harness.start_compaction();
+            harness.idle().await;
+            assert_eq!(
+                harness.history(),
+                before,
+                "a failed summary changes nothing"
+            );
+        }
+        assert!(!harness.project.join("nope").exists());
+
+        harness.server.push(reply(vec![text("SUMMARY")]));
+        harness.start_compaction();
+        harness.idle().await;
+        assert_eq!(harness.history().len(), 1);
+        harness.server.push(reply(vec![text("next answer")]));
+        harness.run("next question").await;
+        harness.assert_clean();
+    }
+}
+
+#[tokio::test]
+async fn parallel_calls_keep_their_order() {
+    for protocol in Protocol::ALL {
+        let mut harness = Harness::new(protocol).await;
+        std::fs::write(harness.project.join("one"), "ONE").unwrap();
+        std::fs::write(harness.project.join("two"), "TWO").unwrap();
+        harness.server.push(reply(vec![
+            call(
+                "exec_command",
+                json!({"command": "sleep 0.4; echo slow >> order"}),
+            ),
+            call("exec_command", json!({"command": "echo fast >> order"})),
+            call("read_file", json!({"path": "one"})),
+            call("read_file", json!({"path": "two"})),
+            call("no_such_tool", json!({})),
+        ]));
+        harness.server.push(reply(vec![text("done")]));
+        harness.run("go").await;
+        harness.assert_clean();
+        assert_eq!(
+            std::fs::read_to_string(harness.project.join("order")).unwrap(),
+            "slow\nfast\n",
+            "commands run one after another"
+        );
+        let results = harness.tool_results();
+        assert!(results[2].1.contains("ONE") && results[3].1.contains("TWO"));
+        assert!(results[4].2 && results[4].1.contains("no tool named"));
+    }
+}
+
+#[tokio::test]
+async fn switching_protocols_keeps_the_conversation() {
+    use iris::config::Provider;
+    use iris::provider::{RequestContext, build_request};
+    use support::harness::provider;
+    use support::rules::check;
+
+    // A history written on one protocol must be acceptable to the others.
+    for from in Protocol::ALL {
+        let mut harness = Harness::new(from).await;
+        harness.server.push(reply(vec![
+            thinking("private reasoning"),
+            text("running"),
+            call("exec_command", json!({"command": "echo hi"})),
+        ]));
+        harness.server.push(reply(vec![text("done")]));
+        harness.run("go").await;
+        let mut history = harness.history();
+        history.push(Entry::User {
+            text: "and now elsewhere".into(),
+            kind: UserKind::Input,
+            batch: 99,
+            images: Vec::new(),
+        });
+        for to in Protocol::ALL.into_iter().filter(|p| *p != from) {
+            let target: Provider = provider(to, "http://localhost:1");
+            let request = build_request(
+                &target,
+                None,
+                &RequestContext {
+                    system: "S",
+                    tools: &[],
+                    history: &history,
+                    session_id: "s",
+                    max_output_tokens: 100,
+                },
+            );
+            let headers = request.headers.iter().cloned().collect();
+            check(to, &headers, &request.body, &Default::default())
+                .unwrap_or_else(|e| panic!("{} to {}: {e}", from.name(), to.name()));
+            let body: Value = request.body;
+            assert!(!body.to_string().contains("private reasoning"));
+        }
+    }
+}

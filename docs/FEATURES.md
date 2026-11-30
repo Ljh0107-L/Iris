@@ -1,0 +1,119 @@
+# 功能清单
+
+每一项都写明状态和覆盖它的自动测试。测试引用的格式是 `文件::测试名`，`npm test` 会检查每个引用确实存在。
+
+- `tests/*.rs`、`src/**`：`cargo test`。模型服务是本地假服务；`tests/daemon*.rs`、`tests/agent_powers.rs`、`tests/ssh.rs` 经过真实的 `irisd`。
+- `test/*.test.mjs`：`npm test`。
+- `test/ui/*.ui.mjs`：`npm run test:ui`，驱动打包后的应用，动画开启，不显示窗口。界面测试的假服务只实现 Anthropic 协议；四种协议由 Rust 测试覆盖。
+
+**假服务通过不等于真实接口或真实主机可用。** 没验证过的清单见 [README](../README.md#还没有用真实接口或真实主机验证的清单)。
+
+## 阶段 1：连接和最小闭环
+
+| 功能 | 状态 | 自动测试 |
+|---|---|---|
+| irisd 协议，带版本号 | 完成 | `tests/daemon.rs::mistakes_are_reported` `tests/daemon.rs::attach_starts_a_daemon_that_outlives_the_connection` |
+| 发消息、流式显示（四种协议） | 完成 | `tests/daemon.rs::a_conversation_streams_and_is_listed` `test/ui/stage1.ui.mjs::a conversation streams, steers, queues, takes back and stops` |
+| 工具过程 | 完成 | `test/ui/stage1.ui.mjs::tools show as they run, and stopping leaves a command in the background` `test/transcript.test.mjs::a turn streams, runs a tool and finishes` |
+| Enter 转向 | 完成 | `tests/daemon.rs::steering_through_the_daemon` `tests/interrupt.rs::anthropic` `tests/interrupt.rs::openai_responses` `tests/interrupt.rs::openai_chat` `tests/interrupt.rs::gemini` `tests/interrupt.rs::several_steers_go_out_once_each_in_order` |
+| Tab 排队，可收回 | 完成 | `tests/interrupt.rs::queued_messages_wait_for_the_turn_to_end` `test/ui/stage1.ui.mjs::a conversation streams, steers, queues, takes back and stops` |
+| Esc 停止；正在等的命令转到后台继续，之后不自动开轮 | 完成 | `tests/background.rs::after_esc_nothing_starts_until_the_user_says_something` `test/ui/tools.ui.mjs::Esc leaves the command running, and nothing starts until you say something` `tests/interrupt.rs::a_steer_not_yet_delivered_at_stop_becomes_the_next_turn` `tests/tools.rs::stopping_a_command_ends_what_it_started` `test/ui/stage1.ui.mjs::tools show as they run, and stopping leaves a command in the background` |
+| 界面断开重连后画面完整 | 完成 | `tests/daemon.rs::reconnecting_in_the_middle_gives_a_complete_picture` `test/ui/stage1.ui.mjs::the picture is complete after the interface reconnects` `test/transcript.test.mjs::a snapshot carries on where it left off` `test/shell.test.mjs::the daemon connection answers, reports errors and comes back after a drop` |
+
+## 阶段 2：日常会话
+
+| 功能 | 状态 | 自动测试 |
+|---|---|---|
+| 新建、列表 | 完成 | `tests/daemon.rs::a_conversation_streams_and_is_listed` `test/ui/stage2.ui.mjs::rename, fork, edit, archive and delete` |
+| 改名、归档（侧栏末尾的 Archived 分组）、删除 | 完成 | `tests/daemon_sessions.rs::rename_archive_and_delete` `test/ui/stage2.ui.mjs::rename, fork, edit, archive and delete` |
+| 分叉、编辑重发 | 完成 | `tests/daemon_sessions.rs::forking_and_editing_an_earlier_message` `test/ui/stage2.ui.mjs::rename, fork, edit, archive and delete` |
+| No Folder | 完成 | `tests/daemon_sessions.rs::no_folder_workspaces_keep_the_files_made_in_them` `tests/cli.rs::no_folder_works_inside_the_data_directory` |
+| 模型服务设置（一个服务多个模型、拉取列表勾选、自动判断地址），密钥存钥匙串 | 完成 | `tests/daemon_sessions.rs::model_services_are_edited_and_keys_kept_in_the_keychain` `tests/daemon_sessions.rs::a_service_without_a_version_segment_is_found_and_used_there` `src/daemon/discover.rs::a_pasted_request_address_becomes_its_base` `test/ui/stage2.ui.mjs::model services, the Keychain, switching models, context and compaction`（用临时钥匙串文件，走真实的钥匙串接口） |
+| 换模型和 Effort（Low 到 Max，模型设置里可去掉档位） | 完成 | `test/ui/stage2.ui.mjs::model services, the Keychain, switching models, context and compaction` `src/thinking.rs::each_model_has_its_own_levels` `tests/daemon_sessions.rs::model_services_are_edited_and_keys_kept_in_the_keychain` `tests/replay.rs::switching_protocols_keeps_the_conversation` |
+| 上下文占用、压缩 | 完成 | `tests/daemon_sessions.rs::compaction_context_and_retries_reach_the_interface` `tests/replay.rs::manual_compaction_and_its_failures` `tests/replay.rs::a_full_context_is_compacted_in_the_middle_of_a_task` |
+| 重试提示 | 完成 | `tests/daemon_sessions.rs::compaction_context_and_retries_reach_the_interface` `test/ui/stage1.ui.mjs::tools show as they run, and stopping leaves a command in the background` `test/transcript.test.mjs::a retry drops what was streamed, history replaces everything` |
+| 通知 | 完成 | `test/ui/stage2.ui.mjs::notifications, and quitting with work under way`（测试里只记录，不弹系统通知） |
+| ⌘Q 立即停掉本机的一切，最多一个确认框 | 完成 | `test/ui/stage2.ui.mjs::notifications, and quitting with work under way` `tests/daemon.rs::shutting_down_ends_every_command` |
+
+## 阶段 3：工作区
+
+| 功能 | 状态 | 自动测试 |
+|---|---|---|
+| 文件面板（查看、下载） | 完成 | `tests/daemon_workspace.rs::files_are_listed_read_and_found` `test/ui/stage3.ui.mjs::the file pane, downloads and the terminal` |
+| @ 引用 | 完成 | `test/ui/stage3.ui.mjs::mentions, attachments, commands of yours and slash commands` |
+| 贴图和附件 | 完成 | `tests/daemon_workspace.rs::images_reach_every_protocol` `test/ui/stage3.ui.mjs::mentions, attachments, commands of yours and slash commands` |
+| / 命令（内置和自定义） | 完成 | `tests/daemon_workspace.rs::custom_slash_commands_are_expanded` `test/ui/stage3.ui.mjs::mentions, attachments, commands of yours and slash commands` |
+| ! 命令 | 完成 | `tests/daemon_workspace.rs::a_command_of_your_own_runs_without_the_model_and_is_remembered` `test/ui/stage3.ui.mjs::mentions, attachments, commands of yours and slash commands` |
+| 终端面板 | 完成 | `tests/daemon_workspace.rs::the_terminal_runs_a_shell_and_survives_reconnecting` `test/ui/stage3.ui.mjs::the file pane, downloads and the terminal` |
+
+## 阶段 4：Agent 能力
+
+| 功能 | 状态 | 自动测试 |
+|---|---|---|
+| 不询问权限：改文件、跑命令直接执行 | 完成 | `test/ui/stage4.ui.mjs::a question and the task list, with nothing to allow first` |
+| 提问等待时停止或插话 | 完成 | `tests/agent_powers.rs::stopping_or_sending_a_message_ends_a_waiting_question` |
+| 任务列表 | 完成 | `tests/agent_powers.rs::the_agent_asks_and_keeps_a_task_list` `test/ui/stage4.ui.mjs::a question and the task list, with nothing to allow first` |
+| 向用户提问 | 完成 | `tests/agent_powers.rs::the_agent_asks_and_keeps_a_task_list` `test/ui/stage4.ui.mjs::a question and the task list, with nothing to allow first` |
+| 回退对话和文件 | 完成 | `tests/agent_powers.rs::going_back_restores_the_conversation_and_the_files` `test/ui/stage4.ui.mjs::going back restores the conversation and the files` |
+| 抓网页 | 完成 | `tests/agent_powers.rs::pages_are_fetched_as_text` |
+| 网络搜索（Anthropic、Responses、Gemini；Chat Completions 没有） | 完成 | `tests/agent_powers.rs::searching_uses_the_model_services_own_search`（只测了 Anthropic 的请求和回复格式） |
+| 前台命令不会卡住这一轮（输入端默认关闭；30 秒、最长 2 分钟后转后台） | 完成 | `tests/tools.rs::a_command_that_asks_for_input_does_not_hang` `tests/tools.rs::long_commands_can_be_read_fed_and_stopped` |
+| 后台任务结束、出现指定输出、太久没消息时唤醒模型 | 完成 | `tests/background.rs::a_background_command_that_ends_starts_a_turn_by_itself` `tests/background.rs::an_end_the_model_already_read_is_not_told_again` `tests/background.rs::watched_output_wakes_and_a_server_is_left_alone` `tests/background.rs::a_task_waited_on_too_long_wakes_the_model_to_look` `src/tasks.rs::waking_twice_for_nothing_makes_the_next_wait_longer` `src/control.rs::only_so_many_turns_start_without_the_user` |
+| Background tasks 列表和顶栏的 running 按钮 | 完成 | `test/ui/tools.ui.mjs::background commands are listed beside the conversation, and their news starts a turn` |
+| 模型知道什么是 Background Tasks：提示词单独一节、`background` 参数、`list_tasks` | 完成（真实模型照不照做没有验证） | `tests/background.rs::a_command_can_start_in_the_background_and_the_tasks_can_be_listed` `src/prompt.rs::the_model_is_told_what_background_tasks_are_and_how_to_use_them` |
+| 子 agent 标签页，里面是它的完整对话 | 完成 | `test/ui/stage4.ui.mjs::a subagent, and a goal that carries on until it is reached` `tests/background.rs::a_subagent_works_in_the_background_and_reports_back` |
+| 子 agent：后台运行、报告唤醒、不带用户权限 | 完成 | `tests/background.rs::a_subagent_works_in_the_background_and_reports_back` `tests/background.rs::esc_leaves_a_subagent_working_and_its_stop_button_ends_it` `test/ui/stage4.ui.mjs::a subagent, and a goal that carries on until it is reached` `src/tasks.rs::quoted_text_cannot_close_its_block` |
+| fork，给做完的子 agent 续发任务 | 完成（假服务；缓存命中没有用真实接口验证） | `tests/background.rs::a_fork_has_the_conversation_and_a_finished_subagent_can_be_sent_more` |
+| explore 和自定义子 agent 类型，回复次数上限 | 完成 | `tests/background.rs::explore_and_agent_files_limit_what_a_subagent_may_do` `src/agent_types.rs::a_claude_agent_file_reads_as_a_type` `src/agent_types.rs::tools_may_be_a_list_and_built_in_names_are_taken` |
+| Ultracode 开关和 ultracode 关键词 | 完成（是否按要求多开子 agent 没有用真实模型验证） | `tests/background.rs::ultra_is_told_at_the_end_of_the_history_and_the_prompt_stays` `test/ui/tools.ui.mjs::Esc leaves the command running, and nothing starts until you say something` |
+| MCP（stdio、HTTP；在 `config.toml` 里设置） | 完成 | `tests/agent_powers.rs::mcp_tools_are_offered_and_called` |
+| 技能 | 完成 | `tests/agent_powers.rs::skills_are_named_in_the_prompt_and_loaded_on_demand` `test/ui/stage4.ui.mjs::a skill is offered after a slash, and the agent can load one itself` |
+| /goal 自动续跑 | 完成 | `tests/agent_powers.rs::a_goal_is_worked_on_until_the_model_says_it_is_reached` `tests/agent_powers.rs::a_goal_pauses_on_no_progress_stop_and_restart` `tests/background.rs::a_goal_waits_for_background_work_instead_of_going_round` `test/ui/stage4.ui.mjs::a subagent, and a goal that carries on until it is reached` |
+| OpenAI 模型用 apply_patch 和可续接命令 | 完成 | `tests/agent_powers.rs::openai_models_get_apply_patch_and_resumable_commands` `src/tools/patch.rs::adds_updates_moves_and_deletes` `src/tools/patch.rs::matching_forgives_whitespace_and_typography` `src/tools/patch.rs::a_patch_that_does_not_fit_changes_nothing` |
+
+## 阶段 5：SSH 远程
+
+测试主机是本机上临时启动的 `sshd`，密钥、配置和 `known_hosts` 都在临时目录。**没有连过任何别的机器。**
+
+| 功能 | 状态 | 自动测试 |
+|---|---|---|
+| 读 `~/.ssh/config`（含 Include）；添加、手动添加、开关、删除主机 | 完成 | `src/daemon/ssh.rs::hosts_come_from_the_configuration_and_its_includes` `src/daemon/ssh.rs::a_target_cannot_be_an_option_or_two_words` `tests/ssh.rs::a_host_added_by_hand_is_reached_with_its_port_and_key` `test/ui/stage5.ui.mjs::connections are added from the SSH configuration or by hand, switched off and removed` |
+| 部署和升级 irisd | 完成 | `tests/ssh.rs::installs_irisd_and_works_through_this_computer` `tests/ssh.rs::an_older_irisd_is_replaced_and_a_bad_host_is_reported` `src/daemon/remote.rs::a_linux_host_gets_the_linux_build` |
+| 在主机上工作（文件、终端、附件） | 完成 | `tests/ssh.rs::installs_irisd_and_works_through_this_computer` `test/ui/stage5.ui.mjs::a conversation on a host: connect, pick a folder, work, attach a file and lose the line` |
+| 断线重连 | 完成 | `tests/ssh.rs::a_dropped_line_is_made_again` `test/ui/stage5.ui.mjs::a conversation on a host: connect, pick a folder, work, attach a file and lose the line` |
+| 关掉应用后远程任务继续 | 完成 | `tests/ssh.rs::work_on_a_host_goes_on_after_the_app_is_gone` `test/ui/stage5.ui.mjs::work on a host goes on after the app quits, and is there on return` |
+| 密钥只放远程内存 | 完成 | `tests/ssh.rs::installs_irisd_and_works_through_this_computer` `tests/ssh.rs::a_dropped_line_is_made_again` `tests/ssh.rs::work_on_a_host_goes_on_after_the_app_is_gone`（搜主机数据目录里有没有密钥） |
+| 主机连不上模型时经本机转发 | 完成 | `tests/ssh.rs::installs_irisd_and_works_through_this_computer` `tests/ssh.rs::a_dropped_line_is_made_again` `src/daemon/forward.rs::names_survive_the_address` |
+
+## 阶段 6：成品
+
+| 功能 | 状态 | 自动测试 |
+|---|---|---|
+| 用量页（总量、缓存命中、最近 30 天、一年、各模型） | 完成 | `test/ui/stage6.ui.mjs::usage adds up what the replies reported and survives deleting the conversation` `src/usage.rs::use_is_added_up_by_hour_and_model` `test/usage.test.mjs::hours add up into local days and models, hosts included` `test/usage.test.mjs::a chart ends on a round number` |
+| 深浅色 | 完成 | `test/ui/stage6.ui.mjs::the appearance is switched at the foot of the sidebar and kept`（界面测试的关键页面都截深浅两张，并检查控件重叠） |
+| 错误和空状态 | 完成 | `test/ui/stage6.ui.mjs::a broken settings file, a missing folder and a refused key are explained in the app` `test/ui/stage6.ui.mjs::usage adds up what the replies reported and survives deleting the conversation` `test/shell.test.mjs::a missing irisd is reported` |
+| arm64 的 .app 和 .dmg | 完成 | `test/dmg.check.mjs::the disk image holds a signed arm64 app that works from an empty data folder`（`npm run test:dmg`） |
+| 隔离数据目录下首次使用：读代码、改文件、跑测试，重启后继续 | 完成 | `test/ui/final.ui.mjs::from an empty data folder: read code, fix it, run the tests, restart and go on` |
+| 从 GitHub Releases 更新：清单校验、下载核对、退出后替换 | 完成（菜单和真实 GitHub 下载没有在打包应用里走过） | `test/update.test.mjs::a newer release is downloaded, checked, and swapped in once Iris has gone` `test/update.test.mjs::the same version is current, and a download that does not match is refused` `test/update.test.mjs::versions compare by number, and only the zip for this Mac is taken` `test/update.test.mjs::the manifest the release writes is the one the app reads` |
+| 发版：版本号与标签核对、发布说明来自 CHANGELOG | 完成（流水线没有在 GitHub 上跑过） | `test/update.test.mjs::a release carries the notes of its version, and there are notes for this one` |
+| 用户文档（[GUIDE.md](GUIDE.md)） | 完成 | `test/docs.test.mjs::the guide covers every settings page and built-in command` |
+
+## 对话详情和工具过程
+
+| 功能 | 状态 | 自动测试 |
+|---|---|---|
+| 展开工具过程时标题不动 | 完成 | `test/ui/tools.ui.mjs::opening a group keeps its line where it is` |
+| Fast / Ultrafast（按模型开启，对话里选） | 完成（字段没有用真实接口验证） | `src/thinking.rs::a_speed_is_asked_for_only_where_the_model_is_set_to_have_it` `tests/daemon_sessions.rs::a_conversation_keeps_count_of_every_token_and_asks_for_its_speed` |
+| TTFT、缓存命中、总 token（含子 agent，重开后仍在） | 完成 | `tests/daemon_sessions.rs::a_conversation_keeps_count_of_every_token_and_asks_for_its_speed` `test/ui/stage2.ui.mjs::model services, the Keychain, switching models, context and compaction` |
+| 手动停掉的后台任务一律告诉模型 | 完成 | `tests/background.rs::watched_output_wakes_and_a_server_is_left_alone` `tests/background.rs::a_stop_is_told_even_when_the_model_was_reading_the_command` |
+| 右侧栏：上下文占用（重开应用后仍在）和输出速度 | 完成 | `test/ui/stage2.ui.mjs::model services, the Keychain, switching models, context and compaction` `src/daemon/info.rs::a_conversation_that_kept_a_mode_still_loads` `src/config.rs::a_file_from_a_version_that_asked_for_permission_still_loads` `tests/daemon_sessions.rs::a_conversation_opened_again_still_says_how_full_it_is` |
+
+## 贯穿各阶段
+
+| 要求 | 状态 | 自动测试 |
+|---|---|---|
+| 清掉其他几个代理的内容 | 完成 | `test/docs.test.mjs::nothing of the other agents is left in the app` |
+| 运行数据都在数据目录（Electron 数据在 `app/`） | 完成 | `tests/cli.rs::read_edit_test_restart_and_continue` `test/ui/final.ui.mjs::from an empty data folder: read code, fix it, run the tests, restart and go on` |
+| 四种协议原有的内核测试继续通过 | 完成 | `tests/replay.rs::text_reasoning_and_tool_calls_round_trip` `tests/history.rs::sent_history_only_grows_except_at_compaction` `tests/rules.rs::anthropic_pairing_and_prefix` `tests/rules.rs::responses_pairing_and_reasoning` `tests/rules.rs::chat_pairing` `tests/rules.rs::gemini_order_and_signatures` |
+| 界面上没有小于 14px 的文字 | 完成 | `test/ui/stage6.ui.mjs::usage adds up what the replies reported and survives deleting the conversation`（每次截图都由 `smallText` 检查） |
+| 界面测试不弹窗口、不抢焦点 | 完成 | `test/ui/hidden.ui.mjs::under test the app shows no window and no Dock icon, and still draws` |

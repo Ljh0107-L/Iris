@@ -1,0 +1,302 @@
+import { useEffect, useRef, useState } from 'react';
+import { Icon, IrisMark } from './Icons.jsx';
+import { Sidebar, SessionMenuItems } from './Sidebar.jsx';
+import { Composer, ComposerBar, NewSessionTrayHead } from './Composer.jsx';
+import { GoalBar } from './GoalBar.jsx';
+import { HostBanner } from './Hosts.jsx';
+import { Transcript, transcriptBlocks } from './Conversation.jsx';
+import { RightPanel, Speed, contextOf } from './RightPanel.jsx';
+import { RunningPill } from './TasksUI.jsx';
+import { AgentView, TabStrip, useAgentTabs } from './AgentTabs.jsx';
+import { SettingsPage } from './Settings.jsx';
+import { FilePane } from './FilePane.jsx';
+import { TerminalPanel } from './TerminalPanel.jsx';
+import { Modal, Popover, Spinner, Trigger } from './ui.jsx';
+import { emptyTranscript, findBlocks } from './transcript.js';
+import { api, bootstrap, loadProviders, closeConfirm, dismissNotice, getState, notify, openFile, openSettings, renameSession, runCommand, sendMessage, set as setStore, setFilePaneOpen, setSidebarAuto, sidebarShown, startSession, stopSession, toggleSidebar, useStore } from './store.js';
+
+function ConfirmHost() {
+  const confirm = useStore(s => s.confirm);
+  if (!confirm) return null;
+  return (
+    <Modal title={confirm.title} width={400} onClose={closeConfirm} footer={<>
+      <button className="button" onClick={closeConfirm}>Cancel</button>
+      <button className="button danger-solid" autoFocus onClick={() => { closeConfirm(); confirm.run(); }}>{confirm.action}</button>
+    </>}>{confirm.message && <div className="confirm-text">{confirm.message}</div>}</Modal>
+  );
+}
+
+function useWindowWidth() {
+  const [width, setWidth] = useState(() => window.innerWidth);
+  useEffect(() => {
+    const update = () => setWidth(window.innerWidth);
+    window.addEventListener('resize', update);
+    return () => window.removeEventListener('resize', update);
+  }, []);
+  return width;
+}
+
+function NewSessionView() {
+  const cwd = useStore(s => s.draft.cwd);
+  const host = useStore(s => s.draft.host);
+  const providers = useStore(s => s.providers.providers);
+  const configError = useStore(s => s.configError);
+  const home = useStore(s => s.daemon?.home);
+  const ready = providers.length > 0 && !configError;
+  return (
+    <div className="new-session">
+      <div className="welcome-stage">
+        <div className="code-empty" aria-label="Ready to code">
+          <IrisMark />
+          <h1 className="welcome-heading">What can we build today?</h1>
+          {configError && <div className="config-error" role="alert">
+            <div className="config-error-title"><Icon name="alert" size={15} /> Iris cannot read its settings file</div>
+            <pre>{configError}</pre>
+            <div className="config-error-actions">
+              <button type="button" className="button small" onClick={() => api('shell.showInFolder', { path: `${home}/config.toml` })}>Show in Finder</button>
+              <button type="button" className="button small primary" onClick={() => loadProviders()}>Read it again</button>
+            </div>
+          </div>}
+          {!ready && !configError && <p className="welcome-start">To start, <button type="button" className="welcome-link" onClick={() => openSettings(true, 'providers')}>add a model</button>.</p>}
+        </div>
+        <div className="dock new-session-dock">
+          <div className="composer-shell">
+            <NewSessionTrayHead />
+            <Composer draftKey="new" cwd={cwd} host={host} autoFocus disabled={!ready} placeholder="Ask anything, @ to mention, / for actions" onSubmit={startSession} footer={<ComposerBar />} />
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function ConnectionBanner() {
+  const connection = useStore(s => s.connection);
+  if (connection.connected) return null;
+  return <div className="conn-banner" role="status"><Spinner size={13} /> <span className="conn-text" title={connection.message}>Reconnecting to Iris… Conversations keep working meanwhile.</span></div>;
+}
+
+function SessionFindBar({ sessionId, onClose }) {
+  const [query, setQuery] = useState('');
+  const [index, setIndex] = useState(0);
+  const [count, setCount] = useState(0);
+  const inputRef = useRef(null);
+  useEffect(() => { inputRef.current?.focus(); }, []);
+  // Search what the conversation says, not what happens to be rendered: rows away from the viewport
+  // are placeholders, and folded steps keep their details out of the DOM.
+  const collect = q => {
+    const shown = transcriptBlocks.get(sessionId);
+    return shown ? findBlocks(shown.blocks, shown.tools, q) : [];
+  };
+  const jump = (q, nextIdx) => {
+    const hits = collect(q);
+    setCount(hits.length);
+    document.querySelectorAll('.find-active-block').forEach(el => el.classList.remove('find-active-block'));
+    if (!hits.length) { setIndex(0); return; }
+    const wrapped = ((nextIdx % hits.length) + hits.length) % hits.length;
+    setIndex(wrapped);
+    const row = [...document.querySelectorAll('.session-main .transcript-inner > .history-virtual-row')].find(el => el.dataset.historyKey === hits[wrapped]);
+    if (!row) return;
+    row.classList.add('find-active-block');
+    row.scrollIntoView({ block: 'center' });
+    // A row that was a placeholder gets its real height once it mounts: centre it again.
+    requestAnimationFrame(() => requestAnimationFrame(() => { if (row.isConnected && row.classList.contains('find-active-block')) row.scrollIntoView({ block: 'center' }); }));
+  };
+  useEffect(() => () => { document.querySelectorAll('.find-active-block').forEach(el => el.classList.remove('find-active-block')); }, []);
+  return (
+    <div className="session-find-bar" role="search" aria-label="Find in conversation">
+      <Icon name="search" size={14} className="find-icon" />
+      <input ref={inputRef} value={query} placeholder="Find in conversation…" aria-label="Find in conversation"
+        onChange={e => { const v = e.target.value; setQuery(v); jump(v, 0); }}
+        onKeyDown={e => {
+          if (e.key === 'Escape') { e.preventDefault(); onClose(); }
+          else if (e.key === 'Enter') { e.preventDefault(); jump(query, index + (e.shiftKey ? -1 : 1)); }
+        }} />
+      {query.trim() && <span className="find-count">{count ? `${index + 1} / ${count}` : '0 results'}</span>}
+      <button type="button" className="icon-button" disabled={!count} onClick={() => jump(query, index - 1)} aria-label="Previous match" title="Previous (⇧↵)"><Icon name="chevronUp" size={14} /></button>
+      <button type="button" className="icon-button" disabled={!count} onClick={() => jump(query, index + 1)} aria-label="Next match" title="Next (↵)"><Icon name="chevronDown" size={14} /></button>
+      <button type="button" className="icon-button" onClick={onClose} aria-label="Close find" title="Close (Esc)"><Icon name="x" size={14} /></button>
+    </div>
+  );
+}
+
+// Escape stops the running turn wherever focus is, unless something on top takes it first.
+function useEscapeStops(sessionId, running) {
+  useEffect(() => {
+    if (!running) return;
+    const onKey = e => {
+      if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing) return;
+      if (document.querySelector('.modal, .popover, .session-find-bar, .settings-page')) return;
+      if (e.target.closest?.('input, .terminal-panel, .file-pane')) return;
+      e.preventDefault();
+      stopSession(sessionId);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [sessionId, running]);
+}
+
+function SessionView({ session }) {
+  const transcript = useStore(s => s.transcripts[session.id]) ?? emptyTranscript();
+  const rightPanel = useStore(s => s.rightPanel);
+  const filePaneOpen = useStore(s => s.filePaneOpen);
+  const terminalOpen = useStore(s => s.terminalOpen);
+  const filePaneMax = useStore(s => s.filePaneMax) && filePaneOpen;
+  // Relative links in replies open in the file pane.
+  useEffect(() => {
+    const onOpen = e => openFile(session.id, e.detail);
+    window.addEventListener('iris:open-file', onOpen);
+    return () => window.removeEventListener('iris:open-file', onOpen);
+  }, [session.id]);
+  useEffect(() => {
+    const onKey = e => { if (e.ctrlKey && e.key === '`') { e.preventDefault(); setStore(s => ({ terminalOpen: !s.terminalOpen })); } };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
+  const [findOpen, setFindOpen] = useState(false);
+  const findRequest = useStore(s => s.findRequest?.id === session.id ? s.findRequest : null);
+  useEffect(() => { if (findRequest) { setFindOpen(true); setStore({ findRequest: null }); } }, [findRequest]);
+  const { shown: agent } = useAgentTabs(session.id);
+  useEscapeStops(session.id, !agent && (transcript.running || transcript.compacting));
+  const pending = transcript.queue.steers.length + transcript.queue.followups.length;
+  const placeholder = session.offline ? `Waiting for ${session.host}`
+    : transcript.asks.length ? 'Answer above, or type what to do instead'
+    : transcript.running ? '↵ to send now · ⇥ to queue · esc to stop' : 'Ask anything, @ to mention, / for actions';
+  const empty = transcript.loaded && !transcript.entries.length && !transcript.reply && !transcript.running && !transcript.error && !transcript.notes.length;
+  return (
+    <div className={`session-view ${filePaneMax ? 'files-max' : ''}`}>
+      <div className="session-main">
+        {findOpen && !agent && <SessionFindBar sessionId={session.id} onClose={() => setFindOpen(false)} />}
+        {agent ? <AgentView session={session} task={agent} /> : <>
+        {empty ? <div className="code-empty" aria-label="Ready to code"><IrisMark /></div>
+          : <Transcript session={session} transcript={transcript} />}
+        <div className="dock">
+          <div className="composer-shell">
+            <ConnectionBanner />
+            {session.host && <HostBanner name={session.host} />}
+            <GoalBar sessionId={session.id} goal={transcript.goal} />
+            <Composer sessionId={session.id} draftKey={session.id} key={session.id} running={transcript.running && !session.offline} pending={pending} autoFocus placeholder={placeholder}
+              disabled={!!session.offline} onSubmit={(text, options) => sendMessage(session.id, text, options)} footer={<ComposerBar session={session} />} />
+          </div>
+        </div>
+        </>}
+        {terminalOpen && <TerminalPanel session={session} />}
+      </div>
+      {filePaneOpen ? <FilePane key={session.id} session={session} /> : rightPanel && <RightPanel session={session} />}
+    </div>
+  );
+}
+
+function ContextPill({ session }) {
+  const reported = useStore(s => s.transcripts[session.id]?.context);
+  const entries = useStore(s => s.transcripts[session.id]?.entries);
+  const spent = useStore(s => s.transcripts[session.id]?.spent);
+  const rightPanel = useStore(s => s.rightPanel);
+  const filePaneOpen = useStore(s => s.filePaneOpen);
+  const context = contextOf(reported);
+  if ((rightPanel && !filePaneOpen) || !context) return null;
+  const percent = Math.round(context.percent);
+  return (
+    <Trigger width={290} placement="bottom-end" label="Context and token usage" className="header-pill context-pill" title={`Context: ${context.label}`}
+      menu={() => <div className="telemetry-popover">
+        <div className="telemetry-context"><span>Context</span><span className="telemetry-context-val">{context.label} · {percent}%</span></div>
+        <div className={`context-bar ${percent > 100 ? 'over' : percent >= 80 ? 'high' : ''}`} role="meter" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.min(100, percent)} aria-label="Context window used"><span style={{ width: `${Math.max(1, Math.min(100, percent))}%` }} /></div>
+        <Speed entries={entries ?? []} spent={spent} />
+      </div>}>
+      <span className={`context-ring ${percent > 85 ? 'high' : ''}`} style={{ '--pct': `${Math.max(4, Math.min(100, percent))}%` }} />
+      <span>{percent}%</span>
+    </Trigger>
+  );
+}
+
+function Header({ session }) {
+  const rightPanel = useStore(s => s.rightPanel);
+  const filePaneOpen = useStore(s => s.filePaneOpen);
+  const terminalOpen = useStore(s => s.terminalOpen);
+  const detailsShown = rightPanel && !filePaneOpen;
+  const sidebar = useStore(sidebarShown);
+  const anchor = useRef(null);
+  const [menu, setMenu] = useState(false);
+  const [renaming, setRenaming] = useState(false);
+  const [title, setTitle] = useState('');
+  const name = session?.title || 'New conversation';
+  const { agents, shown } = useAgentTabs(session?.id);
+  const renameBox = session && <input className="title-input no-drag" autoFocus value={title} onChange={e => setTitle(e.target.value)} onBlur={() => { setRenaming(false); if (title.trim() && title !== session.title) renameSession(session.id, title.trim()).catch(e => notify(e.message, 'error')); }} onKeyDown={e => { if (e.key === 'Enter') e.currentTarget.blur(); if (e.key === 'Escape') setRenaming(false); }} />;
+  return (
+    <header className={`main-head drag ${session ? '' : 'welcome-head'} ${agents.length ? 'tabbed' : ''} ${sidebar ? '' : 'no-sidebar'}`}>
+      {!sidebar && <div className="window-tools no-drag"><button className="tool-button" onClick={toggleSidebar} aria-label="Show sidebar"><Icon name="sidebarToggle" size={18} /></button></div>}
+      {session ? <>
+        {agents.length
+          // The title is the first tab: on another tab, a click goes back to it; on it, it opens its menu.
+          ? <TabStrip sessionId={session.id} agents={agents} shown={shown} main={(active, back) => renaming ? renameBox : <button ref={anchor} type="button" role="tab" aria-selected={active} className="tab-name no-drag" onClick={() => active ? setMenu(m => !m) : back()} aria-expanded={active ? menu : undefined} title={name}><span className="tab-title">{name}</span>{active && <Icon name="chevronDown" size={12} />}</button>} />
+          : renaming ? renameBox
+          : <div className="header-context">
+              <button ref={anchor} className="title-button no-drag" onClick={() => setMenu(m => !m)} aria-expanded={menu} title={name}><span>{name}</span><Icon name="chevronDown" size={12} /></button>
+            </div>}
+        <Popover anchor={anchor} open={menu} onClose={() => setMenu(false)} width={220} placement="bottom-start">
+          <SessionMenuItems session={session} close={() => setMenu(false)} onRename={() => { setTitle(session.title); setRenaming(true); }} />
+        </Popover>
+        <div className="main-tools no-drag">
+          <RunningPill session={session} />
+          <ContextPill session={session} />
+          <button className={`tool-button ${terminalOpen ? 'on' : ''}`} onClick={() => setStore({ terminalOpen: !terminalOpen })} aria-label="Terminal" aria-pressed={terminalOpen} title="Terminal (⌃`)"><Icon name="terminalPanel" size={16} /></button>
+          <button className={`tool-button ${filePaneOpen ? 'on' : ''}`} onClick={() => setFilePaneOpen(!filePaneOpen)} aria-label="Files" aria-pressed={filePaneOpen} title="Files"><Icon name="folder" size={16} /></button>
+          <button className={`tool-button ${detailsShown ? 'on' : ''}`} onClick={() => setStore({ rightPanel: !detailsShown, filePaneOpen: false, filePaneMax: false })} aria-label="Conversation details" aria-pressed={detailsShown} title="Conversation details"><Icon name="panel" size={16} /></button>
+        </div>
+      </> : null}
+    </header>
+  );
+}
+
+export function App() {
+  const ready = useStore(s => s.ready);
+  const view = useStore(s => s.view);
+  const activeId = useStore(s => s.activeId);
+  const sessions = useStore(s => s.sessions);
+  const settingsOpen = useStore(s => s.settingsOpen);
+  const notices = useStore(s => s.notices);
+  const sidebar = useStore(sidebarShown);
+  useEffect(() => { bootstrap().catch(e => notify(e.message, 'error')); }, []);
+  // A narrow window keeps the conversation readable: the sidebar steps aside.
+  const width = useWindowWidth();
+  const sideOpen = useStore(s => s.view === 'session' && (s.rightPanel || s.filePaneOpen));
+  const peek = useStore(s => s.sidebarAuto && s.sidebarPeek);
+  useEffect(() => setSidebarAuto(width < (sideOpen ? 1180 : 860)), [width, sideOpen]);
+  // Dim the chrome while the window is in the background.
+  useEffect(() => {
+    const sync = () => setTimeout(() => document.body.classList.toggle('window-inactive', !document.hasFocus()), 0);
+    const activate = () => document.body.classList.remove('window-inactive');
+    window.addEventListener('blur', sync); window.addEventListener('focus', activate);
+    return () => { window.removeEventListener('blur', sync); window.removeEventListener('focus', activate); };
+  }, []);
+  useEffect(() => {
+    const onKey = e => {
+      if (e.metaKey && e.key.toLowerCase() === 'n') { e.preventDefault(); runCommand('new'); }
+      else if (e.metaKey && e.key === '\\') { e.preventDefault(); runCommand('sidebar'); }
+      else if (e.metaKey && e.key === ',') { e.preventDefault(); runCommand('settings'); }
+      else if (e.metaKey && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'f') { e.preventDefault(); runCommand('find'); }
+      else if (e.key === 'Escape' && !e.defaultPrevented && getState().settingsOpen && !document.querySelector('.modal')) { e.preventDefault(); openSettings(false); }
+      else if (e.key === 'Escape' && getState().sidebarAuto && getState().sidebarPeek) { e.preventDefault(); toggleSidebar(); }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
+  const session = view === 'session' ? sessions.find(s => s.id === activeId) : null;
+  useEffect(() => { document.title = session?.title || 'Iris'; }, [session?.title]);
+  const connection = useStore(s => s.connection);
+  if (!ready) return <div className="app loading">{!connection.connected && <div className="block-error">{connection.message}</div>}</div>;
+  return (
+    <div className="app workspace-app">
+      {sidebar && <Sidebar peek={peek} />}
+      {peek && <div className="sidebar-scrim" onClick={toggleSidebar} />}
+      <main className="main">
+        <Header session={session} />
+        {session ? <SessionView key={session.id} session={session} /> : <NewSessionView />}
+      </main>
+      {settingsOpen && <SettingsPage />}
+      <ConfirmHost />
+      <div className="toasts">{notices.map(n => <div key={n.id} className={`toast ${n.level}`}><Icon name={n.level === 'error' ? 'alert' : 'check'} size={15} /> <span className="toast-text">{n.message}</span>
+        {n.action && <button className="toast-action" onClick={() => { dismissNotice(n.id); n.action.run(); }}>{n.action.label}</button>}</div>)}</div>
+    </div>
+  );
+}

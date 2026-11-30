@@ -1,0 +1,99 @@
+{
+  "name": "iris",
+  "version": "1.0.0",
+  "description": "A coding agent for this Mac and your SSH hosts",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "author": "Ljh0107-L",
+  "main": "app/main/main.mjs",
+  "scripts": {
+    "build": "vite build",
+    "build:daemon": "cargo build --release --bin irisd",
+    "build:linux": "node build/linux.mjs",
+    "start": "vite build && cargo build --bin irisd && electron .",
+    "pack": "vite build && cargo build --release --bin irisd && node build/linux.mjs && electron-builder --mac --arm64 --dir --publish never",
+    "dist": "vite build && cargo build --release --bin irisd && node build/linux.mjs && electron-builder --mac --arm64 --publish never",
+    "test": "node --test \"test/*.test.mjs\"",
+    "test:ui": "npm run pack:test && node --test --test-concurrency=1 \"test/ui/*.ui.mjs\"",
+    "test:dmg": "npm run dist && node --test test/dmg.check.mjs",
+    "pack:test": "vite build && cargo build --release --bin irisd && node build/linux.mjs && electron-builder --mac --arm64 --dir --publish never -c.directories.output=target/ui-app"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-react": "^6.3.0",
+    "@xterm/addon-fit": "^0.11.0",
+    "@xterm/xterm": "^6.0.0",
+    "diff": "^8.0.4",
+    "dompurify": "^3.5.0",
+    "electron": "^45.5.0",
+    "electron-builder": "^26.18.0",
+    "highlight.js": "^11.12.0",
+    "katex": "^0.19.0",
+    "lucide-react": "^1.84.0",
+    "marked": "^15.0.12",
+    "playwright-core": "^1.65.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "vite": "^8.4.0"
+  },
+  "build": {
+    "appId": "dev.iris.app",
+    "productName": "Iris",
+    "copyright": "Copyright © 2026 Iris contributors",
+    "directories": {
+      "output": "release",
+      "buildResources": "build"
+    },
+    "files": [
+      "package.json",
+      "app/main/**",
+      "dist/renderer/**",
+      "build/icon.png",
+      "!**/*.map",
+      "!node_modules/**"
+    ],
+    "extraResources": [
+      {
+        "from": "target/release/irisd",
+        "to": "irisd"
+      },
+      {
+        "from": "target/remote",
+        "to": "remote"
+      }
+    ],
+    "asar": false,
+    "npmRebuild": false,
+    "afterPack": "build/after-pack.cjs",
+    "mac": {
+      "category": "public.app-category.developer-tools",
+      "icon": "build/icon.icns",
+      "identity": null,
+      "hardenedRuntime": false,
+      "gatekeeperAssess": false,
+      "target": [
+        {
+          "target": "dmg",
+          "arch": [
+            "arm64"
+          ]
+        },
+        {
+          "target": "zip",
+          "arch": [
+            "arm64"
+          ]
+        }
+      ],
+      "extendInfo": {
+        "NSDesktopFolderUsageDescription": "Iris works in the folders you choose.",
+        "NSDocumentsFolderUsageDescription": "Iris works in the folders you choose.",
+        "NSDownloadsFolderUsageDescription": "Iris works in the folders you choose."
+      }
+    },
+    "dmg": {
+      "title": "Iris ${version}"
+    },
+    "artifactName": "Iris-${version}-${arch}-mac.${ext}"
+  }
+}

@@ -1,0 +1,48 @@
+name: Release
+
+# Push a tag v<version> on a commit whose package.json and Cargo.toml say that version: this tests,
+# packages and publishes it. The app's updater reads latest-mac.yml from the latest release.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  mac:
+    runs-on: macos-latest # Apple Silicon
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with: { node-version: 24, cache: npm }
+      - name: Versions match the tag
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          node -e 'const v=require("./package.json").version; if (v!==process.argv[1]) { console.error(`package.json says ${v}`); process.exit(1) }' "$tag"
+          grep -q "^version = \"$tag\"$" Cargo.toml || { echo "Cargo.toml does not say $tag"; exit 1; }
+          node build/release-notes.mjs "$tag" > /dev/null
+      - name: Rust, and the tools for the Linux builds of irisd
+        run: |
+          rustup toolchain install 1.100 --profile minimal --component clippy,rustfmt
+          rustup default 1.100
+          rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+          python3 -m pip install --target target/tools/zig ziglang
+          cargo install cargo-zigbuild --locked --root target/tools
+      - run: npm ci --no-audit --no-fund
+      - run: cargo test
+      - run: npm test
+      - name: Package
+        run: npm run dist
+      - name: Update manifest
+        run: |
+          test -f target/remote/irisd-linux-x86_64 && test -f target/remote/irisd-linux-aarch64
+          node build/release-manifest.mjs
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          node build/release-notes.mjs "${GITHUB_REF_NAME#v}" > release/notes.md
+          gh release create "$GITHUB_REF_NAME" release/*.dmg release/*.zip release/latest-mac.yml \
+            --title "Iris ${GITHUB_REF_NAME#v}" --notes-file release/notes.md

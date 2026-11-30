@@ -1,0 +1,1120 @@
+//! Hosts reached over SSH. This daemon installs and updates `irisd` there,
+//! passes the interface's requests to it and its events back, and connects
+//! again when the line drops. The daemon on the host keeps working when this
+//! one goes away.
+//!
+//! A conversation on a host is known here as `host~id`, a terminal as
+//! `host~number`; everything else about a request is passed on as it is.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
+
+use crate::config::Provider;
+
+use super::PROTOCOL;
+use super::forward::{Forwarder, PLACEHOLDER};
+use super::host::lock;
+use super::hub::Hub;
+use super::ssh;
+
+/// Separates a host's name from an id on it.
+pub const SEPARATOR: char = '~';
+/// Where `irisd` and its data live on a host unless said otherwise.
+const DEFAULT_HOME: &str = "$HOME/.iris";
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(90);
+const LONGEST_WAIT: Duration = Duration::from_secs(30);
+
+/// How a host reaches the model services.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Route {
+    /// Directly where the host can, through this computer where it cannot.
+    #[default]
+    Auto,
+    Direct,
+    /// Always through this computer.
+    Forward,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HostConfig {
+    /// What the host is called here, and in the ids of its conversations.
+    pub name: String,
+    /// What `ssh` is given, if not `name`: `user@host` for one added by hand.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_file: Option<String>,
+    #[serde(default)]
+    pub route: Route,
+    /// The data directory on the host, if not `~/.iris`.
+    #[serde(default)]
+    pub directory: Option<String>,
+    /// Whether the host is switched on: connected now and when the app starts.
+    #[serde(default)]
+    pub connect: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    Disconnected,
+    Connecting,
+    Connected,
+    Reconnecting,
+    Failed,
+}
+
+#[derive(Clone)]
+struct State {
+    status: Status,
+    /// Why it failed or is reconnecting, or something worth knowing.
+    message: String,
+    /// Model services whose requests go through this computer.
+    forwarded: Vec<String>,
+    user_home: String,
+    platform: String,
+    /// The conversations there, as last heard, already renamed.
+    sessions: Vec<Value>,
+}
+
+/// Where a reply from the host goes.
+enum Waiting {
+    /// To a client of this daemon, under the id it used.
+    Client {
+        client: u64,
+        id: Value,
+        method: String,
+    },
+    Here(oneshot::Sender<Result<Value, String>>),
+}
+
+#[derive(Clone)]
+struct Link {
+    out: mpsc::UnboundedSender<String>,
+    waiting: Arc<Mutex<HashMap<u64, Waiting>>>,
+    next: Arc<AtomicU64>,
+    /// The port on the host that leads back to the forwarder.
+    tunnel: Option<u16>,
+}
+
+impl Link {
+    fn send(&self, method: &str, params: Value, waiting: Waiting) {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        lock(&self.waiting).insert(id, waiting);
+        let _ = self
+            .out
+            .send(json!({"id": id, "method": method, "params": params}).to_string());
+    }
+
+    async fn call(&self, method: &str, params: Value) -> Result<Value, String> {
+        let (sender, receiver) = oneshot::channel();
+        self.send(method, params, Waiting::Here(sender));
+        tokio::time::timeout(REQUEST_TIMEOUT, receiver)
+            .await
+            .map_err(|_| format!("the host did not answer `{method}` in time"))?
+            .map_err(|_| "the connection to the host was lost".to_string())?
+    }
+}
+
+struct Remote {
+    config: Mutex<HostConfig>,
+    state: Mutex<State>,
+    link: Mutex<Option<Link>>,
+    /// Ends the task that keeps the connection.
+    stop: Mutex<Option<CancellationToken>>,
+}
+
+#[derive(Default)]
+pub struct Remotes {
+    hosts: Mutex<BTreeMap<String, Arc<Remote>>>,
+    forwarder: tokio::sync::Mutex<Option<Forwarder>>,
+}
+
+fn file(hub: &Hub) -> PathBuf {
+    hub.home.root().join("hosts.json")
+}
+
+fn prefixed(host: &str, id: &str) -> String {
+    format!("{host}{SEPARATOR}{id}")
+}
+
+/// Splits `host~id` into its parts.
+pub fn split(id: &str) -> Option<(&str, &str)> {
+    id.split_once(SEPARATOR)
+}
+
+/// Renames the ids in a conversation's info.
+fn rename_info(host: &str, info: &mut Value) {
+    for key in ["id", "forked_from"] {
+        if let Some(id) = info[key].as_str() {
+            info[key] = json!(prefixed(host, id));
+        }
+    }
+    if info.is_object() {
+        info["host"] = json!(host);
+    }
+}
+
+fn rename_term(host: &str, value: &mut Value) {
+    if let Some(term) = value["term"].as_u64() {
+        value["term"] = json!(prefixed(host, &term.to_string()));
+    }
+}
+
+/// Renames whatever in a result names a conversation or a terminal.
+fn rename_result(host: &str, method: &str, result: &mut Value) {
+    match method {
+        "sessions.create" | "session.fork" | "session.update" => rename_info(host, result),
+        "session.open" => rename_info(host, &mut result["info"]),
+        "terminal.open" => rename_term(host, result),
+        "terminal.list" => result
+            .as_array_mut()
+            .into_iter()
+            .flatten()
+            .for_each(|item| rename_term(host, item)),
+        _ => {}
+    }
+}
+
+impl HostConfig {
+    fn destination(&self) -> ssh::Destination {
+        ssh::Destination {
+            address: self.address.clone().unwrap_or_else(|| self.name.clone()),
+            port: self.port,
+            identity_file: self.identity_file.clone(),
+        }
+    }
+}
+
+/// A name that can be part of an id and be given to `ssh`.
+fn usable_name(name: &str) -> bool {
+    ssh::valid_target(name)
+}
+
+impl Remote {
+    fn snapshot(&self) -> Value {
+        let config = lock(&self.config).clone();
+        let state = lock(&self.state);
+        json!({
+            "name": config.name,
+            "address": config.address,
+            "port": config.port,
+            "identity_file": config.identity_file,
+            "enabled": config.connect,
+            "route": config.route,
+            "directory": config.directory,
+            "status": state.status,
+            "message": state.message,
+            "forwarded": state.forwarded,
+            "user_home": state.user_home,
+            "platform": state.platform,
+        })
+    }
+
+    fn name(&self) -> String {
+        lock(&self.config).name.clone()
+    }
+
+    fn link(&self) -> Result<Link, String> {
+        lock(&self.link)
+            .clone()
+            .ok_or_else(|| format!("{} is not connected", self.name()))
+    }
+
+    fn change(&self, hub: &Hub, change: impl FnOnce(&mut State)) {
+        change(&mut lock(&self.state));
+        hub.broadcast(&json!({"event": "hosts", "data": hub.remotes.list()}));
+    }
+
+    /// Stops keeping the connection and closes it.
+    fn disconnect(&self) {
+        if let Some(stop) = lock(&self.stop).take() {
+            stop.cancel();
+        }
+        lock(&self.link).take();
+    }
+}
+
+impl Remotes {
+    pub fn list(&self) -> Value {
+        json!(
+            lock(&self.hosts)
+                .values()
+                .map(|remote| remote.snapshot())
+                .collect::<Vec<_>>()
+        )
+    }
+
+    fn get(&self, name: &str) -> Result<Arc<Remote>, String> {
+        lock(&self.hosts)
+            .get(name)
+            .cloned()
+            .ok_or_else(|| format!("there is no host named {name}"))
+    }
+
+    fn all(&self) -> Vec<Arc<Remote>> {
+        lock(&self.hosts).values().cloned().collect()
+    }
+
+    fn save(&self, hub: &Hub) -> Result<(), String> {
+        let configs: Vec<HostConfig> = self
+            .all()
+            .iter()
+            .map(|remote| lock(&remote.config).clone())
+            .collect();
+        hub.home.ensure().map_err(|error| error.to_string())?;
+        let target = file(hub);
+        let draft = target.with_extension("tmp");
+        std::fs::write(
+            &draft,
+            serde_json::to_vec_pretty(&configs).map_err(|e| e.to_string())?,
+        )
+        .and_then(|()| std::fs::rename(&draft, &target))
+        .map_err(|error| error.to_string())
+    }
+
+    /// Reads the saved hosts and connects to those that were connected.
+    pub fn restore(hub: &Arc<Hub>) {
+        let configs: Vec<HostConfig> = std::fs::read(file(hub))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        for config in configs {
+            if !ssh::valid_target(&config.name) {
+                continue;
+            }
+            let connect = config.connect;
+            let name = config.name.clone();
+            lock(&hub.remotes.hosts).insert(name.clone(), new_remote(config));
+            if connect {
+                let _ = hub.remotes.connect(hub, &name);
+            }
+        }
+    }
+
+    /// Adds a host, or changes one that is there. What is not given stays.
+    pub fn add(&self, hub: &Arc<Hub>, params: &Value) -> Result<(), String> {
+        let name = params["name"].as_str().unwrap_or_default().trim();
+        let given = |key: &str| {
+            params[key]
+                .as_str()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+        };
+        let address = given("address").filter(|address| address != name);
+        if !usable_name(name) || address.as_deref().is_some_and(|a| !ssh::valid_target(a)) {
+            return Err("enter a host from your SSH configuration, or user@host".into());
+        }
+        let route: Route = match params.get("route") {
+            Some(Value::Null) | None => Route::default(),
+            Some(value) => {
+                serde_json::from_value(value.clone()).map_err(|_| "unknown route".to_string())?
+            }
+        };
+        let directory = given("directory");
+        if directory
+            .as_deref()
+            .is_some_and(|d| !d.starts_with('/') || d.contains('\n'))
+        {
+            return Err("the folder on the host must be an absolute path".into());
+        }
+        let port = match &params["port"] {
+            Value::Null => None,
+            Value::String(text) if text.trim().is_empty() => None,
+            value => Some(
+                value
+                    .as_u64()
+                    .or_else(|| value.as_str()?.trim().parse().ok())
+                    .and_then(|port| u16::try_from(port).ok())
+                    .filter(|port| *port > 0)
+                    .ok_or("the port must be a number from 1 to 65535")?,
+            ),
+        };
+        let identity_file = given("identity_file");
+        if identity_file
+            .as_deref()
+            .is_some_and(|file| file.starts_with('-') || file.contains('\n'))
+        {
+            return Err("name the key file by its path".into());
+        }
+        let config = HostConfig {
+            name: name.to_string(),
+            address,
+            port,
+            identity_file,
+            route,
+            directory,
+            connect: true,
+        };
+        {
+            let mut hosts = lock(&self.hosts);
+            if let Some(old) = hosts.remove(name) {
+                old.disconnect();
+            }
+            hosts.insert(name.to_string(), new_remote(config));
+        }
+        self.save(hub)?;
+        self.connect(hub, name)
+    }
+
+    /// Forgets a host. What runs there keeps running.
+    pub fn remove(&self, hub: &Arc<Hub>, name: &str) -> Result<(), String> {
+        self.get(name)?.disconnect();
+        lock(&self.hosts).remove(name);
+        self.save(hub)?;
+        hub.broadcast(&json!({"event": "hosts", "data": self.list()}));
+        hub.sessions_changed();
+        Ok(())
+    }
+
+    pub fn connect(&self, hub: &Arc<Hub>, name: &str) -> Result<(), String> {
+        let remote = self.get(name)?;
+        lock(&remote.config).connect = true;
+        self.save(hub)?;
+        let mut stop = lock(&remote.stop);
+        if stop.as_ref().is_some_and(|stop| !stop.is_cancelled()) {
+            return Ok(());
+        }
+        let token = CancellationToken::new();
+        *stop = Some(token.clone());
+        drop(stop);
+        tokio::spawn(keep(Arc::downgrade(hub), remote, token));
+        Ok(())
+    }
+
+    /// Closes the connection on purpose. What runs there keeps running.
+    pub fn disconnect(&self, hub: &Arc<Hub>, name: &str) -> Result<(), String> {
+        let remote = self.get(name)?;
+        lock(&remote.config).connect = false;
+        self.save(hub)?;
+        remote.disconnect();
+        remote.change(hub, |state| {
+            state.status = Status::Disconnected;
+            state.message.clear();
+        });
+        hub.sessions_changed();
+        Ok(())
+    }
+
+    /// Closes every connection, when this daemon ends.
+    pub fn close_all(&self) {
+        for remote in self.all() {
+            remote.disconnect();
+        }
+    }
+
+    /// The conversations on every host, as last heard.
+    pub fn sessions(&self) -> Vec<Value> {
+        self.all()
+            .iter()
+            .flat_map(|remote| {
+                let state = lock(&remote.state);
+                let offline = state.status != Status::Connected;
+                state
+                    .sessions
+                    .iter()
+                    .map(|session| {
+                        let mut session = session.clone();
+                        if offline {
+                            session["offline"] = json!(true);
+                            session["running"] = json!(false);
+                            session["waiting"] = json!(false);
+                        }
+                        session
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    /// Passes a client's request to a host. The reply goes straight back to
+    /// the client, in order with the host's events.
+    pub fn pass(
+        &self,
+        host: &str,
+        client: u64,
+        id: Value,
+        method: &str,
+        params: Value,
+    ) -> Result<(), String> {
+        let link = self.get(host)?.link()?;
+        link.send(
+            method,
+            params,
+            Waiting::Client {
+                client,
+                id,
+                method: method.to_string(),
+            },
+        );
+        Ok(())
+    }
+
+    /// Asks a host something on this daemon's own behalf.
+    pub async fn call(&self, host: &str, method: &str, params: Value) -> Result<Value, String> {
+        self.get(host)?.link()?.call(method, params).await
+    }
+
+    pub fn connected(&self) -> Vec<String> {
+        self.all()
+            .iter()
+            .filter(|remote| lock(&remote.link).is_some())
+            .map(|remote| remote.name())
+            .collect()
+    }
+
+    async fn forwarder(&self, hub: &Arc<Hub>) -> Result<Forwarder, String> {
+        let mut slot = self.forwarder.lock().await;
+        if let Some(forwarder) = slot.as_ref() {
+            return Ok(forwarder.clone());
+        }
+        let forwarder = Forwarder::start(Arc::downgrade(hub))
+            .await
+            .map_err(|error| format!("cannot forward model requests: {error}"))?;
+        *slot = Some(forwarder.clone());
+        Ok(forwarder)
+    }
+
+    /// Gives every connected host the model services again, after a change.
+    pub fn settings_changed(&self, hub: &Arc<Hub>) {
+        for remote in self.all() {
+            if let Ok(link) = remote.link() {
+                let hub = hub.clone();
+                tokio::spawn(async move {
+                    if let Err(error) = configure(&hub, &remote, &link).await {
+                        remote.change(&hub, |state| state.message = error);
+                    }
+                });
+            }
+        }
+    }
+}
+
+fn new_remote(config: HostConfig) -> Arc<Remote> {
+    Arc::new(Remote {
+        config: Mutex::new(config),
+        state: Mutex::new(State {
+            status: Status::Disconnected,
+            message: String::new(),
+            forwarded: Vec::new(),
+            user_home: String::new(),
+            platform: String::new(),
+            sessions: Vec::new(),
+        }),
+        link: Mutex::new(None),
+        stop: Mutex::new(None),
+    })
+}
+
+/// Keeps a connection to a host until told to stop. The first failure is
+/// reported and left to the user; a connection that drops is made again.
+async fn keep(hub: Weak<Hub>, remote: Arc<Remote>, stop: CancellationToken) {
+    let mut worked = false;
+    let mut wait = Duration::from_secs(1);
+    loop {
+        let attempt = {
+            let Some(hub) = hub.upgrade() else { return };
+            if !worked {
+                remote.change(&hub, |state| {
+                    state.status = Status::Connecting;
+                    state.message.clear();
+                });
+            }
+            tokio::select! {
+                _ = stop.cancelled() => return,
+                attempt = tokio::time::timeout(CONNECT_TIMEOUT, connect(&hub, &remote, &stop)) => {
+                    attempt.unwrap_or_else(|_| Err("connecting took too long".into()))
+                }
+            }
+        };
+        let problem = match attempt {
+            Ok(lost) => {
+                worked = true;
+                wait = Duration::from_secs(1);
+                tokio::select! {
+                    _ = stop.cancelled() => return,
+                    reason = lost => reason.unwrap_or_else(|_| "the connection was lost".into()),
+                }
+            }
+            Err(error) => error,
+        };
+        {
+            let Some(hub) = hub.upgrade() else { return };
+            if stop.is_cancelled() {
+                return;
+            }
+            lock(&remote.link).take();
+            let status = if worked {
+                Status::Reconnecting
+            } else {
+                stop.cancel();
+                Status::Failed
+            };
+            remote.change(&hub, |state| {
+                state.status = status;
+                state.message = problem;
+            });
+            hub.sessions_changed();
+        }
+        tokio::select! {
+            _ = stop.cancelled() => return,
+            _ = tokio::time::sleep(wait) => {}
+        }
+        wait = (wait * 2).min(LONGEST_WAIT);
+    }
+}
+
+/// POSIX `cksum`, which every host has: whether its `irisd` is this one.
+pub fn checksum(bytes: &[u8]) -> String {
+    let mut table = [0u32; 256];
+    for (index, entry) in table.iter_mut().enumerate() {
+        let mut value = (index as u32) << 24;
+        for _ in 0..8 {
+            value = if value & 0x8000_0000 != 0 {
+                (value << 1) ^ 0x04C1_1DB7
+            } else {
+                value << 1
+            };
+        }
+        *entry = value;
+    }
+    let step = |crc: u32, byte: u8| (crc << 8) ^ table[(((crc >> 24) as u8) ^ byte) as usize];
+    let mut crc = bytes.iter().fold(0, |crc, byte| step(crc, *byte));
+    let mut length = bytes.len() as u64;
+    while length > 0 {
+        crc = step(crc, length as u8);
+        length >>= 8;
+    }
+    format!("{} {}", !crc, bytes.len())
+}
+
+/// What `uname -sm` prints on this computer.
+fn local_platform() -> &'static str {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => "Darwin arm64",
+        ("macos", "x86_64") => "Darwin x86_64",
+        ("linux", "x86_64") => "Linux x86_64",
+        ("linux", "aarch64") => "Linux aarch64",
+        _ => "unknown",
+    }
+}
+
+/// The `irisd` to install on a host of `platform`.
+fn build_for(platform: &str) -> Result<PathBuf, String> {
+    let own = std::env::current_exe().map_err(|error| error.to_string())?;
+    if platform == local_platform() {
+        return Ok(own);
+    }
+    let name = format!("irisd-{}", platform.to_lowercase().replace(' ', "-"));
+    let folder = std::env::var_os("IRIS_REMOTE_BUILDS").map_or_else(
+        || own.parent().map(|p| p.join("remote")).unwrap_or_default(),
+        PathBuf::from,
+    );
+    let build = folder.join(&name);
+    if build.is_file() {
+        Ok(build)
+    } else {
+        Err(format!(
+            "this copy of Iris has no irisd for {platform} (it looked for {})",
+            build.display()
+        ))
+    }
+}
+
+/// Installs `irisd` on the host if it is missing or different. Returns the
+/// host's platform, home folder and the checksum it should be running.
+async fn deploy(
+    host: &ssh::Destination,
+    directory: &str,
+    step: &(dyn Fn(&str) + Sync),
+) -> Result<(String, String, String), String> {
+    let probe = format!(
+        "set -e; d={directory}; uname -sm; printf '%s\\n' \"$HOME\"; if [ -x \"$d/bin/irisd\" ]; then cksum < \"$d/bin/irisd\"; else echo none; fi"
+    );
+    let printed = ssh::run(host, &probe, None).await?;
+    let lines: Vec<&str> = printed.lines().map(str::trim).collect();
+    // A login script may print first: the answers are the last three lines.
+    let [.., platform, home, installed] = lines.as_slice() else {
+        return Err(format!("the host gave an unexpected answer:\n{printed}"));
+    };
+    let build = build_for(platform)?;
+    let bytes = std::fs::read(&build).map_err(|error| format!("{}: {error}", build.display()))?;
+    let wanted = checksum(&bytes);
+    let installed: Vec<&str> = installed.split_whitespace().collect();
+    if installed.join(" ") != wanted {
+        step(&format!(
+            "Installing irisd ({} MB)…",
+            bytes.len().div_ceil(1 << 20)
+        ));
+        // Written beside and renamed over, so a running copy is untouched.
+        let install = format!(
+            "set -e; umask 077; d={directory}; mkdir -p \"$d/bin\"; cat > \"$d/bin/irisd.new\"; chmod 700 \"$d/bin/irisd.new\"; mv -f \"$d/bin/irisd.new\" \"$d/bin/irisd\""
+        );
+        ssh::run(host, &install, Some(&bytes))
+            .await
+            .map_err(|error| format!("could not install irisd on the host: {error}"))?;
+    }
+    Ok((platform.to_string(), home.to_string(), wanted))
+}
+
+/// The port in `Allocated port 40000 for remote forward to ...`.
+fn allocated_port(line: &str) -> Option<u16> {
+    line.strip_prefix("Allocated port ")?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
+}
+
+/// Runs `irisd attach` over SSH. The receiver fires, with the reason, when
+/// the connection ends.
+async fn attach(
+    hub: &Arc<Hub>,
+    remote: &Arc<Remote>,
+    host: &ssh::Destination,
+    directory: &str,
+    forward_to: Option<u16>,
+    stop: &CancellationToken,
+) -> Result<(Link, oneshot::Receiver<String>), String> {
+    let script = format!("d={directory}; IRIS_HOME=\"$d\" exec \"$d/bin/irisd\" attach");
+    // Through a login shell, so commands find the programs the user's find.
+    let login = format!("exec sh -c {}", ssh::quote(&script));
+    let outer = format!(
+        "sh -c {} {}",
+        ssh::quote("exec \"${SHELL:-/bin/sh}\" -lc \"$0\""),
+        ssh::quote(&login)
+    );
+    let mut command = host.command();
+    command.arg("-T");
+    if let Some(port) = forward_to {
+        command
+            .arg("-o")
+            .arg("ExitOnForwardFailure=yes")
+            .arg("-R")
+            .arg(format!("127.0.0.1:0:127.0.0.1:{port}"));
+    }
+    let mut child = command
+        .arg(&host.address)
+        .arg(outer)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("could not run ssh: {error}"))?;
+    let mut input = child.stdin.take().ok_or("ssh has no input")?;
+    let output = child.stdout.take().ok_or("ssh has no output")?;
+    let errors = child.stderr.take().ok_or("ssh has no error output")?;
+
+    let (port_sender, port_receiver) = oneshot::channel();
+    let said = Arc::new(Mutex::new(String::new()));
+    let hearing = said.clone();
+    let listening = tokio::spawn(async move {
+        let mut lines = BufReader::new(errors).lines();
+        let mut port_sender = Some(port_sender);
+        while let Ok(Some(line)) = lines.next_line().await {
+            if let Some(port) = allocated_port(&line)
+                && let Some(sender) = port_sender.take()
+            {
+                let _ = sender.send(port);
+                continue;
+            }
+            let mut all = lock(&hearing);
+            all.push_str(&line);
+            all.push('\n');
+            if all.len() > 8_000 {
+                let mut cut = all.len() - 4_000;
+                while !all.is_char_boundary(cut) {
+                    cut += 1;
+                }
+                all.drain(..cut);
+            }
+        }
+    });
+    let tunnel = match forward_to {
+        // ssh says which port it got before anything else happens.
+        Some(_) => match tokio::time::timeout(Duration::from_secs(30), port_receiver).await {
+            Ok(Ok(port)) => Some(port),
+            _ => {
+                let _ = child.kill().await;
+                let _ = listening.await;
+                return Err(ssh::explain(&lock(&said)));
+            }
+        },
+        None => None,
+    };
+
+    let (out, mut outgoing) = mpsc::unbounded_channel::<String>();
+    tokio::spawn(async move {
+        while let Some(mut line) = outgoing.recv().await {
+            line.push('\n');
+            if input.write_all(line.as_bytes()).await.is_err() {
+                break;
+            }
+        }
+    });
+    let link = Link {
+        out,
+        waiting: Arc::default(),
+        next: Arc::new(AtomicU64::new(1)),
+        tunnel,
+    };
+    let (lost_sender, lost) = oneshot::channel();
+    let waiting = link.waiting.clone();
+    let reading = Reading {
+        hub: Arc::downgrade(hub),
+        remote: remote.clone(),
+        waiting: waiting.clone(),
+    };
+    let stop = stop.clone();
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(output).lines();
+        loop {
+            let line = tokio::select! {
+                _ = stop.cancelled() => break,
+                line = lines.next_line() => line,
+            };
+            match line {
+                // Anything that is not a message is a login script talking.
+                Ok(Some(line)) => {
+                    if let Ok(message) = serde_json::from_str::<Value>(&line) {
+                        reading.take(message);
+                    }
+                }
+                _ => break,
+            }
+        }
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+        let _ = tokio::time::timeout(Duration::from_secs(1), listening).await;
+        reading.give_up();
+        let _ = lost_sender.send(ssh::explain(&lock(&said)));
+    });
+    Ok((link, lost))
+}
+
+/// The side that hears what a host says.
+struct Reading {
+    hub: Weak<Hub>,
+    remote: Arc<Remote>,
+    waiting: Arc<Mutex<HashMap<u64, Waiting>>>,
+}
+
+impl Reading {
+    fn take(&self, mut message: Value) {
+        let Some(hub) = self.hub.upgrade() else {
+            return;
+        };
+        let host = self.remote.name();
+        if message.get("event").is_some() {
+            return self.event(&hub, &host, message);
+        }
+        let Some(waiting) = message["id"]
+            .as_u64()
+            .and_then(|id| lock(&self.waiting).remove(&id))
+        else {
+            return;
+        };
+        let error = message["error"]["message"].as_str().map(str::to_string);
+        match waiting {
+            Waiting::Here(sender) => {
+                let _ = sender.send(match error {
+                    Some(error) => Err(error),
+                    None => Ok(message["result"].take()),
+                });
+            }
+            Waiting::Client { client, id, method } => {
+                message["id"] = id;
+                if error.is_none() {
+                    rename_result(&host, &method, &mut message["result"]);
+                    // Before the next line is read, so no event is missed.
+                    if method == "session.open"
+                        && let Some(session) = message["result"]["info"]["id"].as_str()
+                    {
+                        hub.watch(client, session);
+                    }
+                }
+                hub.send_to(client, &message);
+            }
+        }
+    }
+
+    fn event(&self, hub: &Arc<Hub>, host: &str, mut message: Value) {
+        let kind = message["event"].as_str().unwrap_or_default().to_string();
+        let session = message["session"].as_str().map(|id| prefixed(host, id));
+        if let Some(session) = &session {
+            message["session"] = json!(session);
+        }
+        match kind.as_str() {
+            "session" => {
+                if let Some(session) = &session {
+                    hub.send_to_watchers(session, &message);
+                }
+            }
+            "terminal" | "terminal_exit" => {
+                rename_term(host, &mut message);
+                if let Some(session) = &session {
+                    hub.send_to_watchers(session, &message);
+                }
+            }
+            "finished" | "attention" => hub.broadcast(&message),
+            "sessions" => {
+                let mut list = message["data"].as_array().cloned().unwrap_or_default();
+                list.iter_mut().for_each(|info| rename_info(host, info));
+                lock(&self.remote.state).sessions = list;
+                hub.sessions_changed();
+            }
+            // The host's own settings are not this app's.
+            _ => {}
+        }
+    }
+
+    /// Answers everything still waiting once the connection is gone.
+    fn give_up(&self) {
+        let waiting: Vec<Waiting> = lock(&self.waiting).drain().map(|(_, w)| w).collect();
+        let Some(hub) = self.hub.upgrade() else {
+            return;
+        };
+        let message = format!("the connection to {} was lost", self.remote.name());
+        for entry in waiting {
+            match entry {
+                Waiting::Client { client, id, .. } => {
+                    hub.send_to(client, &json!({"id": id, "error": {"message": message}}));
+                }
+                Waiting::Here(sender) => {
+                    let _ = sender.send(Err(message.clone()));
+                }
+            }
+        }
+    }
+}
+
+/// Installs, attaches and sets up. The receiver fires when the line drops.
+async fn connect(
+    hub: &Arc<Hub>,
+    remote: &Arc<Remote>,
+    stop: &CancellationToken,
+) -> Result<oneshot::Receiver<String>, String> {
+    let config = lock(&remote.config).clone();
+    let directory = match &config.directory {
+        Some(directory) => ssh::quote(directory),
+        None => format!("\"{DEFAULT_HOME}\""),
+    };
+    let host = config.destination();
+    // What is being done is said on the host's card: installing takes a while.
+    let step = |text: &str| {
+        remote.change(hub, |state| state.message = text.to_string());
+    };
+    step("Checking the host…");
+    let (platform, user_home, wanted) = deploy(&host, &directory, &step).await?;
+    step("Starting irisd…");
+    let mut forward_to = match config.route {
+        Route::Direct => None,
+        _ => Some(hub.remotes.forwarder(hub).await?.port),
+    };
+    let mut note = String::new();
+    // A second attach follows replacing an older daemon.
+    let mut replaced = false;
+    loop {
+        let attached = attach(hub, remote, &host, &directory, forward_to, stop).await;
+        let (link, mut lost) = match attached {
+            Ok(attached) => attached,
+            // A host may refuse tunnels: it can still work without one.
+            Err(error)
+                if forward_to.is_some()
+                    && config.route == Route::Auto
+                    && error.contains("forwarding failed") =>
+            {
+                forward_to = None;
+                note = "This host does not allow forwarding, so it must reach the model services itself.".into();
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        let hello = tokio::select! {
+            hello = link.call("hello", json!({"protocol": PROTOCOL})) => hello,
+            reason = &mut lost => {
+                return Err(reason.unwrap_or_else(|_| "the connection was lost".into()));
+            }
+        };
+        let hello = hello.map_err(|error| {
+            format!("the irisd already running on the host cannot be used: {error}")
+        })?;
+        // The program was just installed, but a daemon started earlier may
+        // still be the old one.
+        if hello["build"] != wanted.as_str() && !replaced {
+            let status = link.call("daemon.status", json!({})).await?;
+            let idle =
+                status["working"].as_array().is_some_and(Vec::is_empty) && status["commands"] == 0;
+            if idle {
+                let _ = link.call("shutdown", json!({})).await;
+                drop(link);
+                let _ = tokio::time::timeout(Duration::from_secs(10), lost).await;
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                replaced = true;
+                continue;
+            }
+            note = "An older irisd on this host is finishing its work. It is replaced when Iris connects while it is idle.".into();
+        }
+        *lock(&remote.link) = Some(link.clone());
+        configure(hub, remote, &link).await?;
+        let mut sessions = link
+            .call("sessions.list", json!({}))
+            .await?
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let name = remote.name();
+        sessions
+            .iter_mut()
+            .for_each(|info| rename_info(&name, info));
+        remote.change(hub, |state| {
+            state.status = Status::Connected;
+            state.message = note.clone();
+            state.platform = platform.clone();
+            state.user_home = user_home.clone();
+            state.sessions = sessions;
+        });
+        hub.sessions_changed();
+        return Ok(lost);
+    }
+}
+
+/// An address that means this computer, which a host cannot mean by it.
+fn is_loopback(address: &str) -> bool {
+    reqwest::Url::parse(address)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_string))
+        .is_some_and(|host| {
+            matches!(host.as_str(), "localhost" | "[::1]") || host.starts_with("127.")
+        })
+}
+
+/// Gives the host the model services. Keys go into its memory only; for the
+/// services reached through this computer they do not go at all.
+async fn configure(hub: &Arc<Hub>, remote: &Arc<Remote>, link: &Link) -> Result<(), String> {
+    let route = lock(&remote.config).route;
+    let config = hub.config()?;
+    let unreachable: Vec<String> = if route == Route::Auto && link.tunnel.is_some() {
+        let urls: Vec<&str> = config
+            .providers
+            .values()
+            .map(|provider| provider.base_url.as_str())
+            .filter(|url| !is_loopback(url))
+            .collect();
+        link.call("net.reachable", json!({"urls": urls}))
+            .await?
+            .get("unreachable")
+            .cloned()
+            .and_then(|list| serde_json::from_value(list).ok())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let forwarder = hub.remotes.forwarder(hub).await?;
+    let mut providers = Map::new();
+    let mut forwarded = Vec::new();
+    for (name, provider) in &config.providers {
+        let key = hub.key(name, provider).ok().flatten();
+        let through = match route {
+            Route::Forward => true,
+            Route::Direct => false,
+            Route::Auto => {
+                is_loopback(&provider.base_url) || unreachable.contains(&provider.base_url)
+            }
+        };
+        let mut sent: Provider = provider.clone();
+        sent.api_key_env = None;
+        sent.api_key = key;
+        if through && let Some(port) = link.tunnel {
+            sent.base_url = forwarder.address(port, name, provider);
+            sent.api_key = sent.api_key.map(|_| PLACEHOLDER.to_string());
+            sent.headers.clear();
+            forwarded.push(name.clone());
+        }
+        providers.insert(
+            name.clone(),
+            serde_json::to_value(sent).map_err(|error| error.to_string())?,
+        );
+    }
+    link.call(
+        "remote.configure",
+        json!({
+            "providers": providers,
+            "default": config.default,
+        }),
+    )
+    .await?;
+    remote.change(hub, |state| state.forwarded = forwarded);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_checksum_is_the_one_cksum_prints() {
+        let temp = tempfile::tempdir().unwrap();
+        for bytes in [&b""[..], b"hello\n", &[0u8, 255, 7].repeat(100_000)] {
+            let path = temp.path().join("f");
+            std::fs::write(&path, bytes).unwrap();
+            let printed = std::process::Command::new("cksum")
+                .stdin(std::fs::File::open(&path).unwrap())
+                .output()
+                .unwrap();
+            let printed = String::from_utf8(printed.stdout).unwrap();
+            assert_eq!(
+                printed
+                    .split_whitespace()
+                    .take(2)
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                checksum(bytes)
+            );
+        }
+    }
+
+    #[test]
+    fn a_linux_host_gets_the_linux_build() {
+        let temp = tempfile::tempdir().unwrap();
+        // Only this test sets the variable.
+        unsafe { std::env::set_var("IRIS_REMOTE_BUILDS", temp.path()) };
+        let missing = build_for("Linux x86_64").unwrap_err();
+        assert!(missing.contains("no irisd for Linux x86_64"), "{missing}");
+        for (platform, file) in [
+            ("Linux x86_64", "irisd-linux-x86_64"),
+            ("Linux aarch64", "irisd-linux-aarch64"),
+        ] {
+            std::fs::write(temp.path().join(file), "elf").unwrap();
+            assert_eq!(build_for(platform).unwrap(), temp.path().join(file));
+        }
+        assert_eq!(
+            build_for(local_platform()).unwrap(),
+            std::env::current_exe().unwrap()
+        );
+    }
+
+    #[test]
+    fn ssh_says_which_port_it_got() {
+        assert_eq!(
+            allocated_port("Allocated port 62447 for remote forward to 127.0.0.1:9"),
+            Some(62447)
+        );
+        assert_eq!(allocated_port("Warning: something"), None);
+    }
+}

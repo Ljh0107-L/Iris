@@ -1,0 +1,394 @@
+//! Files and commands.
+
+mod support;
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use iris::control::Control;
+use iris::message::{Protocol, ToolCall};
+use iris::tools::{self, CallContext, ToolOutput, Toolbox};
+use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
+
+struct Fixture {
+    temp: tempfile::TempDir,
+    context: CallContext,
+}
+
+fn fixture() -> Fixture {
+    let temp = tempfile::tempdir().unwrap();
+    let outputs = temp.path().join("outputs");
+    std::fs::create_dir_all(&outputs).unwrap();
+    let toolbox = Arc::new(Toolbox::new(
+        temp.path().to_path_buf(),
+        outputs,
+        1_000,
+        // Cargo sets this variable for tests; commands must not see it.
+        vec!["CARGO_PKG_NAME".into()],
+        support::harness::provider(Protocol::Anthropic, "http://127.0.0.1:9"),
+    ));
+    let (events, _) = tokio::sync::mpsc::unbounded_channel();
+    let control = Control::default();
+    Fixture {
+        temp,
+        context: CallContext {
+            toolbox,
+            control,
+            stop: CancellationToken::new(),
+            events,
+            from: None,
+        },
+    }
+}
+
+impl Fixture {
+    async fn call(&self, name: &str, arguments: Value) -> ToolOutput {
+        let call = ToolCall {
+            id: "1".into(),
+            name: name.into(),
+            arguments: arguments.to_string(),
+        };
+        tools::run(&call, &self.context).await
+    }
+
+    async fn shell(&self, command: &str) -> ToolOutput {
+        self.call("exec_command", json!({"command": command})).await
+    }
+
+    fn write(&self, name: &str, content: &str) {
+        std::fs::write(self.temp.path().join(name), content).unwrap();
+    }
+
+    /// The process id a command writes. On a busy machine the shell can
+    /// start well after the wait for it has run out.
+    async fn pid(&self, name: &str) -> i32 {
+        let began = Instant::now();
+        loop {
+            let text = std::fs::read_to_string(self.temp.path().join(name)).unwrap_or_default();
+            if text.ends_with('\n')
+                && let Ok(pid) = text.trim().parse()
+            {
+                return pid;
+            }
+            assert!(
+                began.elapsed() < Duration::from_secs(20),
+                "{name} was never written"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    fn read(&self, name: &str) -> String {
+        std::fs::read_to_string(self.temp.path().join(name)).unwrap()
+    }
+}
+
+#[tokio::test]
+async fn reading_files() {
+    let f = fixture();
+    f.write(
+        "lines.txt",
+        &(1..=5000)
+            .map(|n| format!("line {n}\n"))
+            .collect::<String>(),
+    );
+    let out = f.call("read_file", json!({"path": "lines.txt"})).await;
+    assert!(out.output.contains("     1\tline 1\n"));
+    assert!(out.output.contains("continue with offset="));
+    let out = f
+        .call(
+            "read_file",
+            json!({"path": "lines.txt", "offset": 4999, "limit": 10}),
+        )
+        .await;
+    assert!(out.output.contains("line 5000") && !out.output.contains("continue"));
+    std::fs::write(f.temp.path().join("bin"), [0u8, 1, 2]).unwrap();
+    for (path, reason) in [
+        ("bin", "binary"),
+        (".", "directory"),
+        ("absent", "No such file"),
+    ] {
+        let out = f.call("read_file", json!({"path": path})).await;
+        assert!(out.is_error && out.output.contains(reason), "{out:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_change_by_the_user_is_never_silently_overwritten() {
+    let f = fixture();
+    f.write("file", "one\ntwo\n");
+    let write = json!({"path": "file", "content": "mine\n"});
+    let out = f.call("write_file", write.clone()).await;
+    assert!(out.is_error && out.output.contains("read all of it first"));
+
+    f.call("read_file", json!({"path": "file", "limit": 1}))
+        .await;
+    assert!(
+        f.call("write_file", write.clone()).await.is_error,
+        "a partial read"
+    );
+
+    f.call("read_file", json!({"path": "file"})).await;
+    f.write("file", "one\ntwo\nthe user's line\n");
+    let out = f.call("write_file", write.clone()).await;
+    assert!(out.is_error && out.output.contains("changed after you read it"));
+
+    // An exact edit keeps the user's line, says so, and still blocks a rewrite.
+    let out = f
+        .call(
+            "edit_file",
+            json!({"path": "file", "old_string": "two", "new_string": "2"}),
+        )
+        .await;
+    assert!(!out.is_error && out.output.contains("other changes"));
+    assert_eq!(f.read("file"), "one\n2\nthe user's line\n");
+    assert!(f.call("write_file", write.clone()).await.is_error);
+
+    f.call("read_file", json!({"path": "file"})).await;
+    assert!(!f.call("write_file", write).await.is_error);
+    assert_eq!(f.read("file"), "mine\n");
+    let out = f
+        .call(
+            "write_file",
+            json!({"path": "new/deep/file", "content": "x"}),
+        )
+        .await;
+    assert!(!out.is_error);
+}
+
+#[tokio::test]
+async fn failed_edits_say_why() {
+    let f = fixture();
+    f.write("file", "a\n    indented\nsame\nsame\n");
+    for (old, reason) in [
+        ("missing", "was not found"),
+        ("a\n  indented", "different whitespace"),
+        ("same", "appears 2 times"),
+        ("", "is empty"),
+    ] {
+        let out = f
+            .call(
+                "edit_file",
+                json!({"path": "file", "old_string": old, "new_string": "z"}),
+            )
+            .await;
+        assert!(out.is_error && out.output.contains(reason), "{out:?}");
+    }
+    let out = f
+        .call(
+            "edit_file",
+            json!({"path": "file", "old_string": "same", "new_string": "z", "replace_all": true}),
+        )
+        .await;
+    assert!(out.output.contains("2 replacements"));
+    assert_eq!(f.read("file"), "a\n    indented\nz\nz\n");
+}
+
+#[tokio::test]
+async fn command_results() {
+    let f = fixture();
+    assert!(!f.shell("true").await.is_error);
+    assert!(f.shell("exit 3").await.is_error);
+    assert!(
+        !f.shell("echo x | grep y").await.is_error,
+        "no match is an answer"
+    );
+    assert!(f.shell("grep x /nonexistent-file").await.is_error);
+    let out = f.shell("echo out; echo err >&2; echo again").await;
+    assert!(out.output.contains("out\nerr\nagain"), "{out:?}");
+    let out = f
+        .shell("echo \"[$CARGO_PKG_NAME][$PAGER][$NO_COLOR][$TERM]\"")
+        .await;
+    assert!(out.output.contains("[][cat][1][dumb]"), "{out:?}");
+    f.write("sub-file", "");
+    let out = f
+        .call(
+            "exec_command",
+            json!({"command": "pwd", "workdir": "sub-file"}),
+        )
+        .await;
+    assert!(out.is_error && out.output.contains("not a directory"));
+}
+
+#[tokio::test]
+async fn long_output_is_cut_for_the_model_and_whole_on_disk() {
+    let f = fixture();
+    let out = f.shell("seq 1 20000").await;
+    assert!(out.output.chars().count() < 1_500);
+    assert!(out.output.contains("characters omitted") && out.output.contains("20000"));
+    let path = out
+        .output
+        .split("[full output: ")
+        .nth(1)
+        .and_then(|rest| rest.split(']').next())
+        .expect("the path of the full output");
+    assert_eq!(
+        std::fs::read_to_string(path).unwrap().lines().count(),
+        20000
+    );
+}
+
+#[tokio::test]
+async fn long_commands_can_be_read_fed_and_stopped() {
+    let f = fixture();
+    let out = f
+        .call(
+            "exec_command",
+            // The command blocks on input; the wait only has to outlast a
+            // slow start.
+            json!({"command": "echo ready; read name; echo \"hello $name\"", "wait_ms": 3000, "interactive": true}),
+        )
+        .await;
+    assert!(out.output.contains("in the background with id 1") && out.output.contains("ready"));
+    let out = f
+        .call(
+            "write_command",
+            json!({"id": 1, "input": "iris\n", "wait_ms": 5000}),
+        )
+        .await;
+    assert!(out.output.contains("hello iris") && out.output.contains("Exit code: 0"));
+    assert!(!out.output.contains("ready"), "output is reported once");
+
+    f.call(
+        "exec_command",
+        json!({"command": "cat", "wait_ms": 250, "interactive": true}),
+    )
+    .await;
+    let out = f
+        .call(
+            "write_command",
+            json!({"id": 2, "input": "last\n", "close_input": true}),
+        )
+        .await;
+    assert!(out.output.contains("last") && out.output.contains("Exit code: 0"));
+
+    let out = f.call("stop_command", json!({"id": 99})).await;
+    assert!(out.is_error);
+}
+
+#[tokio::test]
+async fn a_command_that_asks_for_input_does_not_hang() {
+    let f = fixture();
+    let began = Instant::now();
+    let out = f
+        .call(
+            "exec_command",
+            json!({"command": "echo asking; read name || echo nobody; cat", "wait_ms": 60000}),
+        )
+        .await;
+    assert!(began.elapsed() < Duration::from_secs(5));
+    assert!(out.output.contains("nobody") && out.output.contains("Exit code: 0"));
+    // Typing into a command that took no input says what to do.
+    f.call(
+        "exec_command",
+        json!({"command": "sleep 30", "wait_ms": 250}),
+    )
+    .await;
+    let out = f
+        .call("write_command", json!({"id": 2, "input": "y\n"}))
+        .await;
+    assert!(
+        out.is_error && out.output.contains("input is closed"),
+        "{}",
+        out.output
+    );
+}
+
+fn alive(pid: i32) -> bool {
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+#[tokio::test]
+async fn stopping_a_command_ends_what_it_started() {
+    let f = fixture();
+    f.call(
+        "exec_command",
+        json!({"command": "sleep 60 & echo $! > child.pid; wait", "wait_ms": 500}),
+    )
+    .await;
+    let child = f.pid("child.pid").await;
+    assert!(alive(child));
+    let out = f.call("stop_command", json!({"id": 1})).await;
+    assert!(out.output.starts_with("Stopped."));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!alive(child), "a grandchild survived");
+
+    // A command that ignores SIGTERM is killed.
+    f.call(
+        "exec_command",
+        json!({"command": "trap '' TERM; echo $$ > stubborn.pid; sleep 60", "wait_ms": 500}),
+    )
+    .await;
+    f.pid("stubborn.pid").await;
+    let began = Instant::now();
+    f.call("stop_command", json!({"id": 2})).await;
+    assert!(began.elapsed() < Duration::from_secs(3));
+    assert!(f.context.toolbox.processes.running().is_empty());
+}
+
+#[tokio::test]
+async fn dropping_the_toolbox_leaves_nothing_running() {
+    let f = fixture();
+    f.call(
+        "exec_command",
+        json!({"command": "echo $$ > leader.pid; sleep 60", "wait_ms": 500}),
+    )
+    .await;
+    let pid = f.pid("leader.pid").await;
+    f.context.toolbox.processes.kill_all();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!alive(pid));
+}
+
+#[tokio::test]
+async fn a_command_that_leaves_a_child_behind_still_returns() {
+    let f = fixture();
+    let began = Instant::now();
+    let out = f.shell("sleep 20 & echo done").await;
+    assert!(began.elapsed() < Duration::from_secs(5));
+    assert!(out.output.contains("done") && out.output.contains("Exit code: 0"));
+    f.context.toolbox.processes.kill_all();
+}
+
+#[tokio::test]
+async fn kill_all_reaches_children_of_a_command_that_already_exited() {
+    let f = fixture();
+    let out = f
+        .shell("sleep 30 >/dev/null 2>&1 & echo $! > orphan.pid")
+        .await;
+    assert!(out.output.contains("Exit code: 0"));
+    let orphan = f.pid("orphan.pid").await;
+    assert!(alive(orphan));
+    f.context.toolbox.processes.kill_all();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!alive(orphan), "it outlived Iris");
+}
+
+#[tokio::test]
+async fn characters_split_between_reads_stay_whole() {
+    let mut f = fixture();
+    let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+    f.context.events = events;
+    // The three bytes of one character, written in two pieces around the
+    // point where the first report is made.
+    let first = f
+        .call(
+            "exec_command",
+            json!({"command": "printf 'a\\344\\270'; sleep 0.8; printf '\\255b'", "wait_ms": 300}),
+        )
+        .await;
+    let second = f
+        .call("write_command", json!({"id": 1, "wait_ms": 5000}))
+        .await;
+    let reported = format!("{}{}", first.output, second.output);
+    assert!(!reported.contains('\u{fffd}'), "{reported:?}");
+    assert!(second.output.contains("中b"), "{second:?}");
+    let mut live = String::new();
+    while let Ok(event) = received.try_recv() {
+        if let iris::event::Event::CommandOutput { chunk, .. } = event {
+            live.push_str(&chunk);
+        }
+    }
+    assert_eq!(live, "a中b");
+}

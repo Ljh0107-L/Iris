@@ -1,0 +1,208 @@
+//! Stream shapes the documents call out, replayed straight into the parsers.
+
+use serde_json::json;
+
+use super::*;
+
+fn feed(protocol: Protocol, events: &[Value]) -> (Box<dyn Parser>, Vec<Update>) {
+    let mut parser = parser(protocol);
+    let mut updates = Vec::new();
+    for value in events {
+        let event = SseEvent {
+            event: None,
+            data: value.to_string(),
+        };
+        parser.feed(&event, &mut updates).expect("a valid event");
+    }
+    (parser, updates)
+}
+
+fn raws(blocks: &[Block]) -> Vec<Value> {
+    blocks.iter().filter_map(|b| b.raw.clone()).collect()
+}
+
+#[test]
+fn anthropic_keeps_blocks_as_received() {
+    let start = |i: u64, block: Value| json!({"type": "content_block_start", "index": i, "content_block": block});
+    let delta =
+        |i: u64, delta: Value| json!({"type": "content_block_delta", "index": i, "delta": delta});
+    let stop = |i: u64| json!({"type": "content_block_stop", "index": i});
+    let (parser, _) = feed(
+        Protocol::Anthropic,
+        &[
+            json!({"type": "message_start", "message": {"usage": {"input_tokens": 5,
+                "cache_creation_input_tokens": 10, "cache_read_input_tokens": 100}}}),
+            json!({"type": "ping"}),
+            // Omitted thinking: empty text, only a signature.
+            start(
+                0,
+                json!({"type": "thinking", "thinking": "", "signature": ""}),
+            ),
+            delta(0, json!({"type": "signature_delta", "signature": "S"})),
+            stop(0),
+            start(1, json!({"type": "redacted_thinking", "data": "opaque"})),
+            stop(1),
+            start(
+                2,
+                json!({"type": "tool_use", "id": "t", "name": "n", "input": {}}),
+            ),
+            stop(2),
+            json!({"type": "something_new"}),
+            json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"},
+                "usage": {"output_tokens": 7}}),
+            json!({"type": "message_stop"}),
+        ],
+    );
+    assert_eq!(
+        raws(&parser.slots().collect(Keep::All)),
+        [
+            json!({"type": "thinking", "thinking": "", "signature": "S"}),
+            json!({"type": "redacted_thinking", "data": "opaque"}),
+            json!({"type": "tool_use", "id": "t", "name": "n", "input": {}}),
+        ]
+    );
+    // Input excludes the cache on the wire; Iris counts all of it.
+    assert_eq!(
+        parser.usage(),
+        Some(Usage {
+            input: 115,
+            cached: 100,
+            output: 7,
+            reasoning: 0
+        })
+    );
+    assert!(parser.is_complete());
+}
+
+#[test]
+fn gemini_never_merges_signed_parts() {
+    let chunk = |parts: Value| json!({"candidates": [{"content": {"parts": parts}}]});
+    let (parser, _) = feed(
+        Protocol::Gemini,
+        &[
+            chunk(json!([{"text": "Hel"}])),
+            chunk(json!([{"text": "lo"}])),
+            // A signature arriving on an empty text part.
+            chunk(json!([{"text": "", "thoughtSignature": "A"}])),
+            chunk(json!([
+                {"functionCall": {"name": "x", "args": {}}, "thoughtSignature": "B"},
+                {"functionCall": {"name": "y", "args": {}}}
+            ])),
+            json!({"candidates": [{"finishReason": "STOP"}]}),
+        ],
+    );
+    assert_eq!(parser.stop(), StopReason::ToolUse, "STOP with calls");
+    assert_eq!(
+        raws(&parser.slots().collect(Keep::All)),
+        [
+            json!({"text": "Hello"}),
+            json!({"text": "", "thoughtSignature": "A"}),
+            json!({"functionCall": {"name": "x", "args": {}}, "thoughtSignature": "B"}),
+            json!({"functionCall": {"name": "y", "args": {}}}),
+        ]
+    );
+}
+
+#[test]
+fn chat_assembles_parallel_calls_by_index() {
+    let delta = |delta: Value| json!({"choices": [{"delta": delta}]});
+    let part = |i: u64, id: &str, name: &str, args: &str| {
+        delta(json!({"tool_calls": [{"index": i, "id": id,
+            "function": {"name": name, "arguments": args}}]}))
+    };
+    let (parser, updates) = feed(
+        Protocol::OpenaiChat,
+        &[
+            delta(json!({"reasoning": "hm"})),
+            part(0, "a", "first", "{\"x\":"),
+            delta(json!({"tool_calls": [{"index": 0, "function": {"arguments": "1}"}}]})),
+            part(1, "b", "second", "{}"),
+            json!({"choices": [{"delta": {}, "finish_reason": "stop"}]}),
+            json!({"choices": [], "usage": {"prompt_tokens": 3, "completion_tokens": 4}}),
+        ],
+    );
+    let calls: Vec<String> = updates
+        .iter()
+        .filter_map(|u| match u {
+            Update::ToolCall(c) => Some(format!("{} {}", c.id, c.arguments)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(calls, ["a {\"x\":1}", "b {}"]);
+    // Calls decide whether to go on, even when the reason says otherwise.
+    assert_eq!(parser.stop(), StopReason::ToolUse);
+    assert_eq!(
+        parser.usage(),
+        Some(Usage {
+            input: 3,
+            cached: 0,
+            output: 4,
+            reasoning: 0
+        })
+    );
+}
+
+#[test]
+fn responses_keeps_items_whole_and_a_cut_message_keeps_its_phase() {
+    let added = |i: u64, item: Value| json!({"type": "response.output_item.added", "output_index": i, "item": item});
+    let item = json!({"type": "reasoning", "id": "r", "encrypted_content": "E", "summary": []});
+    let (parser, _) = feed(
+        Protocol::OpenaiResponses,
+        &[
+            added(0, json!({"type": "reasoning", "id": "r"})),
+            json!({"type": "response.output_item.done", "output_index": 0, "item": item}),
+            added(
+                1,
+                json!({"type": "message", "id": "m", "phase": "final_answer"}),
+            ),
+            json!({"type": "response.output_text.delta", "output_index": 1, "delta": "cut he"}),
+        ],
+    );
+    assert_eq!(
+        raws(&parser.slots().collect(Keep::FinishedAndText)),
+        [
+            item,
+            json!({"type": "message", "role": "assistant", "phase": "final_answer",
+                "content": [{"type": "output_text", "text": "cut he"}]}),
+        ]
+    );
+    // After a failure only finished items stay, and trailing reasoning goes.
+    assert!(parser.slots().collect(Keep::Finished).is_empty());
+}
+
+#[test]
+fn urls_take_a_base_with_or_without_the_version() {
+    for base in ["https://x.test", "https://x.test/", "https://x.test/v1"] {
+        assert_eq!(
+            endpoint(base, "v1", "messages"),
+            "https://x.test/v1/messages"
+        );
+    }
+    assert_eq!(
+        endpoint("https://x.test/api/v1beta", "v1beta", "models/m"),
+        "https://x.test/api/v1beta/models/m"
+    );
+}
+
+#[test]
+fn a_cut_reply_never_keeps_empty_or_blank_text() {
+    let start = |i: u64, block: Value| json!({"type": "content_block_start", "index": i, "content_block": block});
+    for written in ["", "\n\n"] {
+        let mut events = vec![
+            start(0, json!({"type": "text", "text": "kept"})),
+            json!({"type": "content_block_stop", "index": 0}),
+            start(1, json!({"type": "text", "text": ""})),
+        ];
+        if !written.is_empty() {
+            events.push(json!({"type": "content_block_delta", "index": 1,
+                "delta": {"type": "text_delta", "text": written}}));
+        }
+        let (parser, _) = feed(Protocol::Anthropic, &events);
+        let blocks = parser.slots().collect(Keep::FinishedAndText);
+        assert_eq!(
+            raws(&blocks),
+            [json!({"type": "text", "text": "kept"})],
+            "{written:?}"
+        );
+    }
+}
