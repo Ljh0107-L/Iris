@@ -1,0 +1,27 @@
+name: Rust
+description: The toolchain Iris is built with, and the compiled dependencies of earlier runs.
+inputs:
+  cache:
+    description: What the cache is for; jobs that build differently keep separate ones.
+    required: true
+  target:
+    description: A target to add, for building irisd for another platform.
+    default: ''
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        rustup toolchain install 1.100 --profile minimal --component clippy,rustfmt
+        rustup default 1.100
+        if [ -n "${{ inputs.target }}" ]; then rustup target add "${{ inputs.target }}"; fi
+    # Keyed by the lock file: a run after a change to the code alone finds every dependency compiled.
+    - uses: actions/cache@v6
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          ~/.cargo/git/db
+          target
+        key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ inputs.cache }}-${{ hashFiles('Cargo.lock') }}
+        restore-keys: cargo-${{ runner.os }}-${{ runner.arch }}-${{ inputs.cache }}-

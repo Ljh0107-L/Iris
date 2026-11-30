@@ -1,45 +1,94 @@
 name: Release
 
-# Push a tag v<version> on a commit whose package.json and Cargo.toml say that version: this tests,
-# packages and publishes it. The app's updater reads latest-mac.yml from the latest release.
+# Every push to main builds the app, so packaging problems show before a release and the compile
+# caches are warm. A tag v<version> on a commit whose package.json and Cargo.toml say that version
+# also publishes it. Tests are CI's: tag a commit only once CI has passed on it.
 on:
   push:
+    branches: [main]
     tags: ['v*']
 
 permissions:
   contents: write
 
 jobs:
-  mac:
-    runs-on: macos-latest # Apple Silicon
-    timeout-minutes: 60
+  irisd-mac:
+    runs-on: macos-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
-        with: { node-version: 24, cache: npm }
+      - uses: ./.github/actions/rust
+        with: { cache: release }
+      - run: cargo build --release --bin irisd
+      - uses: actions/upload-artifact@v7
+        with: { name: irisd-mac, path: target/release/irisd, retention-days: 1 }
+
+  # irisd for the Linux hosts Iris installs it on over SSH: static (musl), each on a runner of its own
+  # architecture, at the same time as the Mac build.
+  irisd-linux:
+    strategy:
+      matrix:
+        include:
+          - { runner: ubuntu-latest, target: x86_64-unknown-linux-musl, name: irisd-linux-x86_64 }
+          - { runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, name: irisd-linux-aarch64 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/rust
+        with: { cache: "release-${{ matrix.target }}", target: "${{ matrix.target }}" }
+      # Prebuilt, so nothing is compiled to get it: zig links against musl.
+      - name: cargo-zigbuild
+        run: |
+          python3 -m venv "$RUNNER_TEMP/zig"
+          "$RUNNER_TEMP/zig/bin/pip" install --quiet cargo-zigbuild
+          echo "$RUNNER_TEMP/zig/bin" >> "$GITHUB_PATH"
+      - run: cargo zigbuild --release --bin irisd --target ${{ matrix.target }}
+      - run: mv target/${{ matrix.target }}/release/irisd ${{ matrix.name }}
+      - uses: actions/upload-artifact@v7
+        with: { name: "${{ matrix.name }}", path: "${{ matrix.name }}", retention-days: 1 }
+
+  app:
+    needs: [irisd-mac, irisd-linux]
+    runs-on: macos-latest # Apple Silicon
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
       - name: Versions match the tag
+        if: startsWith(github.ref, 'refs/tags/v')
         run: |
           tag="${GITHUB_REF_NAME#v}"
           node -e 'const v=require("./package.json").version; if (v!==process.argv[1]) { console.error(`package.json says ${v}`); process.exit(1) }' "$tag"
           grep -q "^version = \"$tag\"$" Cargo.toml || { echo "Cargo.toml does not say $tag"; exit 1; }
           node build/release-notes.mjs "$tag" > /dev/null
-      - name: Rust, and the tools for the Linux builds of irisd
-        run: |
-          rustup toolchain install 1.100 --profile minimal --component clippy,rustfmt
-          rustup default 1.100
-          rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
-          python3 -m pip install --target target/tools/zig ziglang
-          cargo install cargo-zigbuild --locked --root target/tools
+      - uses: actions/setup-node@v7
+        with: { node-version: 24, cache: npm }
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/Library/Caches/electron
+            ~/Library/Caches/electron-builder
+          key: electron-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
       - run: npm ci --no-audit --no-fund
-      - run: cargo test
-      - run: npm test
-      - name: Package
-        run: npm run dist
-      - name: Update manifest
-        run: |
-          test -f target/remote/irisd-linux-x86_64 && test -f target/remote/irisd-linux-aarch64
-          node build/release-manifest.mjs
+      - uses: actions/download-artifact@v7
+        with: { name: irisd-mac, path: target/release }
+      - uses: actions/download-artifact@v7
+        with: { pattern: irisd-linux-*, path: target/remote, merge-multiple: true }
+      - run: chmod +x target/release/irisd target/remote/*
+      - run: npx vite build
+      - run: npx electron-builder --mac --arm64 --publish never
+      - run: node build/release-manifest.mjs
+      - uses: actions/upload-artifact@v7
+        with:
+          name: iris-mac
+          compression-level: 0 # DMGs and ZIPs are already compressed
+          retention-days: 7
+          path: |
+            release/*.dmg
+            release/*.zip
+            release/latest-mac.yml
       - name: Publish
+        if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
