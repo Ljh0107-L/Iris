@@ -152,7 +152,7 @@ npm run test:dmg
 
 1. 在 `package.json`、`Cargo.toml`（和 `Cargo.lock`、`package-lock.json` 里的 iris）写上新版本号，在 `CHANGELOG.md` 加这一版的一节。
 2. 提交并推送到 `main`。CI（`.github/workflows/ci.yml`）分三路同时跑：格式和 clippy、Rust 测试、前端测试和构建。同时 `release.yml` 并行编译 Mac 版和两个 Linux 版 `irisd`，再打包应用，提前发现打包问题，也让编译缓存保持预热。
-3. CI 通过后打标签 `v<版本号>` 并推送。`release.yml` 再构建一次（只编译改过的部分），核对版本号和 `CHANGELOG.md`，然后建 GitHub release，附上安装包和 `latest-mac.yml`。发布不再跑测试，所以只给 CI 已通过的提交打标签。
+3. CI 通过后打标签 `v<版本号>` 并推送。`release.yml` 先确认这个提交的 CI 已通过（没通过就不发布），再核对版本号和 `CHANGELOG.md`，然后直接用推 `main` 时构建好的安装包建 GitHub release，不再重新构建。那次构建只保留 7 天，更晚才打标签就重新构建一次。
 
 已装的 Iris 读最新 release 里的 `latest-mac.yml`，下载 `Iris-<版本号>-arm64-mac.zip`，核对大小和 SHA-512，退出后替换自己再打开。仓库地址只写在 `app/main/update-manifest.mjs` 的 `REPOSITORY` 一处。仓库必须公开：应用不登录访问。
 
