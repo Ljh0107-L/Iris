@@ -33,7 +33,9 @@ export function TabStrip({ sessionId, agents, shown, main }) {
             <span className="tab-title">{task.title}</span>
             {task.state === 'running' && <Elapsed task={task} />}
           </button>
-          {task.state !== 'running' && <button type="button" className="tab-close no-drag" aria-label={`Close tab ${task.title}`} title="Close tab" onClick={() => closeAgentTab(sessionId, task.id)}><Icon name="x" size={14} /></button>}
+          {task.state === 'running'
+            ? <button type="button" className="tab-stop no-drag" aria-label={`Stop subagent ${task.title}`} title="Stop subagent" onClick={() => stopTask(sessionId, task)}><Icon name="stop" size={11} /></button>
+            : <button type="button" className="tab-close no-drag" aria-label={`Close tab ${task.title}`} title="Close tab" onClick={() => closeAgentTab(sessionId, task.id)}><Icon name="x" size={14} /></button>}
         </div>
       ))}
     </div>

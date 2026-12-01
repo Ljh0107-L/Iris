@@ -242,15 +242,6 @@ function MentionMenu({ items, index, onPick }) {
 const SEARCH_FROM = 9;
 const ULTRACODE_HINT = 'Iris starts subagents readily, and has large changes reviewed by one. It costs many more tokens.\nFor a single message, write “ultracode” in it.';
 
-function UltracodeRow({ on, onChange }) {
-  return (
-    <div className="switch-row" title={ULTRACODE_HINT}>
-      <span>Ultracode</span>
-      <button type="button" role="switch" aria-checked={on} aria-label="Ultracode" className={`switch ${on ? 'on' : ''}`} onClick={() => onChange(!on)}><span /></button>
-    </div>
-  );
-}
-
 // A row that opens a list beside the menu, as Claude's Effort does: to the right, level with its row.
 const SUBMENU_WIDTH = 220;
 function SubmenuItem({ label, current, className = '', children }) {
@@ -269,12 +260,10 @@ function SubmenuItem({ label, current, className = '', children }) {
   </>;
 }
 
-// Effort: the levels, and under them Ultracode.
-function EffortItem({ levels, value, onPick, ultra, onUltra }) {
+// Effort: the levels only. Picking one applies it and closes the whole model menu.
+function EffortItem({ levels, value, onPick }) {
   return <SubmenuItem label="Effort" current={levelName(value)} className="effort-menu">
     <div>{levels.map(level => <MenuItem key={level} label={levelName(level)} checked={level === value} onClick={() => onPick(level)} />)}</div>
-    <div className="menu-rule" />
-    <UltracodeRow on={ultra} onChange={onUltra} />
   </SubmenuItem>;
 }
 
@@ -301,9 +290,9 @@ export function ModelMenu({ providers, value, onPick, close, effort, speed }) {
           </MenuSection>
         ))}
       </div>
-      {effort && <>
+      {effort && (effort.levels.length > 0 || speed.speeds.length > 0) && <>
         <div className="menu-rule" />
-        {effort.levels.length > 0 ? <EffortItem {...effort} /> : <UltracodeRow on={effort.ultra} onChange={effort.onUltra} />}
+        {effort.levels.length > 0 && <EffortItem {...effort} />}
         {speed.speeds.length > 0 && <SpeedItem {...speed} />}
       </>}
       <div className="menu-rule" />
@@ -341,11 +330,17 @@ export function ComposerBar({ session }) {
   }
   return (
     <div className="composer-bar model-bar">
+      <button type="button" role="switch" aria-checked={ultra} aria-label="Ultracode"
+        className={`trigger bar-ultra ${ultra ? 'on' : ''}`} title={ULTRACODE_HINT}
+        onClick={() => change({ ultra: !ultra })}>
+        <Icon name="zap" size={13} stroke={2} />
+        <span>Ultracode</span>
+      </button>
       <Trigger label="Model" width={250} placement="top-end" menuClassName="compact-menu" title={service ? `${service.name}/${id}` : undefined}
         className="model-trigger" reserveRight={SUBMENU_WIDTH}
         menu={close => <ModelMenu providers={settings.providers} value={{ provider: service?.name, id }} onPick={pick} close={close}
-          effort={{ levels, value: thinking, onPick: level => change({ thinking: level }), ultra, onUltra: on => change({ ultra: on }) }}
-          speed={{ speeds, value: speed, onPick: next => change({ speed: next === 'standard' ? '' : next }) }} />}>
+          effort={{ levels, value: thinking, onPick: level => { change({ thinking: level }); close(); } }}
+          speed={{ speeds, value: speed, onPick: next => { change({ speed: next === 'standard' ? '' : next }); close(); } }} />}>
         <span className="bar-model">{id ? modelName(model, id) : 'Choose a model'}</span>
         {(thinking || speed !== 'standard' || ultra) && <span className="bar-effort">{[thinking && levelName(thinking), speed !== 'standard' && SPEED_NAMES[speed], ultra && 'Ultracode'].filter(Boolean).join(' · ')}</span>}
       </Trigger>

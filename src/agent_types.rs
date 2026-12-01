@@ -17,14 +17,19 @@ pub const GENERAL: &str = "general";
 pub const EXPLORE: &str = "explore";
 /// A copy of the agent that starts it, with the whole conversation.
 pub const FORK: &str = "fork";
+/// An independent read-only reviewer that returns a VERDICT.
+pub const REVIEW: &str = "review";
 
 /// Replies a subagent may make before it has to report.
 const GENERAL_REPLIES: u32 = 100;
 const EXPLORE_REPLIES: u32 = 50;
+const REVIEW_REPLIES: u32 = 60;
 
 const EXPLORE_ROLE: &str = "You search and read, and change nothing: do not create, edit or delete files, and run only commands that leave everything as it was. Report what you found and where, with paths and line numbers.";
 
-/// Tools that change files, which `explore` goes without.
+const REVIEW_ROLE: &str = "You are an independent reviewer. You did not write the change and you do not trust the implementer's claim that it works. Review the actual diff and the files it touches, run the project's checks yourself when useful, and look for correctness bugs, missing tests, security issues and deviations from what was asked. Change nothing: do not create, edit or delete files. Your final report must be concise and must end with exactly one verdict line, either `VERDICT: PASS` (only if the change is correct and you checked the load-bearing claims) or `VERDICT: FAIL` followed by the concrete problems that must be fixed, each with path:line.";
+
+/// Tools that change files, which read-only types go without.
 const EDITING: [&str; 3] = ["write_file", "edit_file", "apply_patch"];
 
 #[derive(Debug, Clone, PartialEq)]
@@ -58,6 +63,7 @@ pub fn builtin(name: &str) -> Option<AgentType> {
     let (without, max_replies, role): (&[&str], u32, &str) = match name {
         GENERAL | FORK => (&[], GENERAL_REPLIES, ""),
         EXPLORE => (&EDITING, EXPLORE_REPLIES, EXPLORE_ROLE),
+        REVIEW => (&EDITING, REVIEW_REPLIES, REVIEW_ROLE),
         _ => return None,
     };
     Some(AgentType {
@@ -98,7 +104,7 @@ fn parse(text: &str, file: &str) -> Option<AgentType> {
     let name = fields.get("name").cloned().unwrap_or_else(|| file.into());
     let usable = !name.is_empty()
         && !name.contains(char::is_whitespace)
-        && !matches!(name.as_str(), GENERAL | EXPLORE | FORK);
+        && !matches!(name.as_str(), GENERAL | EXPLORE | FORK | REVIEW);
     if !usable {
         return None;
     }
@@ -218,6 +224,29 @@ mod tests {
         assert_eq!(found.role, "You review.");
         assert!(found.allows("read_file") && found.allows("exec_command"));
         assert!(!found.allows("edit_file") && !found.allows("web_fetch"));
+    }
+
+    #[test]
+    fn builtin_review_is_read_only_and_contractual() {
+        let review = builtin(REVIEW).unwrap();
+        assert_eq!(review.max_replies, REVIEW_REPLIES);
+        assert!(review.allows("read_file"));
+        assert!(review.allows("grep_files"));
+        assert!(review.allows("glob_files"));
+        assert!(review.allows("exec_command"));
+        assert!(!review.allows("write_file"));
+        assert!(!review.allows("edit_file"));
+        assert!(!review.allows("apply_patch"));
+        assert!(review.role.contains("VERDICT: PASS"));
+        assert!(review.role.contains("VERDICT: FAIL"));
+        // A project file cannot shadow the built-in name.
+        assert!(
+            parse(
+                "---\nname: review\ndescription: fake\n---\nFake review.\n",
+                "review"
+            )
+            .is_none()
+        );
     }
 
     #[test]

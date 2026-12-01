@@ -228,6 +228,10 @@
 .tab-close { position: absolute; right: 6px; top: 50%; transform: translateY(-50%); width: 22px; height: 22px; display: grid; place-items: center; border-radius: 6px; color: var(--muted); opacity: 0; }
 .tab:hover .tab-close, .tab-close:focus-visible { opacity: 1; }
 .tab-close:hover { background: var(--row-hover); color: var(--text); }
+/* A running agent tab offers stop right on the tab, as an in-flow sibling so
+   it never overlaps the tab's own button; the close X appears after it ends. */
+.tab-stop { flex-shrink: 0; align-self: center; width: 22px; height: 22px; margin-right: 5px; display: grid; place-items: center; border-radius: 6px; color: var(--muted); }
+.tab-stop:hover { background: color-mix(in srgb, var(--red) 14%, transparent); color: var(--red); }
 .main-head.tabbed > .main-tools { padding-left: 10px; }
 .agent-foot { display: flex; align-items: center; gap: 10px; min-height: 44px; padding: 0 4px 10px; font-size: 14px; color: var(--muted); }
 .agent-foot > .spacer { flex: 1; }
@@ -245,6 +249,11 @@ pre.news-body { padding: 8px 10px; border-radius: 8px; background: var(--code-bl
 .composer-bar .trigger.model-trigger { max-width: min(520px, 100%); gap: 8px; }
 .model-trigger > .bar-model { min-width: 0; color: var(--text); }
 .model-trigger > .bar-effort { flex-shrink: 0; color: var(--muted); }
+/* Ultracode stands alone beside the model button, as a switch of its own. */
+.bar-ultra { flex-shrink: 0; }
+.bar-ultra.on { background: var(--accent-soft); color: var(--accent); }
+.bar-ultra.on svg { color: var(--accent); }
+.bar-ultra.on:hover { background: color-mix(in srgb, var(--accent) 24%, transparent); color: var(--accent); }
 /* Measured from Claude's own menu: close rows, rules inset to the text, a blue tick. */
 .popover.compact-menu { padding: 6px; border-radius: 12px; }
 .compact-menu .menu-item { min-height: 30px; padding: 0 10px; border-radius: 8px; gap: 8px; }

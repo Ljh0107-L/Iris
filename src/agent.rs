@@ -39,6 +39,9 @@ const CUT_OFF_NOTE: &str = "[Your reply was cut off by the output limit. Continu
 
 const MAX_CUT_OFF_CONTINUATIONS: u32 = 3;
 const MAX_PAUSE_CONTINUATIONS: u32 = 10;
+/// Consecutive failed automatic compactions before the breaker pauses them
+/// for the session (a manual /compact still works and resets the counter).
+const MAX_CONSECUTIVE_COMPACT_FAILURES: u32 = 3;
 
 /// The output limit is not lowered past this to make a request fit.
 const MIN_OUTPUT_TOKENS: u64 = 1024;
@@ -103,6 +106,8 @@ pub struct Agent {
     reached_limit: bool,
     /// Tool calls made by the turn under way.
     turn_calls: usize,
+    /// Consecutive failed automatic compactions; the breaker pauses auto-compact.
+    compact_failures: u32,
     /// Of the request just made, until its reply is stored.
     metrics: Option<Metrics>,
 }
@@ -213,6 +218,7 @@ impl Agent {
             events,
             from,
             turn_calls: 0,
+            compact_failures: 0,
             metrics: None,
         })
     }
@@ -549,8 +555,26 @@ impl Agent {
         self.append_user(message.text, kind, message.images)?;
         if kind == UserKind::Input {
             self.check_keyword(&text)?;
+            self.push_skill_hint(&text)?;
         }
         self.emit(Event::UserDelivered { text, kind });
+        Ok(())
+    }
+
+    /// Surface the few skills matching the new message, so a smaller model
+    /// does not have to pick from the whole list in the system prompt.
+    fn push_skill_hint(&mut self, text: &str) -> Result<(), String> {
+        let relevant = crate::skills::relevant(&self.toolbox.skills, text, 3);
+        if relevant.is_empty() {
+            return Ok(());
+        }
+        let mut hint = String::from(
+            "[Relevant skills from the list in your system prompt. If one matches this task, load it with the skill tool and follow its instructions.]",
+        );
+        for skill in relevant {
+            hint.push_str(&format!("\n- {}: {}", skill.name, skill.description));
+        }
+        self.append_user(hint, UserKind::Notice, Vec::new())?;
         Ok(())
     }
 
@@ -639,13 +663,23 @@ impl Agent {
                 self.set_provider(provider, api_key)?;
                 max_output = limit;
             }
-            if !compacted && self.needs_compaction() {
+            if !compacted
+                && self.compact_failures < MAX_CONSECUTIVE_COMPACT_FAILURES
+                && self.needs_compaction()
+            {
                 compacted = true;
                 match self.compact_history(stop, true).await {
                     Ok(()) => continue,
                     Err(CompactError::Stopped) => return Ok(TurnEnd::Stopped),
                     Err(CompactError::Failed(error)) => {
-                        self.notice(format!("Could not compact the conversation: {error}"));
+                        self.compact_failures += 1;
+                        if self.compact_failures >= MAX_CONSECUTIVE_COMPACT_FAILURES {
+                            self.notice(format!(
+                                "Automatic compaction failed {MAX_CONSECUTIVE_COMPACT_FAILURES} times in a row ({error}); I will not try it again this session. Use /compact to retry by hand."
+                            ));
+                        } else {
+                            self.notice(format!("Could not compact the conversation: {error}"));
+                        }
                     }
                 }
             }
@@ -802,17 +836,20 @@ impl Agent {
                     ));
                     return Ok(None);
                 }
-                if *compacted {
+                if *compacted || self.compact_failures >= MAX_CONSECUTIVE_COMPACT_FAILURES {
                     return Err(error.message);
                 }
                 *compacted = true;
                 match self.compact_history(stop, true).await {
                     Ok(()) => Ok(None),
                     Err(CompactError::Stopped) => Ok(Some(TurnEnd::Stopped)),
-                    Err(CompactError::Failed(reason)) => Err(format!(
-                        "{} (compaction also failed: {reason})",
-                        error.message
-                    )),
+                    Err(CompactError::Failed(reason)) => {
+                        self.compact_failures += 1;
+                        Err(format!(
+                            "{} (compaction also failed: {reason})",
+                            error.message
+                        ))
+                    }
                 }
             }
             ErrorKind::Transient => {
@@ -1043,6 +1080,10 @@ impl Agent {
             Ok(())
         });
         self.emit(Event::CompactEnd { ok: result.is_ok() });
+        if result.is_ok() {
+            // A successful compaction clears the failure breaker.
+            self.compact_failures = 0;
+        }
         result
     }
 

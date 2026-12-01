@@ -115,7 +115,7 @@ export function RunningPill({ session }) {
 }
 
 // A step as irisd reports it, "exec_command ls", in words.
-const STEP = { read_file: 'Reading', write_file: 'Writing', edit_file: 'Editing', apply_patch: 'Patching', exec_command: 'Running', web_search: 'Searching the web for', web_fetch: 'Fetching', write_command: 'Reading command', write_stdin: 'Reading command', stop_command: 'Stopping command', skill: 'Using skill' };
+const STEP = { read_file: 'Reading', write_file: 'Writing', edit_file: 'Editing', apply_patch: 'Patching', exec_command: 'Running', web_search: 'Searching the web for', web_fetch: 'Fetching', write_command: 'Reading command', write_stdin: 'Reading command', stop_command: 'Stopping command', grep_files: 'Searching', glob_files: 'Finding files', skill: 'Using skill' };
 export function stepLabel(step) {
   const [name, ...rest] = String(step ?? '').split(' ');
   return STEP[name] ? `${STEP[name]} ${rest.join(' ')}` : step;

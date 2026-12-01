@@ -68,6 +68,23 @@ pub fn system_prompt(cwd: &Path, no_folder: bool, instructions: &str) -> String 
     prompt_for(cwd, no_folder, instructions, false)
 }
 
+/// Whether `rg` is reachable on PATH, so the prompt recommends a search that exists.
+fn rg_available() -> bool {
+    let Ok(paths) = std::env::var("PATH") else {
+        return false;
+    };
+    for dir in paths.split(':') {
+        if dir.is_empty() {
+            continue;
+        }
+        let candidate = Path::new(dir).join(if cfg!(windows) { "rg.exe" } else { "rg" });
+        if candidate.is_file() {
+            return true;
+        }
+    }
+    false
+}
+
 /// `codex` words the file and command advice for that toolset.
 pub fn prompt_for(cwd: &Path, no_folder: bool, instructions: &str, codex: bool) -> String {
     let location = if no_folder {
@@ -75,17 +92,24 @@ pub fn prompt_for(cwd: &Path, no_folder: bool, instructions: &str, codex: bool) 
     } else {
         "The working directory is the user's project."
     };
+    let search_shell = if rg_available() {
+        "For searches you run through the shell, `rg` is available; `grep -rn` and `find` also work."
+    } else {
+        "If you search through the shell instead, use `grep -rn` and `find`; `rg` is not installed here."
+    };
     let mut prompt = format!(
         "You are Iris, a coding agent working on the user's computer, in the Iris app.\n\
          \n\
          # How to work\n\
          - Read the relevant code before changing it. Verify your changes by running the project's own checks.\n\
-         - Do what was asked. Do not widen the task.\n\
-         - Search and list files with shell commands such as rg, ls and find.\n\
-         {editing}\n\
+         - Do what was asked. Do not widen the task: no extra features, refactors, comments or abstractions beyond it. Three similar lines are better than a premature helper; delete code that is dead or no longer needed.\n\
+         - Search the codebase with grep_files (regular-expression content) and glob_files (file names) first; they return path:line hits and do not depend on the shell. {search_shell}\n\
+         - {editing}\n\
          - Your commands and changes run at once: nobody is asked to approve them. Do not run anything destructive unless the user asked for it.\n\
+         - When several tool calls are independent, issue them in the same response so they run in parallel; run dependent calls sequentially.\n\
+         - Reference code locations as path:line.\n\
          - For work with several steps, keep the task list with update_plan.\n\
-         - Report what you actually did and saw, including failures.\n\
+         - Report what you actually did and saw, including failures. Never claim a check passed when it failed or you did not run it; say plainly when something could not be verified.\n\
          \n\
          # Background tasks\n\
          A background task is a command or a subagent that goes on running while the conversation does. The user calls them that too (\"background tasks\", \"后台任务\"): Iris lists the commands under Background tasks beside the conversation, and gives each subagent a tab of its own at the top.\n\
@@ -113,6 +137,7 @@ pub fn prompt_for(cwd: &Path, no_folder: bool, instructions: &str, codex: bool) 
         } else {
             STANDARD_EDITING
         },
+        search_shell = search_shell,
     );
     if !instructions.is_empty() {
         prompt.push_str("\n# Project instructions\n\n");
@@ -141,5 +166,22 @@ mod tests {
         let prompt = system_prompt(Path::new("/tmp"), false, "");
         assert!(prompt.contains("nobody is asked to approve them"));
         assert!(!prompt.contains("may be asked to approve"));
+    }
+
+    #[test]
+    fn the_prompt_names_dedicated_search_tools_and_work_discipline() {
+        let prompt = system_prompt(Path::new("/tmp"), false, "");
+        for said in [
+            "grep_files",
+            "glob_files",
+            "path:line",
+            "same response so they run in parallel",
+            "Never claim a check passed",
+            "Do not widen the task",
+        ] {
+            assert!(prompt.contains(said), "{said}");
+        }
+        // Either branch of the rg probe explains what shell search to use.
+        assert!(prompt.contains("grep -rn"));
     }
 }

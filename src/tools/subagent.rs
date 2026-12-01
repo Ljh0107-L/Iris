@@ -51,7 +51,7 @@ pub struct Parent {
     pub hidden_env: Vec<String>,
 }
 
-const ROLE: &str = "\n# You are a subagent\n\nAnother agent gave you the task in the first message. Do only that task. You cannot ask the user questions, and the user does not read your replies. Your final reply goes back to that agent as your report, so make it complete: what you found or changed, how you checked it, and what you could not do.\n";
+const ROLE: &str = "\n# You are a subagent\n\nAnother agent gave you the task in the first message. Do only that task. You cannot ask the user questions, and the user does not read your replies. Your final reply goes back to that agent as your report, so make it complete: what you found or changed, how you checked it, and what you could not do.\n\nEvery shell command starts in the working directory and a `cd` does not carry to the next call: use absolute paths. In your report, give absolute paths for files you touched and keep code snippets to the lines that matter.\n";
 
 /// What a fork is told. Its system prompt and tools stay the original's, so
 /// the service can reuse what it has cached.

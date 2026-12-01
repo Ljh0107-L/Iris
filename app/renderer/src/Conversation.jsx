@@ -105,6 +105,8 @@ export function runningLabel(call) {
   }
   if (call.name === 'spawn_agent') return 'Starting a subagent';
   if (call.name === 'update_plan') return 'Updating the task list';
+  if (call.name === 'grep_files') return `Searching ${call.arguments?.pattern ?? ''}`.trim();
+  if (call.name === 'glob_files') return `Finding files ${call.arguments?.pattern ?? ''}`.trim();
   const name = { read_file: 'read', write_file: 'write', edit_file: 'edit', exec_command: 'bash' }[call.name] ?? call.name;
   const d = describeCall({ ...call, name });
   // A command that says what it does is read as that; a bare one is said to be running.
@@ -133,6 +135,8 @@ export function describeCall(call) {
     case 'stop_command': return { verb: 'Stopped', subject: `command ${a.id ?? ''}` };
     case 'web_search': return { verb: 'Searched the web', subject: a.query ?? '' };
     case 'web_fetch': return { verb: 'Fetched', subject: urlLabel(a.url), title: a.url };
+    case 'grep_files': return { verb: 'Searched', subject: a.pattern ?? '', title: a.path || undefined };
+    case 'glob_files': return { verb: 'Found files', subject: a.pattern ?? '', title: a.path || undefined };
     case 'spawn_agent': return { verb: 'Subagent', subject: firstWords(a.description) };
     case 'update_plan': return { verb: 'Updated', subject: 'the task list' };
     case 'skill': return { verb: 'Used skill', subject: a.name ?? 'skill' };

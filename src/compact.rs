@@ -43,7 +43,18 @@ pub fn next_request_tokens(history: &[Entry], last_reported: u64) -> u64 {
 }
 
 /// The conversation as plain text, for when it no longer fits as it is.
+/// Recent tool results keep a longer excerpt; old ones are cut harder so the
+/// summarizer spends its budget on what just happened.
+const RECENT_FULL_RESULTS: usize = 6;
+const RECENT_RESULT_CHARS: usize = 2000;
+const OLD_RESULT_CHARS: usize = 300;
+
 pub fn transcript(history: &[Entry], max_chars: usize) -> String {
+    let total_results = history
+        .iter()
+        .filter(|entry| matches!(entry, Entry::ToolResult { .. }))
+        .count();
+    let mut result_ordinal = 0usize;
     let mut out = String::new();
     for entry in history {
         match entry {
@@ -58,7 +69,13 @@ pub fn transcript(history: &[Entry], max_chars: usize) -> String {
                 }
             }
             Entry::ToolResult { name, output, .. } => {
-                let short = util::truncate_middle(output, 2000);
+                let cap = if result_ordinal + RECENT_FULL_RESULTS >= total_results {
+                    RECENT_RESULT_CHARS
+                } else {
+                    OLD_RESULT_CHARS
+                };
+                result_ordinal += 1;
+                let short = util::truncate_middle(output, cap);
                 let output = short.as_deref().unwrap_or(output);
                 out.push_str(&format!("RESULT {name}: {output}\n\n"));
             }
@@ -134,5 +151,46 @@ pub fn summary_entry(
         kind: UserKind::Summary,
         batch,
         images: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tool_result(output: &str) -> Entry {
+        Entry::ToolResult {
+            call_id: "c1".into(),
+            name: "exec_command".into(),
+            output: output.into(),
+            is_error: false,
+            batch: 1,
+        }
+    }
+
+    #[test]
+    fn old_tool_results_are_cut_harder_than_recent_ones() {
+        let old = format!(
+            "{}{}",
+            "a".repeat(400),
+            format!("OLDMARKER_{}", "x".repeat(20)) + &"b".repeat(560)
+        );
+        let recent = format!(
+            "{}{}",
+            "c".repeat(400),
+            format!("RECENTMARKER_{}", "y".repeat(20)) + &"d".repeat(560)
+        );
+        let mut history = vec![tool_result(&old)];
+        for _ in 0..6 {
+            history.push(tool_result("short result"));
+        }
+        history.push(tool_result(&recent));
+        let text = transcript(&history, 1_000_000);
+        assert!(
+            text.contains("RECENTMARKER_"),
+            "recent long result kept whole"
+        );
+        assert!(!text.contains("OLDMARKER_"), "old result's middle was cut");
+        assert!(text.contains("characters omitted"), "the cut is marked");
     }
 }

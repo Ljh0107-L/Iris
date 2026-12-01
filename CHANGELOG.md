@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.1.0
+
+A polish and agent-quality release, informed by a close read of Claude Code's leaked 2.1.88 source and the local 2.1.331 install. The Mac app stays the focus; no hooks, SDK or plugin platform in this round.
+
+- The Effort menu closes as soon as you pick a level; Speed picks close it too.
+- Ultracode is now a standalone switch in the composer bar, beside the model button, instead of a row at the bottom of the Effort submenu.
+- The built-in slash menu keeps only `/goal` and `/compact`. New conversation, model services, context details and key help all have their own buttons or pages. Your own commands and skills — including `.claude/commands` and `.claude/skills` — stay in the `/` menu.
+- A running subagent tab now has a stop button right on the tab; the close × appears once the subagent has ended.
+- New built-in `grep_files` (regular-expression content search) and `glob_files` (glob file lookup) tools return `path:line` results, skip hidden and dependency directories, and run in the kernel — the agent no longer recommends `rg` on machines that do not have it, and the system prompt probes what search is available.
+- New built-in `review` subagent type: an independent read-only checker for a finished change that runs the checks itself and ends its report with exactly `VERDICT: PASS` or `VERDICT: FAIL`; the spawn guidance asks for it before reporting substantial changes.
+- The system prompt gains the work-discipline rules (do not widen the task, report failures faithfully, run independent calls in parallel, cite `path:line`), and subagents get a report contract that asks for absolute paths.
+- Relevant skills are surfaced as a short per-turn hint (English words plus Chinese bigram matching) instead of relying on the model to pick from the whole list.
+- Compaction is more robust: automatic compaction backs off after three consecutive failures for the session (manual `/compact` still works and clears the counter), and old tool results are cut harder than recent ones in the compaction input.
+
 ## 1.0.0
 
 The first release: a coding agent for this Mac and your SSH hosts, with a Rust kernel and the `irisd`

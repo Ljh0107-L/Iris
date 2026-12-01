@@ -157,15 +157,17 @@ test('model services, the Keychain, switching models, context and compaction', a
   await page.getByRole('button', { name: 'Model', exact: true }).click();
   await page.locator('.model-menu').getByText('fake-large').click();
   await page.locator('.model-trigger', { hasText: 'fake-large' }).waitFor();
-  // One button of words: Effort opens beside the models, with Ultracode under the levels.
+  // The composer bar has the standalone Ultracode switch and the Model trigger.
   const bar = page.locator('.composer-bar');
-  assert.equal(await bar.getByRole('button').count(), 1);
-  assert.equal(await bar.locator('svg').count(), 0);
+  const ultraSwitch = bar.getByRole('switch', { name: 'Ultracode' });
+  await ultraSwitch.waitFor();
+  assert.equal(await ultraSwitch.getAttribute('aria-checked'), 'false');
+  assert.equal(await bar.getByRole('button', { name: 'Model', exact: true }).count(), 1);
   await page.getByRole('button', { name: 'Model', exact: true }).click();
   await page.locator('.model-menu').getByRole('button', { name: /^Effort/ }).click();
   const effort = page.locator('.effort-menu');
-  await effort.getByRole('switch', { name: 'Ultracode' }).waitFor();
-  // Only the levels kept, with neither a Default nor an Off; medium unless another is chosen.
+  // Only the levels are in the Effort submenu now; Ultracode lives on the bar.
+  assert.equal(await effort.getByRole('switch').count(), 0);
   assert.deepEqual(await effort.locator('.menu-item .menu-label').allTextContents(), ['Medium', 'High', 'Extra', 'Max']);
   // It opens to the right of the menu, its foot level with the row it came from.
   const menuBox = await page.locator('.popover', { has: page.locator('.model-menu') }).boundingBox();
@@ -177,12 +179,16 @@ test('model services, the Keychain, switching models, context and compaction', a
   assert.ok(Math.abs(settledBox.y + settledBox.height - (rowBox.y + rowBox.height + 6)) <= 2, `the list is not level with its row: ${JSON.stringify({ settledBox, rowBox, menuBox, window: await page.evaluate(() => [innerWidth, innerHeight]) })}`);
   await shots(page, 'stage2-model-menu');
   await effort.getByText('Extra', { exact: true }).click();
+  // Picking a level applies it and closes the whole menu (the submenu goes with it).
+  await page.locator('.model-menu').waitFor({ state: 'detached' });
+  await page.locator('.model-trigger .bar-effort', { hasText: 'Extra' }).waitFor();
+  // Speed is chosen from the same menu, and closes it too.
+  await page.getByRole('button', { name: 'Model', exact: true }).click();
   await page.locator('.model-menu').getByRole('button', { name: /^Speed/ }).click();
   const speed = page.locator('.popover.submenu', { hasText: 'Standard' });
   assert.deepEqual(await speed.locator('.menu-label').allTextContents(), ['Standard', 'Fast']);
   await speed.getByText('Fast', { exact: true }).click();
-  await page.keyboard.press('Escape');
-  await page.locator('.popover').first().waitFor({ state: 'detached' });
+  await page.locator('.model-menu').waitFor({ state: 'detached' });
   await page.locator('.model-trigger .bar-effort', { hasText: 'Extra · Fast' }).waitFor();
   provider.push([text('Now the second model.')]);
   await send(page, 'and now?');

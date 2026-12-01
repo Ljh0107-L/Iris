@@ -23,7 +23,10 @@ test('the guide covers every settings page and built-in command', () => {
   const found = (source, pattern) => [...source.matchAll(pattern)].map(m => m[1]);
   const pages = found(read('app/renderer/src/Settings.jsx'), /\{ id: '[a-z]+', label: '([^']+)'/g);
   const commands = found(read('app/renderer/src/composer-menus.js'), /\{ name: '([a-z]+)'/g).map(name => `/${name}`);
-  assert.ok(pages.length === 3 && commands.length >= 6, `${pages} ${commands}`);
+  assert.ok(pages.length === 3, `${pages}`);
+  // The app's built-in slash commands are deliberately just these two; every
+  // other action has a button or a settings page.
+  assert.deepEqual(commands, ['/compact', '/goal']);
   assert.deepEqual([...pages, ...commands].filter(word => !guide.includes(word)), []);
 });
 

@@ -105,6 +105,87 @@ pub fn prompt_section(skills: &[Skill]) -> String {
     out
 }
 
+/// ASCII words (identifiers, English) and CJK bigrams from a message, used to
+/// surface the few skills most likely to matter for the current turn.
+fn keywords(text: &str) -> Vec<String> {
+    let mut words: Vec<String> = Vec::new();
+    let mut ascii = String::new();
+    let mut cjk_run = String::new();
+    let flush_cjk = |run: &str, out: &mut Vec<String>| {
+        let chars: Vec<char> = run.chars().collect();
+        for pair in chars.windows(2) {
+            out.push(pair.iter().collect::<String>());
+        }
+        if chars.len() == 1 {
+            out.push(chars.iter().collect());
+        }
+    };
+    for ch in text.chars() {
+        if ch.is_ascii_alphanumeric() {
+            if !cjk_run.is_empty() {
+                flush_cjk(&cjk_run, &mut words);
+                cjk_run.clear();
+            }
+            ascii.push(ch.to_ascii_lowercase());
+        } else {
+            if !ascii.is_empty() {
+                if ascii.len() >= 2 {
+                    words.push(std::mem::take(&mut ascii));
+                } else {
+                    ascii.clear();
+                }
+            }
+            if ('\u{4e00}'..='\u{9fff}').contains(&ch) {
+                cjk_run.push(ch);
+            } else if !cjk_run.is_empty() {
+                flush_cjk(&cjk_run, &mut words);
+                cjk_run.clear();
+            }
+        }
+    }
+    if !ascii.is_empty() && ascii.len() >= 2 {
+        words.push(ascii);
+    }
+    if !cjk_run.is_empty() {
+        flush_cjk(&cjk_run, &mut words);
+    }
+    words.sort();
+    words.dedup();
+    words
+}
+
+/// The `limit` skills whose name/description shares the most keywords with the
+/// message. Name matches count extra. Returns nothing when there is no overlap.
+pub fn relevant<'a>(skills: &'a [Skill], text: &str, limit: usize) -> Vec<&'a Skill> {
+    let keywords = keywords(text);
+    if keywords.is_empty() || skills.is_empty() {
+        return Vec::new();
+    }
+    let mut scored: Vec<(&Skill, usize)> = skills
+        .iter()
+        .map(|skill| {
+            let name = skill.name.to_lowercase();
+            let hay = format!("{name} {}", skill.description.to_lowercase());
+            let mut score = 0usize;
+            for word in &keywords {
+                if name.contains(word) {
+                    score += 3;
+                } else if hay.contains(word) {
+                    score += 1;
+                }
+            }
+            (skill, score)
+        })
+        .filter(|(_, score)| *score > 0)
+        .collect();
+    scored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.name.cmp(&b.0.name)));
+    scored
+        .into_iter()
+        .take(limit)
+        .map(|(skill, _)| skill)
+        .collect()
+}
+
 /// A skill's instructions and where its other files are.
 pub fn load(skills: &[Skill], name: &str) -> Result<String, String> {
     let skill = skills
@@ -119,4 +200,46 @@ pub fn load(skills: &[Skill], name: &str) -> Result<String, String> {
         folder.display(),
         front_matter(&text).1.trim()
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn skill(name: &str, description: &str) -> Skill {
+        Skill {
+            name: name.into(),
+            description: description.into(),
+            file: PathBuf::from("/tmp/SKILL.md"),
+        }
+    }
+
+    #[test]
+    fn english_keywords_rank_matching_skills() {
+        let skills = vec![
+            skill("haiku", "Write a haiku poem"),
+            skill("review", "Review a git diff for bugs"),
+            skill("deploy", "Deploy the app to production"),
+        ];
+        let hit = relevant(&skills, "please review this diff before we ship", 3);
+        assert_eq!(hit.len(), 1);
+        assert_eq!(hit[0].name, "review");
+    }
+
+    #[test]
+    fn cjk_bigrams_match_chinese_descriptions() {
+        let skills = vec![
+            skill("code-review", "审查代码改动并给出意见"),
+            skill("commit", "生成提交信息"),
+        ];
+        let hit = relevant(&skills, "帮我做一下代码审查", 3);
+        assert_eq!(hit.len(), 1);
+        assert_eq!(hit[0].name, "code-review");
+    }
+
+    #[test]
+    fn no_overlap_returns_nothing() {
+        let skills = vec![skill("haiku", "Write a haiku")];
+        assert!(relevant(&skills, "deploy to the cluster", 3).is_empty());
+    }
 }

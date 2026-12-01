@@ -4,6 +4,7 @@ mod dialog;
 pub mod files;
 pub mod patch;
 pub mod process;
+mod search;
 mod specs;
 pub mod subagent;
 mod web;
@@ -210,7 +211,10 @@ pub struct CallContext {
 
 /// Whether a call may run alongside others like it.
 pub fn runs_in_parallel(name: &str) -> bool {
-    matches!(name, "read_file" | "web_fetch" | "web_search")
+    matches!(
+        name,
+        "read_file" | "web_fetch" | "web_search" | "grep_files" | "glob_files"
+    )
 }
 
 /// The command an `exec_command` call runs, in either toolset's spelling.
@@ -233,6 +237,7 @@ pub fn summary(call: &ToolCall) -> String {
         "command",
         "cmd",
         "description",
+        "pattern",
         "path",
         "url",
         "query",
@@ -336,6 +341,8 @@ async fn dispatch(
             &toolbox.journal,
         )
         .into(),
+        "grep_files" => search::grep_files(arguments, &toolbox.cwd, toolbox.max_output_chars),
+        "glob_files" => search::glob_files(arguments, &toolbox.cwd, toolbox.max_output_chars),
         "exec_command" => exec_command(call, arguments, context).await?,
         "write_command" => write_command(call, arguments, context).await?,
         "write_stdin" => write_stdin(call, arguments, context).await?,

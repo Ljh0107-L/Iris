@@ -108,6 +108,20 @@
 | 手动停掉的后台任务一律告诉模型 | 完成 | `tests/background.rs::watched_output_wakes_and_a_server_is_left_alone` `tests/background.rs::a_stop_is_told_even_when_the_model_was_reading_the_command` |
 | 右侧栏：上下文占用（重开应用后仍在）和输出速度 | 完成 | `test/ui/stage2.ui.mjs::model services, the Keychain, switching models, context and compaction` `src/daemon/info.rs::a_conversation_that_kept_a_mode_still_loads` `src/config.rs::a_file_from_a_version_that_asked_for_permission_still_loads` `tests/daemon_sessions.rs::a_conversation_opened_again_still_says_how_full_it_is` |
 
+## v1.1：界面反馈与内核质量
+
+| 功能 | 状态 | 自动测试 |
+|---|---|---|
+| Effort/Speed 选中一档后整个菜单自动关闭 | 完成 | `test/ui/stage2.ui.mjs::model services, the Keychain, switching models, context and compaction` |
+| Ultracode 从 Effort 二级菜单移到输入框工具条，成为模型按钮旁的独立开关 | 完成 | `test/ui/tools.ui.mjs::Esc leaves the command running, and nothing starts until you say something` `test/ui/stage2.ui.mjs::model services, the Keychain, switching models, context and compaction` |
+| 内置斜杠只留 `/goal`、`/compact`；自定义命令和技能的 `/名字` 保留 | 完成 | `test/docs.test.mjs::the guide covers every settings page and built-in command` `test/ui/stage3.ui.mjs::mentions, attachments, commands of yours and slash commands` |
+| 运行中的子 agent 标签上直接有停止按钮（结束后变成关闭 ×） | 完成 | `test/ui/stage4.ui.mjs::a running subagent is stopped from its tab` `test/ui/stage4.ui.mjs::a subagent, and a goal that carries on until it is reached` |
+| 内置 `grep_files`（正则内容搜索）和 `glob_files`（glob 找文件），返回 path:line，跳过隐藏与依赖目录 | 完成 | `src/tools/search.rs::grep_finds_literal_and_regex_with_line_numbers` `src/tools/search.rs::glob_matches_recursive_and_basename_patterns` `src/tools/search.rs::grep_skips_hidden_and_dependency_dirs` |
+| 新增内置 `review` 只读验证子 agent，报告以 `VERDICT: PASS/FAIL` 结尾 | 完成（真实模型效果未验证） | `src/agent_types.rs::builtin_review_is_read_only_and_contractual` |
+| 系统提示加入工作纪律（不扩大任务、如实报告、并行调用、path:line）；子 agent 追加绝对路径与报告契约；搜索建议按本机是否有 rg 给出 | 完成 | `src/prompt.rs::the_prompt_names_dedicated_search_tools_and_work_discipline` |
+| 每轮按消息相关性推送最多 3 个技能（英文词 + 中文二元组匹配） | 完成 | `src/skills.rs::english_keywords_rank_matching_skills` `src/skills.rs::cjk_bigrams_match_chinese_descriptions` |
+| 自动压缩连续失败 3 次后熔断（手动 `/compact` 仍可用并复位）；压缩输入里旧工具结果分层更短 | 完成 | `src/compact.rs::old_tool_results_are_cut_harder_than_recent_ones` `tests/replay.rs::manual_compaction_and_its_failures` |
+
 ## 贯穿各阶段
 
 | 要求 | 状态 | 自动测试 |

@@ -117,7 +117,10 @@ test('a subagent, and a goal that carries on until it is reached', async t => {
   const own = tabs.getByRole('tab', { name: /^Count the files/ });
   const main = tabs.getByRole('tab', { name: /^how many files/ });
   assert.equal(await tabs.getByRole('tab').count(), 2);
-  assert.equal(await tabs.locator('.agent-tab svg').count(), 0);
+  // A running agent tab carries its own stop button; the close X appears only after it ends.
+  const tabStop = tabs.getByRole('button', { name: 'Stop subagent Count the files' });
+  await tabStop.waitFor();
+  assert.equal(await tabs.getByRole('button', { name: 'Close tab Count the files' }).count(), 0);
   await shots(page, 'stage4-tabs');
   await own.click();
   await seen(page, 'Count the files here.');
@@ -176,6 +179,34 @@ test('a subagent, and a goal that carries on until it is reached', async t => {
   assert.equal(readFileSync(join(w.project, 'work'), 'utf8'), 'one\ntwo\n');
   await bar.getByRole('button', { name: 'Clear goal' }).click();
   await bar.waitFor({ state: 'detached' });
+  w.check();
+});
+
+test('a running subagent is stopped from its tab', async t => {
+  const w = await world();
+  t.after(() => w.close());
+  const page = await w.launch();
+  const { provider } = w;
+  await chooseProject(page);
+
+  provider.push([call('spawn_agent', { description: 'Long job', prompt: 'Do the long job.' })]);
+  provider.push([text('Subagent started.')]);
+  // Stopping the agent tells the parent and starts a turn of its own.
+  provider.push([text('The subagent was stopped.')]);
+  provider.pushFor('You are a subagent', [exec('sleep 30')]);
+  await send(page, 'start a long job');
+
+  const tabs = page.getByRole('tablist', { name: 'Conversation and subagents' });
+  const stop = tabs.getByRole('button', { name: 'Stop subagent Long job' });
+  await stop.waitFor();
+  await shots(page, 'stage4-tab-stop');
+  await stop.click();
+  // The tab leaves Running: the stop button is replaced by the close X (it is
+  // opacity 0 until the tab is hovered, so wait for it in the DOM).
+  await tabs.getByRole('button', { name: 'Close tab Long job' }).waitFor({ state: 'attached' });
+  await stop.waitFor({ state: 'detached' });
+  await seen(page, 'The subagent was stopped.');
+  await settled(page);
   w.check();
 });
 

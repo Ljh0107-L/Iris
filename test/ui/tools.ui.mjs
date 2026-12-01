@@ -94,13 +94,8 @@ test('Esc leaves the command running, and nothing starts until you say something
   t.after(() => w.close());
   const page = await w.launch();
   const { provider } = w;
-  await page.getByRole('button', { name: 'Model', exact: true }).click();
-  const ultracode = async () => {
-    const effort = page.locator('.model-menu').getByRole('button', { name: /^Effort/ });
-    if (await effort.count()) await effort.click();
-    return page.getByRole('switch', { name: 'Ultracode' });
-  };
-  await (await ultracode()).click();
+  // Ultracode is a standalone switch in the composer bar, beside the model button.
+  await page.locator('.composer-bar').getByRole('switch', { name: 'Ultracode' }).click();
   await page.keyboard.press('Escape');
   await page.locator('.model-trigger .bar-effort', { hasText: 'Ultracode' }).waitFor();
   provider.push([call('exec_command', { command: 'echo begun; sleep 2; echo done > survived', description: 'Take a while' })]);

@@ -215,6 +215,30 @@ fn common() -> Vec<ToolSpec> {
             &[],
         ),
         spec(
+            "grep_files",
+            "Search file contents with a regular expression. Returns `path:line:line text` hits sorted by path and line. Skips hidden files and dependency/build directories (.git, node_modules, target and the like). Prefer this over shell grep or rg for searching the codebase.",
+            json!({
+                "pattern": {"type": "string", "description": "Regular expression to search for, e.g. `fn \\w+` or a literal like `TODO`."},
+                "path": {"type": "string", "description": "Directory to search. Default: the working directory."},
+                "glob": {"type": "string", "description": "Only search files whose relative path or name matches this glob, e.g. `*.rs` or `**/*.ts`."},
+                "ignore_case": {"type": "boolean", "description": "Case-insensitive matching. Default false."},
+                "hidden": {"type": "boolean", "description": "Include hidden files and directories. Default false."},
+                "max_results": {"type": "integer", "description": "Maximum matches. Default 200, at most 1000."},
+            }),
+            &["pattern"],
+        ),
+        spec(
+            "glob_files",
+            "Find files by a glob pattern, e.g. `**/*.rs`, `*.toml` or `src/**`. Returns sorted paths relative to the working directory. Skips hidden files and dependency/build directories unless hidden is set.",
+            json!({
+                "pattern": {"type": "string", "description": "Glob: `*` matches within a name, `?` matches one character, `**` matches across directories."},
+                "path": {"type": "string", "description": "Directory to search in. Default: the working directory."},
+                "hidden": {"type": "boolean", "description": "Include hidden files and directories. Default false."},
+                "max_results": {"type": "integer", "description": "Maximum files returned. Default 500, at most 2000."},
+            }),
+            &["pattern"],
+        ),
+        spec(
             "web_search",
             "Search the web.",
             json!({"query": {"type": "string"}}),
@@ -232,7 +256,7 @@ fn common() -> Vec<ToolSpec> {
             json!({
                 "description": {"type": "string", "description": "A few words naming the task, in the user's language."},
                 "prompt": {"type": "string", "description": "The task and what to report."},
-                "type": {"type": "string", "description": "general (default), explore, fork, or a type listed in the system prompt."},
+                "type": {"type": "string", "description": "general (default), explore, review, fork, or a type listed in the system prompt."},
                 "model": {"type": "string", "description": "Only when the user asked for a particular model."},
             }),
             &["description", "prompt"],
@@ -276,7 +300,7 @@ Normally, start one only when the user asks for subagents or parallel work, or w
 
 With Ultra on (you are told when it is): use subagents readily. When a task means reading ten or more files, or has three or more independent parts, run those parts in parallel. Before you finish a substantial change, have a fresh subagent review it: give it the acceptance criteria and the commands to run, and do not accept a pass that shows no evidence.
 
-Types: general (the default) starts with a fresh context and all the file and command tools. explore starts fresh, has no editing tools and is told to change nothing; use it to search and read. fork is a copy of you that has this whole conversation and shares your cache; use it when the task needs what you already know. The system prompt may list more.
+Types: general (the default) starts with a fresh context and all the file and command tools. explore starts fresh, has no editing tools and is told to change nothing; use it to search and read. review starts fresh with no editing tools and is an independent adversarial checker for a finished change: it reads the diff and files, may run the checks, and its report ends with exactly one verdict line, `VERDICT: PASS` or `VERDICT: FAIL` with the problems. Use review before reporting a substantial change (three or more files, backend or infrastructure) made by you or by another agent; your own self-check does not replace it. fork is a copy of you that has this whole conversation and shares your cache; use it when the task needs what you already know. The system prompt may list more.
 
 A general or explore subagent sees none of this conversation, so brief it: the objective, what to report and in what form, where to look and what to use, and what is out of bounds. A fork only needs the task. Split work by what can be done independently, not by role (planner, implementer, tester). Subagents share your working directory: never run two at once that may edit the same files.";
 
