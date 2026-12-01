@@ -108,6 +108,15 @@
 | 手动停掉的后台任务一律告诉模型 | 完成 | `tests/background.rs::watched_output_wakes_and_a_server_is_left_alone` `tests/background.rs::a_stop_is_told_even_when_the_model_was_reading_the_command` |
 | 右侧栏：上下文占用（重开应用后仍在）和输出速度 | 完成 | `test/ui/stage2.ui.mjs::model services, the Keychain, switching models, context and compaction` `src/daemon/info.rs::a_conversation_that_kept_a_mode_still_loads` `src/config.rs::a_file_from_a_version_that_asked_for_permission_still_loads` `tests/daemon_sessions.rs::a_conversation_opened_again_still_says_how_full_it_is` |
 
+## v1.1.1：使用反馈修复
+
+| 功能 | 状态 | 自动测试 |
+|---|---|---|
+| 输入框编号/符号列表的自动缩进、Shift+Enter 续编号、Tab 嵌套（修复未定义的 `INDENT`） | 完成 | `test/composer-lists.test.mjs::Shift+Enter on a numbered item continues with the next number` `test/composer-lists.test.mjs::typing the space after "1." auto-indents the item` |
+| Ultracode 选中态为彩虹动画、去掉闪电图标、模型按钮芯片不再重复 Ultracode | 完成 | `test/ui/tools.ui.mjs::Esc leaves the command running, and nothing starts until you say something` `test/ui/stage2.ui.mjs::model services, the Keychain, switching models, context and compaction` |
+| 后台更新下载进度条（百分比） | 完成 | `test/update.test.mjs`（updater 进度协议）+ 构建 |
+| 钥匙串项开放 ACL 并迁移旧项，更新后不再重复授权 | 完成（开放 ACL 的 CLI 分支在本机手工验证；临时钥匙串分支由集成测试覆盖） | `tests/daemon_sessions.rs::model_services_are_edited_and_keys_kept_in_the_keychain` |
+
 ## v1.1：界面反馈与内核质量
 
 | 功能 | 状态 | 自动测试 |

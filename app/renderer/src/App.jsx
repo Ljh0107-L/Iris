@@ -12,6 +12,7 @@ import { SettingsPage } from './Settings.jsx';
 import { FilePane } from './FilePane.jsx';
 import { TerminalPanel } from './TerminalPanel.jsx';
 import { Modal, Popover, Spinner, Trigger } from './ui.jsx';
+import { UpdateProgress } from './UpdateProgress.jsx';
 import { emptyTranscript, findBlocks } from './transcript.js';
 import { api, bootstrap, loadProviders, closeConfirm, dismissNotice, getState, notify, openFile, openSettings, renameSession, runCommand, sendMessage, set as setStore, setFilePaneOpen, setSidebarAuto, sidebarShown, startSession, stopSession, toggleSidebar, useStore } from './store.js';
 
@@ -295,6 +296,7 @@ export function App() {
       </main>
       {settingsOpen && <SettingsPage />}
       <ConfirmHost />
+      <UpdateProgress />
       <div className="toasts">{notices.map(n => <div key={n.id} className={`toast ${n.level}`}><Icon name={n.level === 'error' ? 'alert' : 'check'} size={15} /> <span className="toast-text">{n.message}</span>
         {n.action && <button className="toast-action" onClick={() => { dismissNotice(n.id); n.action.run(); }}>{n.action.label}</button>}</div>)}</div>
     </div>

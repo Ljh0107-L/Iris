@@ -333,7 +333,6 @@ export function ComposerBar({ session }) {
       <button type="button" role="switch" aria-checked={ultra} aria-label="Ultracode"
         className={`trigger bar-ultra ${ultra ? 'on' : ''}`} title={ULTRACODE_HINT}
         onClick={() => change({ ultra: !ultra })}>
-        <Icon name="zap" size={13} stroke={2} />
         <span>Ultracode</span>
       </button>
       <Trigger label="Model" width={250} placement="top-end" menuClassName="compact-menu" title={service ? `${service.name}/${id}` : undefined}
@@ -342,7 +341,7 @@ export function ComposerBar({ session }) {
           effort={{ levels, value: thinking, onPick: level => { change({ thinking: level }); close(); } }}
           speed={{ speeds, value: speed, onPick: next => { change({ speed: next === 'standard' ? '' : next }); close(); } }} />}>
         <span className="bar-model">{id ? modelName(model, id) : 'Choose a model'}</span>
-        {(thinking || speed !== 'standard' || ultra) && <span className="bar-effort">{[thinking && levelName(thinking), speed !== 'standard' && SPEED_NAMES[speed], ultra && 'Ultracode'].filter(Boolean).join(' · ')}</span>}
+        {(thinking || speed !== 'standard') && <span className="bar-effort">{[thinking && levelName(thinking), speed !== 'standard' && SPEED_NAMES[speed]].filter(Boolean).join(' · ')}</span>}
       </Trigger>
     </div>
   );

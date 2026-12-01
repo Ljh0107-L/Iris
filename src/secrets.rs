@@ -49,24 +49,39 @@ impl Store for Memory {
 
 #[cfg(target_os = "macos")]
 mod keychain {
-    use std::path::Path;
+    use std::collections::HashSet;
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
 
     use security_framework::os::macos::keychain::{CreateOptions, SecKeychain};
 
     const SERVICE: &str = "dev.iris.provider-key";
     /// `errSecItemNotFound`.
     const NOT_FOUND: i32 = -25300;
+    /// Apple's stable CLI: used to write items whose ACL allows every app, so
+    /// an ad-hoc re-signed irisd (new CDHash every release) stops prompting.
+    const SECURITY_CLI: &str = "/usr/bin/security";
 
     pub struct Keychain {
         keychain: SecKeychain,
         /// Keeps data directories apart: one account per directory and name.
         scope: String,
+        /// `Some` for a test-only keychain file (Rust API, no ACL work);
+        /// `None` for the user's login keychain (open-ACL CLI writes).
+        file: Option<PathBuf>,
+        /// Accounts already rewritten with the open ACL in this process.
+        migrated: Mutex<HashSet<String>>,
     }
 
     impl Keychain {
         pub fn login(scope: String) -> Result<Keychain, String> {
             let keychain = SecKeychain::default().map_err(|e| e.to_string())?;
-            Ok(Keychain { keychain, scope })
+            Ok(Keychain {
+                keychain,
+                scope,
+                file: None,
+                migrated: Mutex::new(HashSet::new()),
+            })
         }
 
         /// A keychain file of its own, so tests never touch the user's.
@@ -82,16 +97,20 @@ mod keychain {
                     .create(path)
                     .map_err(|e| e.to_string())?
             };
-            Ok(Keychain { keychain, scope })
+            Ok(Keychain {
+                keychain,
+                scope,
+                file: Some(path.to_path_buf()),
+                migrated: Mutex::new(HashSet::new()),
+            })
         }
 
         fn account(&self, name: &str) -> String {
             format!("{}:{name}", self.scope)
         }
-    }
 
-    impl super::Store for Keychain {
-        fn get(&self, name: &str) -> Option<String> {
+        /// Read through the in-process Security framework API.
+        fn read_api(&self, name: &str) -> Option<String> {
             let (password, _) = self
                 .keychain
                 .find_generic_password(SERVICE, &self.account(name))
@@ -99,10 +118,96 @@ mod keychain {
             String::from_utf8(password.as_ref().to_vec()).ok()
         }
 
+        /// Write the item with an ACL that allows any application (`-A`),
+        /// updating it in place (`-U`). The secret is passed as an argv value
+        /// to the system `security` tool (no shell); the process is short-lived.
+        fn write_open_acl(&self, name: &str, value: &str) -> Result<(), String> {
+            let account = self.account(name);
+            let output = std::process::Command::new(SECURITY_CLI)
+                .args([
+                    "add-generic-password",
+                    "-s",
+                    SERVICE,
+                    "-a",
+                    &account,
+                    "-w",
+                    value,
+                    "-U",
+                    "-A",
+                ])
+                .output()
+                .map_err(|error| format!("could not run {SECURITY_CLI}: {error}"))?;
+            if !output.status.success() {
+                return Err(format!(
+                    "security add-generic-password failed: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ));
+            }
+            Ok(())
+        }
+
+        /// Rewrite a legacy, per-binary ACL item once so future updates never
+        /// trigger the keychain authorization dialog again.
+        fn migrate_open_acl(&self, name: &str, password: &str) {
+            let account = self.account(name);
+            let mut migrated = self.migrated.lock().unwrap_or_else(|p| p.into_inner());
+            if migrated.contains(&account) {
+                return;
+            }
+            if self.write_open_acl(name, password).is_ok() {
+                eprintln!("irisd: migrated keychain item {account} to an open ACL");
+                migrated.insert(account);
+            }
+        }
+
+        /// CLI read fallback for items the Rust API cannot see yet.
+        fn read_cli(&self, name: &str) -> Option<String> {
+            let output = std::process::Command::new(SECURITY_CLI)
+                .args([
+                    "find-generic-password",
+                    "-s",
+                    SERVICE,
+                    "-a",
+                    &self.account(name),
+                    "-w",
+                ])
+                .output()
+                .ok()?;
+            if !output.status.success() {
+                return None;
+            }
+            let password = String::from_utf8_lossy(&output.stdout)
+                .trim_end_matches('\n')
+                .to_string();
+            (!password.is_empty()).then_some(password)
+        }
+    }
+
+    impl super::Store for Keychain {
+        fn get(&self, name: &str) -> Option<String> {
+            // Test keychain files keep the in-process API and its ACL behavior.
+            if self.file.is_some() {
+                return self.read_api(name);
+            }
+            // Production login keychain: read, then migrate the item to an
+            // open ACL so later ad-hoc re-signs do not prompt.
+            if let Some(password) = self.read_api(name) {
+                self.migrate_open_acl(name, &password);
+                return Some(password);
+            }
+            let password = self.read_cli(name)?;
+            self.migrate_open_acl(name, &password);
+            Some(password)
+        }
+
         fn set(&self, name: &str, value: &str) -> Result<(), String> {
-            self.keychain
-                .set_generic_password(SERVICE, &self.account(name), value.as_bytes())
-                .map_err(|e| format!("the Keychain refused to save the key: {e}"))
+            if self.file.is_some() {
+                return self
+                    .keychain
+                    .set_generic_password(SERVICE, &self.account(name), value.as_bytes())
+                    .map_err(|e| format!("the Keychain refused to save the key: {e}"));
+            }
+            self.write_open_acl(name, value)
         }
 
         fn delete(&self, name: &str) -> Result<(), String> {

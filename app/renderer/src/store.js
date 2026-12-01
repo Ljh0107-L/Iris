@@ -38,6 +38,8 @@ let state = {
   filePaneMax: false,
   attachments: {},              // draft key -> pictures and files waiting to be sent
   findRequest: null,
+  /** The updater's status pushed from the main process: state/version/progress. */
+  update: null,
 };
 
 export const set = patch => { state = { ...state, ...(typeof patch === 'function' ? patch(state) : patch) }; for (const listener of listeners) listener(); };
@@ -351,6 +353,7 @@ function receive({ channel, payload }) {
   } else if (channel === 'menu') runCommand(payload.command, { menu: true });
   else if (channel === 'fullscreen') showFullscreen(payload);
   else if (channel === 'open-session') openSession(payload.id);
+  else if (channel === 'update') set({ update: payload });
   else if (channel === 'update-ready') notify(`Iris ${payload.version} is ready to install.`, 'info', {
     label: 'Restart to Update', run: () => api('shell.installUpdate').catch(report),
   });

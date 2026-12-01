@@ -1,4 +1,6 @@
 // Typing aids: lists continue on Shift+Enter and nest with Tab.
+// One indentation level for list nesting in the composer's plain textarea.
+const INDENT = '  ';
 const ITEM = /^(\s*)(?:(\d+)([.)])|([-*\u2022]))(\s+)/;
 const lineBounds = (text, caret) => {
   const start = text.lastIndexOf('\n', caret - 1) + 1;

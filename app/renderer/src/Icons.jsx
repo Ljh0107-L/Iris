@@ -5,7 +5,7 @@ import {
   FileText, Folder, FolderOpen, FoldVertical, GitFork, Globe, History, KeyRound, Laptop, ListChecks, ListTree,
   Maximize2, MessageCircleQuestion, MessageSquare, Minimize2, Moon, PanelLeft, PanelRight, Pencil, Plus, RefreshCw,
   Search, Server, Settings, SquareTerminal, StickyNote, Sun, Target, Terminal, Trash2, TriangleAlert, Unplug,
-  WrapText, X, Zap,
+  WrapText, X,
 } from 'lucide-react';
 const LUCIDE = {
   sun: Sun, moon: Moon, plus: Plus, search: Search, settings: Settings, terminal: SquareTerminal, laptop: Laptop,
@@ -18,7 +18,7 @@ const LUCIDE = {
   fileImage: FileImage, listTree: ListTree, externalLink: ExternalLink, code: Code, fileAny: File, maximize:
   Maximize2, minimize: Minimize2, rewind: History, target: Target, fork: GitFork, fileDiff: FileDiff, terminalPanel:
   SquareTerminal, download: Download, chat: MessageSquare, wrap: WrapText, braces: Braces, activity: Activity,
-  working: CircleEllipsis, zap: Zap,
+  working: CircleEllipsis,
 };
 
 const GLYPHS = {

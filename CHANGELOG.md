@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.1.1
+
+A small feedback release from using 1.1.0:
+
+- Numbered and bulleted lists in the composer now indent and continue correctly. The list typing helper referenced an `INDENT` constant that was never defined (broken since 1.0.0, with no test coverage); typing `1. ` used to throw and break auto-indent. Added direct unit tests for continuation, nesting and auto-indent.
+- The Ultracode switch no longer repeats "Ultracode" in the model button's status chip; its on state is now an animated Iris-rainbow pill, and the lightning icon is removed.
+- Background updates show a progress card with the download percentage (the updater already reported progress; the interface now draws it).
+- Keychain access no longer asks for permission after every update. Provider keys are written with an open access list (the `security -A` equivalent) and existing items are migrated once on read, so a new ad-hoc-signed `irisd` no longer triggers the keychain dialog per release. The first launch of 1.1.1 may still ask once for the old item; after migration it stops.
+
 ## 1.1.0
 
 A polish and agent-quality release, informed by a close read of Claude Code's leaked 2.1.88 source and the local 2.1.331 install. The Mac app stays the focus; no hooks, SDK or plugin platform in this round.
