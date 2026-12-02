@@ -128,7 +128,6 @@ protocol = "openai-chat"
 base_url = "http://x.test"
 [[providers.a.models]]
 id = "plain"
-reasoning = false
 [[providers.a.models]]
 id = "mapped"
 context_window = 1000000

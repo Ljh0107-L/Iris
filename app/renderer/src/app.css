@@ -253,6 +253,9 @@ pre.news-body { padding: 8px 10px; border-radius: 8px; background: var(--code-bl
    letters themselves with the Iris rainbow (not a rainbow block). */
 .composer-bar .bar-ultra { flex-shrink: 0; font-weight: 600; }
 .composer-bar .bar-ultra.on {
+  display: inline-flex;
+  transform: translateZ(0);
+  contain: paint;
   color: transparent;
   -webkit-text-fill-color: transparent;
   background: linear-gradient(90deg, #ff5e57, #ff9500, #ffcc00, #34c759, #0a84ff, #af52de, #ff5e57);
@@ -270,18 +273,20 @@ pre.news-body { padding: 8px 10px; border-radius: 8px; background: var(--code-bl
   .composer-bar .bar-ultra.on { animation: none; background-position: 0 0; }
 }
 
-/* Background update download progress, bottom-right so it never covers the toasts. */
+/* Background update download progress, level with the message box on the right. */
 .update-progress {
-  position: fixed; right: 20px; bottom: 20px; z-index: 60; width: 264px;
-  display: grid; gap: 8px; padding: 12px 14px;
+  position: fixed; right: 20px; bottom: 40px; z-index: 60; width: 256px; min-height: 44px;
+  display: grid; align-content: center; gap: 6px; padding: 7px 12px;
   background: var(--bg-raised); -webkit-backdrop-filter: blur(20px); backdrop-filter: blur(20px);
   border: 1px solid var(--border); border-radius: 12px;
-  box-shadow: var(--shadow-pop); font-size: 14px; color: var(--text); animation: pop .15s var(--ease);
+  box-shadow: var(--shadow-pop); font-size: 14px; line-height: 1.2; color: var(--text);
+  pointer-events: none;
+  animation: pop .15s var(--ease);
 }
 .update-progress-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
 .update-progress-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .update-progress-pct { flex-shrink: 0; color: var(--muted); font-variant-numeric: tabular-nums; }
-.update-progress-track { height: 6px; border-radius: 999px; background: var(--field); overflow: hidden; }
+.update-progress-track { height: 5px; border-radius: 999px; background: var(--field); overflow: hidden; }
 .update-progress-bar { height: 100%; border-radius: 999px; background: linear-gradient(90deg, var(--accent), var(--accent-2)); transition: width .2s ease; }
 /* Measured from Claude's own menu: close rows, rules inset to the text, a blue tick. */
 .popover.compact-menu { padding: 6px; border-radius: 12px; }

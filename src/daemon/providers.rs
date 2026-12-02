@@ -197,9 +197,14 @@ pub async fn save(hub: &Hub, params: &Value) -> Result<(), String> {
             .cloned()
             .unwrap_or_default(),
     };
+    let kept_exact = entry
+        .get("exact_url")
+        .and_then(Item::as_bool)
+        .unwrap_or(false)
+        && entry.get("base_url").and_then(Item::as_str) == Some(base_url.as_str());
     entry["protocol"] = value(protocol.name());
     entry["base_url"] = value(base_url);
-    if exact {
+    if exact || kept_exact {
         entry["exact_url"] = value(true);
     } else {
         entry.remove("exact_url");

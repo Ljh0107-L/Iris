@@ -104,6 +104,102 @@ fn gemini_never_merges_signed_parts() {
 }
 
 #[test]
+fn gemini_separates_function_responses_from_user_text_and_handles_edge_cases() {
+    use crate::config::Provider;
+    use crate::message::{Assistant, Entry, UserKind};
+
+    let provider = Provider {
+        protocol: Protocol::Gemini,
+        base_url: "https://x.test".into(),
+        exact_url: false,
+        model: "gemini-test".into(),
+        models: Vec::new(),
+        api_key_env: None,
+        api_key: None,
+        max_output_tokens: 1024,
+        context_window: 100_000,
+        headers: Default::default(),
+        extra_body: Default::default(),
+        toolset: None,
+    };
+    let history = vec![
+        Entry::User {
+            text: "hi".into(),
+            kind: UserKind::Input,
+            batch: 1,
+            images: Vec::new(),
+        },
+        Entry::Assistant(Assistant {
+            protocol: Protocol::Gemini,
+            model: "gemini-test".into(),
+            blocks: vec![Block::tool_call(
+                ToolCall {
+                    id: "c1".into(),
+                    name: "ping".into(),
+                    arguments: "{}".into(),
+                },
+                Some(json!({"functionCall": {"id": "c1", "name": "ping", "args": {}}})),
+            )],
+            stop: StopReason::ToolUse,
+            interrupted: false,
+            metrics: None,
+        }),
+        // Same batch: a tool result followed by background task news.
+        Entry::ToolResult {
+            call_id: "c1".into(),
+            name: "ping".into(),
+            output: "ok".into(),
+            is_error: false,
+            batch: 2,
+        },
+        Entry::User {
+            text: "[Iris: task done]".into(),
+            kind: UserKind::Task,
+            batch: 2,
+            images: Vec::new(),
+        },
+    ];
+    let req = build_request(
+        &provider,
+        None,
+        &RequestContext {
+            system: "",
+            tools: &[],
+            history: &history,
+            session_id: "s1",
+            max_output_tokens: 512,
+        },
+    );
+    assert!(req.body.get("tools").is_none(), "empty tools omitted");
+    assert!(
+        req.body.get("systemInstruction").is_none(),
+        "empty system omitted"
+    );
+    let contents = req.body["contents"].as_array().unwrap();
+    assert_eq!(contents.len(), 4);
+    assert_eq!(contents[2]["role"], "user");
+    assert_eq!(contents[2]["parts"].as_array().unwrap().len(), 1);
+    assert!(contents[2]["parts"][0].get("functionResponse").is_some());
+    assert_eq!(contents[3]["role"], "user");
+    assert_eq!(contents[3]["parts"], json!([{"text": "[Iris: task done]"}]));
+
+    // Intermediate FINISH_REASON_UNSPECIFIED must not end the stream; missing args become "{}".
+    let (parser, updates) = feed(
+        Protocol::Gemini,
+        &[
+            json!({"candidates": [{"content": {"parts": [{"functionCall": {"name": "list_tasks"}}]}, "finishReason": "FINISH_REASON_UNSPECIFIED"}]}),
+            json!({"candidates": [{"finishReason": "STOP"}]}),
+        ],
+    );
+    assert_eq!(parser.stop(), StopReason::ToolUse);
+    let call = updates.iter().find_map(|u| match u {
+        Update::ToolCall(c) => Some(c),
+        _ => None,
+    });
+    assert_eq!(call.unwrap().arguments, "{}");
+}
+
+#[test]
 fn chat_assembles_parallel_calls_by_index() {
     let delta = |delta: Value| json!({"choices": [{"delta": delta}]});
     let part = |i: u64, id: &str, name: &str, args: &str| {

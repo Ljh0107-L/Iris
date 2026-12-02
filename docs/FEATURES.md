@@ -106,7 +106,17 @@
 | Fast / Ultrafast（按模型开启，对话里选） | 完成（字段没有用真实接口验证） | `src/thinking.rs::a_speed_is_asked_for_only_where_the_model_is_set_to_have_it` `tests/daemon_sessions.rs::a_conversation_keeps_count_of_every_token_and_asks_for_its_speed` |
 | TTFT、缓存命中、总 token（含子 agent，重开后仍在） | 完成 | `tests/daemon_sessions.rs::a_conversation_keeps_count_of_every_token_and_asks_for_its_speed` `test/ui/stage2.ui.mjs::model services, the Keychain, switching models, context and compaction` |
 | 手动停掉的后台任务一律告诉模型 | 完成 | `tests/background.rs::watched_output_wakes_and_a_server_is_left_alone` `tests/background.rs::a_stop_is_told_even_when_the_model_was_reading_the_command` |
-| 右侧栏：上下文占用（重开应用后仍在）和输出速度 | 完成 | `test/ui/stage2.ui.mjs::model services, the Keychain, switching models, context and compaction` `src/daemon/info.rs::a_conversation_that_kept_a_mode_still_loads` `src/config.rs::a_file_from_a_version_that_asked_for_permission_still_loads` `tests/daemon_sessions.rs::a_conversation_opened_again_still_says_how_full_it_is` |
+| 右侧栏：上下文占用（重开应用后仍在）和输出速度 | 完成 | `test/ui/stage2.ui.mjs::model services, the Keychain, switching models, context and compaction` `tests/daemon_sessions.rs::a_conversation_opened_again_still_says_how_full_it_is` |
+
+## v1.1.3：热修与 Gemini 协议修复
+
+| 功能 | 状态 | 自动测试 |
+|---|---|---|
+| 钥匙串写/删统一走稳定 `/usr/bin/security` CLI + 进程内缓存，添加/改名/删除模型不再重复弹窗 | 完成 | `src/secrets.rs::keychain_file_roundtrips_and_deletes` `tests/daemon_sessions.rs::model_services_are_edited_and_keys_kept_in_the_keychain` |
+| 修复打字闪屏：草稿按 key 独立订阅、textarea 零塌缩自适应高度、Ultracode 彩虹文字独立合成层 | 完成 | `test/ui/stage3.ui.mjs::mentions, attachments, commands of yours and slash commands` `test/ui/stage2.ui.mjs::model services, the Keychain, switching models, context and compaction` |
+| 更新下载进度卡与输入框（`.composer-box`）底部平齐 | 完成 | `test/ui/stage2.ui.mjs::model services, the Keychain, switching models, context and compaction` |
+| Gemini 协议：拆分 `functionResponse` 与普通 `user` 文本避免 400、省略空 tools/system、缺省 args 补 `{}`、忽略 `FINISH_REASON_UNSPECIFIED`、保存已有服务保留 `exact_url` | 完成 | `src/provider/tests.rs::gemini_separates_function_responses_from_user_text_and_handles_edge_cases` |
+| 清理 1.0 之前的开发版兼容字段（`default_mode`、`reasoning`） | 完成 | `src/thinking.rs::each_model_has_its_own_levels` |
 
 ## v1.1.1：使用反馈修复
 

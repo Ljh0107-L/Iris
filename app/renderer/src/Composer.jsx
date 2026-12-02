@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Icon } from './Icons.jsx';
 import { MenuItem, MenuSection, Popover, Trigger, baseName, shortPath } from './ui.jsx';
-import { api, notify, openSettings, setAttachments, setDraft, setDraftText, stopSession, takeBack, useStore, getState } from './store.js';
+import { api, notify, openSettings, setAttachments, setDraft, setDraftText, stopSession, takeBack, useDraftText, useStore, getState } from './store.js';
 import { SPEED_NAMES, chosenModel, effectiveLevel, levelName, modelName } from './model-settings.js';
 import { autoIndent, continueList, nestItem } from './composer-lists.js';
 import { attachment } from './composer-attach.js';
@@ -9,6 +9,7 @@ import { RemoteFolderDialog } from './Hosts.jsx';
 import { activeMentionAt, builtinCommands, matchingCommands } from './composer-menus.js';
 
 const NONE = [];
+const MAX_BOX_HEIGHT = 240;
 
 /**
  * The message box. `draftKey` keeps its unsent text; an editor of an earlier
@@ -16,7 +17,7 @@ const NONE = [];
  * Enter then steers it, Tab queues, Escape stops.
  */
 export function Composer({ sessionId = null, cwd = null, host = null, draftKey, running = false, pending = 0, onSubmit, autoFocus, placeholder, initialText = '', onCancel, compact, footer, disabled }) {
-  const saved = useStore(s => draftKey ? s.drafts[draftKey] ?? '' : '');
+  const saved = useDraftText(draftKey);
   const [own, setOwn] = useState(initialText);
   const text = draftKey ? saved : own;
   const setText = value => draftKey ? setDraftText(draftKey, value) : setOwn(value);
@@ -24,12 +25,50 @@ export function Composer({ sessionId = null, cwd = null, host = null, draftKey, 
   const caret = useRef(null);
   const placeCaret = at => { caret.current = at; };
   const busy = useRef(false);
+  const prevText = useRef(text);
+  const boxHeight = useRef(0);
 
+  // Grow or shrink without collapsing the textarea to 'auto' on every keystroke,
+  // which forced a full flex reflow of the masked transcript above and caused flicker.
   useLayoutEffect(() => {
     const box = ref.current;
     if (!box) return;
-    box.style.height = 'auto';
-    box.style.height = `${Math.min(box.scrollHeight, 320)}px`;
+    const before = prevText.current;
+    prevText.current = text;
+    if (!text) {
+      if (boxHeight.current) {
+        box.style.height = '';
+        boxHeight.current = 0;
+      }
+    } else if (boxHeight.current === 0) {
+      if (box.scrollHeight > box.clientHeight + 1) {
+        const next = Math.min(box.scrollHeight, MAX_BOX_HEIGHT);
+        box.style.height = `${next}px`;
+        boxHeight.current = next;
+      }
+    } else if (text.length >= before.length && text.startsWith(before)) {
+      if (box.scrollHeight > box.clientHeight + 1) {
+        const next = Math.min(box.scrollHeight, MAX_BOX_HEIGHT);
+        if (next !== boxHeight.current) {
+          box.style.height = `${next}px`;
+          boxHeight.current = next;
+        }
+      }
+    } else {
+      const row = box.parentElement;
+      const held = row ? row.offsetHeight : 0;
+      if (row && held) row.style.minHeight = `${held}px`;
+      box.style.height = 'auto';
+      const measured = Math.min(box.scrollHeight, MAX_BOX_HEIGHT);
+      if (measured <= 36 && !text.includes('\n')) {
+        box.style.height = '';
+        boxHeight.current = 0;
+      } else {
+        box.style.height = `${measured}px`;
+        boxHeight.current = measured;
+      }
+      if (row && held) row.style.minHeight = '';
+    }
     if (caret.current != null) { box.setSelectionRange(caret.current, caret.current); caret.current = null; }
   }, [text]);
   useEffect(() => { if (autoFocus) ref.current?.focus(); }, [autoFocus, sessionId]);
@@ -189,13 +228,14 @@ export function Composer({ sessionId = null, cwd = null, host = null, draftKey, 
             <button type="button" className="composer-plus" aria-label="Add attachment" title="Add files or images" disabled={disabled} onClick={() => fileInput.current?.click()}><Icon name="plus" size={22} stroke={1.45} /></button>
           </>}
           <textarea ref={ref} rows={1} value={text} placeholder={placeholder} aria-label="Message" disabled={disabled}
-            onSelect={e => setCaretAt(e.currentTarget.selectionStart)}
+            onSelect={e => { if (e.currentTarget.value.includes('@') || mentionKey !== null) setCaretAt(e.currentTarget.selectionStart); }}
             onPaste={e => { const files = [...e.clipboardData.files]; if (files.length && draftKey) { e.preventDefault(); add(files); } }}
             onChange={e => {
-              setCaretAt(e.target.selectionStart);
-              if (dismissed === 'command' && !e.target.value.startsWith('/')) setDismissed(null);
-              const indented = autoIndent(text, e.target.value, e.target.selectionStart);
-              if (indented) { setText(indented.text); placeCaret(indented.caret); } else setText(e.target.value);
+              const nextValue = e.target.value;
+              if (nextValue.includes('@') || mentionKey !== null) setCaretAt(e.target.selectionStart);
+              if (dismissed === 'command' && !nextValue.startsWith('/')) setDismissed(null);
+              const indented = autoIndent(text, nextValue, e.target.selectionStart);
+              if (indented) { setText(indented.text); placeCaret(indented.caret); } else setText(nextValue);
             }}
             onKeyDown={onKeyDown} />
           {onCancel && <button type="button" className="button ghost small" onClick={onCancel}>Cancel</button>}

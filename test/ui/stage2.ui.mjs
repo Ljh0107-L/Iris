@@ -241,6 +241,33 @@ test('model services, the Keychain, switching models, context and compaction', a
   await seen(page, 'SUMMARY: said hello twice.');
   await shots(page, 'stage2-compacted-details');
 
+  // The update download progress card sits level with the message input row.
+  await w.app.evaluate(({ BrowserWindow }) => {
+    BrowserWindow.getAllWindows()[0].webContents.send('iris:event', {
+      channel: 'update',
+      payload: { state: 'downloading', version: '1.1.3', progress: 0.42 },
+    });
+  });
+  const progress = page.locator('.update-progress');
+  await progress.waitFor();
+  assert.match(await progress.textContent(), /Downloading Iris 1\.1\.3/);
+  assert.match(await progress.textContent(), /42%/);
+  await page.waitForTimeout(200);
+  const progBox = await progress.boundingBox();
+  const inputBox = await page.locator('.composer-box').boundingBox();
+  assert.ok(
+    Math.abs((progBox.y + progBox.height) - (inputBox.y + inputBox.height)) <= 3,
+    `update progress bottom is not level with composer-box: ${JSON.stringify({ progBox, inputBox })}`,
+  );
+  await shots(page, 'stage2-update-progress');
+  await w.app.evaluate(({ BrowserWindow }) => {
+    BrowserWindow.getAllWindows()[0].webContents.send('iris:event', {
+      channel: 'update',
+      payload: { state: 'idle' },
+    });
+  });
+  await progress.waitFor({ state: 'detached' });
+
   // A rejected key says what to do about it.
   provider.pushStatus(401, '{"error":{"type":"authentication_error","message":"invalid x-api-key"}}');
   await send(page, 'one more');

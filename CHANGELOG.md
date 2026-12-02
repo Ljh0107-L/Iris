@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.1.3
+
+Polish, Keychain, composer flicker and Gemini protocol fixes:
+
+- Keychain: adding, renaming or deleting model services no longer triggers repeated Keychain authorization prompts. Production delete now goes through `/usr/bin/security` (instead of `SecKeychain::find_generic_password`), new writes replace any legacy item with a clean `-A` ACL and write the migration marker immediately, reads distinguish missing items (`exit 44`) without falling back to the C API, and an in-process cache plus single-pass settings lookup avoids redundant Keychain access.
+- Composer flicker: typing in the message box no longer flickers the window. Draft updates subscribe per draft key instead of notifying the whole app store, textarea auto-sizing avoids collapsing to `height: auto` on every keystroke (preventing full flex reflows of the masked transcript above), `@` mention caret tracking only runs when needed, and the Ultracode rainbow text runs on its own compositing layer.
+- Update progress card: aligned horizontally with the message input box (`.composer-box`) and kept non-blocking (`pointer-events: none`) at 14px type.
+- Gemini protocol: separated `functionResponse` parts from plain user text (such as background task news or steers) into distinct `user` turns so Gemini does not reject mixed trailing turns with `400: Requests ending with a model turn are not supported.`; omitted empty `tools` / `systemInstruction`; defaulted missing tool `args` to `{}`; ignored `FINISH_REASON_UNSPECIFIED`; and preserved `exact_url = true` when saving an existing provider whose `base_url` did not change.
+- Cleanup: removed pre-1.0 development compatibility fields (`default_mode` and `reasoning`) from configuration loading.
+
 ## 1.1.2
 
 Urgent fixes after 1.1.1:

@@ -13,9 +13,6 @@ use crate::message::Protocol;
 pub struct Config {
     /// The provider used when none is named.
     pub default: Option<String>,
-    /// Written by development builds before 1.0.0, which asked for permission. Read and ignored.
-    #[serde(default, rename = "default_mode")]
-    _default_mode: Option<toml::Value>,
     #[serde(default)]
     pub providers: BTreeMap<String, Provider>,
     #[serde(default)]
@@ -94,10 +91,6 @@ pub struct Model {
     /// Whether it takes images.
     #[serde(default = "yes", skip_serializing_if = "Clone::clone")]
     pub images: bool,
-    /// Every model is taken to reason. Development builds before 1.0.0 had
-    /// a setting for it, which is read and ignored.
-    #[serde(default, rename = "reasoning", skip_serializing)]
-    pub old_reasoning: Option<bool>,
     /// The service sells faster processing of this model, to be chosen for a
     /// conversation.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -228,16 +221,5 @@ impl Config {
             .values()
             .filter_map(|provider| provider.api_key_env.clone())
             .collect()
-    }
-}
-
-#[cfg(test)]
-mod compat_tests {
-    use super::*;
-
-    #[test]
-    fn a_file_from_a_version_that_asked_for_permission_still_loads() {
-        let config = Config::parse("default_mode = \"full_access\"\n").unwrap();
-        assert!(config.providers.is_empty());
     }
 }

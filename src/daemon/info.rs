@@ -113,16 +113,3 @@ pub fn list(home: &Home) -> Vec<Info> {
     all.sort_by(|a, b| b.updated.cmp(&a.updated).then_with(|| b.id.cmp(&a.id)));
     all
 }
-
-#[cfg(test)]
-mod compat_tests {
-    use super::*;
-
-    #[test]
-    fn a_conversation_that_kept_a_mode_still_loads() {
-        let info: Info =
-            serde_json::from_str(r#"{"id":"a","title":"t","mode":"ask","allowed":["edits"]}"#)
-                .unwrap();
-        assert_eq!(info.title, "t");
-    }
-}

@@ -1,5 +1,5 @@
 // Interface state: one immutable snapshot, updated from irisd's events.
-import { useRef, useSyncExternalStore } from 'react';
+import { useCallback, useRef, useSyncExternalStore } from 'react';
 import { applyAppearance, chosenAppearance, readAppearance } from './appearance.js';
 import { applyEvent, emptyTranscript, fromSnapshot } from './live.js';
 import { relativeSessionPath } from './file-paths.js';
@@ -174,15 +174,29 @@ export const openSettings = (open = true, tab) => set({ settingsOpen: open, ...(
 // ---------------------------------------------------------------- drafts
 const DRAFTS_KEY = 'iris.drafts.v2';
 try { state.drafts = JSON.parse(localStorage.getItem(DRAFTS_KEY)) ?? {}; } catch { /* start empty */ }
+const draftListeners = new Map(); // draftKey -> Set<listener>
 let draftTimer = null;
 export function setDraftText(key, text) {
-  set(s => {
-    const drafts = { ...s.drafts };
-    if (text) drafts[key] = text; else delete drafts[key];
-    return { drafts };
-  });
+  if ((state.drafts[key] ?? '') === text) return;
+  const drafts = { ...state.drafts };
+  if (text) drafts[key] = text; else delete drafts[key];
+  state = { ...state, drafts };
+  const subs = draftListeners.get(key);
+  if (subs) for (const listener of subs) listener();
   clearTimeout(draftTimer);
   draftTimer = setTimeout(saveDrafts, 300);
+}
+/** Subscribes only to one draft key so typing never notifies the whole app store. */
+export function useDraftText(key) {
+  const subscribeKey = useCallback(callback => {
+    if (!key) return () => {};
+    let subs = draftListeners.get(key);
+    if (!subs) { subs = new Set(); draftListeners.set(key, subs); }
+    subs.add(callback);
+    return () => { subs.delete(callback); if (!subs.size) draftListeners.delete(key); };
+  }, [key]);
+  const get = useCallback(() => (key ? state.drafts[key] ?? '' : ''), [key]);
+  return useSyncExternalStore(subscribeKey, get);
 }
 function saveDrafts() { try { localStorage.setItem(DRAFTS_KEY, JSON.stringify(state.drafts)); } catch { /* full */ } }
 globalThis.addEventListener?.('beforeunload', saveDrafts);

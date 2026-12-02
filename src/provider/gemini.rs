@@ -33,6 +33,16 @@ pub fn request(
         })
         .collect();
     let model = provider.model.trim_start_matches("models/");
+    let mut body = json!({
+        "contents": contents(context.history),
+        "generationConfig": {"maxOutputTokens": context.max_output_tokens},
+    });
+    if !context.system.is_empty() {
+        body["systemInstruction"] = json!({"parts": [{"text": context.system}]});
+    }
+    if !tools.is_empty() {
+        body["tools"] = json!([{"functionDeclarations": tools}]);
+    }
     HttpRequest {
         url: url_of(
             provider,
@@ -40,12 +50,7 @@ pub fn request(
             &format!("models/{model}:streamGenerateContent?alt=sse"),
         ),
         headers,
-        body: json!({
-            "systemInstruction": {"parts": [{"text": context.system}]},
-            "contents": contents(context.history),
-            "tools": [{"functionDeclarations": tools}],
-            "generationConfig": {"maxOutputTokens": context.max_output_tokens},
-        }),
+        body,
     }
 }
 
@@ -70,35 +75,43 @@ fn contents(history: &[Entry]) -> Vec<Value> {
             }
             continue;
         }
-        let mut parts = Vec::new();
+        let mut responses = Vec::new();
+        let mut user = Vec::new();
         for entry in group {
-            if let Entry::ToolResult {
-                call_id,
-                name,
-                output,
-                is_error,
-                ..
-            } = entry
-            {
-                let key = if *is_error { "error" } else { "output" };
-                let mut response = json!({"name": name, "response": {key: output}});
-                if native_ids.contains(call_id.as_str()) {
-                    response["id"] = json!(call_id);
+            match entry {
+                Entry::ToolResult {
+                    call_id,
+                    name,
+                    output,
+                    is_error,
+                    ..
+                } => {
+                    let key = if *is_error { "error" } else { "output" };
+                    let mut response = json!({"name": name, "response": {key: output}});
+                    if native_ids.contains(call_id.as_str()) {
+                        response["id"] = json!(call_id);
+                    }
+                    responses.push(json!({"functionResponse": response}));
                 }
-                parts.push(json!({"functionResponse": response}));
+                Entry::User { text, images, .. } => {
+                    user.extend(images.iter().map(|image| {
+                        json!({"inlineData": {"mimeType": image.media_type, "data": image.data}})
+                    }));
+                    if !text.is_empty() {
+                        user.push(json!({"text": text}));
+                    }
+                }
+                Entry::Assistant(_) => {}
             }
         }
-        for entry in group {
-            if let Entry::User { text, images, .. } = entry {
-                parts.extend(images.iter().map(|image| {
-                    json!({"inlineData": {"mimeType": image.media_type, "data": image.data}})
-                }));
-                if !text.is_empty() {
-                    parts.push(json!({"text": text}));
-                }
-            }
+        // Keep function responses in their own turn: Gemini rejects a trailing
+        // user turn that mixes functionResponse parts with plain text.
+        if !responses.is_empty() {
+            out.push(json!({"role": "user", "parts": responses}));
         }
-        out.push(json!({"role": "user", "parts": parts}));
+        if !user.is_empty() {
+            out.push(json!({"role": "user", "parts": user}));
+        }
     }
     out
 }
@@ -161,7 +174,7 @@ impl GeminiParser {
                 arguments: function
                     .get("args")
                     .map(Value::to_string)
-                    .unwrap_or_default(),
+                    .unwrap_or_else(|| "{}".into()),
             };
             out.push(Update::ToolArgs {
                 index: self.slots.0.len(),
@@ -241,7 +254,10 @@ impl Parser for GeminiParser {
                 self.part(part, out);
             }
         }
-        if let Some(reason) = candidate["finishReason"].as_str() {
+        if let Some(reason) = candidate["finishReason"]
+            .as_str()
+            .filter(|reason| !reason.is_empty() && *reason != "FINISH_REASON_UNSPECIFIED")
+        {
             self.close();
             let called = self
                 .slots

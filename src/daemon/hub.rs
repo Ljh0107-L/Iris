@@ -211,17 +211,32 @@ impl Hub {
             .providers
             .iter()
             .map(|(name, p)| {
+                let given = lock(&self.pushed)
+                    .as_ref()
+                    .is_some_and(|pushed| pushed.providers.contains_key(name));
+                // Avoid redundant keychain lookups when config already provides
+                // the key (or when checking both `has_key` and `key_source`).
+                let keychain_key = if !given && p.api_key_env.is_none() && p.api_key.is_none() {
+                    self.secrets.get(name)
+                } else {
+                    None
+                };
+                let has_key = if !given && p.api_key_env.is_none() && p.api_key.is_none() {
+                    keychain_key.is_some()
+                } else {
+                    p.key().ok().flatten().is_some()
+                };
                 json!({
                     "name": name,
                     "protocol": p.protocol,
                     "base_url": p.base_url,
                     "model": p.model,
                     "models": model_list(p),
-                    "has_key": self.key(name, p).ok().flatten().is_some(),
+                    "has_key": has_key,
                     // How the key is found, never the key.
-                    "key_source": if self.secrets.get(name).is_some() { "keychain" }
-                        else if p.api_key_env.is_some() { "environment" }
+                    "key_source": if p.api_key_env.is_some() { "environment" }
                         else if p.api_key.is_some() { "config" }
+                        else if keychain_key.is_some() { "keychain" }
                         else { "none" },
                     "key_env": p.api_key_env,
                 })
