@@ -3,6 +3,7 @@ import { useCallback, useRef, useSyncExternalStore } from 'react';
 import { applyAppearance, chosenAppearance, readAppearance } from './appearance.js';
 import { applyEvent, emptyTranscript, fromSnapshot } from './live.js';
 import { relativeSessionPath } from './file-paths.js';
+import { buildTreeIndex } from './session-tree.js';
 
 const listeners = new Set();
 let state = {
@@ -13,13 +14,16 @@ let state = {
   userHome: '',
   sessions: [],
   activeId: null,
-  view: 'new',                  // 'new' | 'session'
+  view: 'new',                  // 'new' | 'session' | 'map'
+  mapScope: 'all',              // 'current' | 'all'
+  mapFocus: null,               // { rootId, nonce } to centre a tree on demand
+  sessionSheet: null,           // { kind: 'spawn', parentId, fork } | { kind: 'edit', id } | null
   transcripts: {},              // session id -> transcript
   sending: {},                  // session id -> true while a message is on its way
   providers: { providers: [], default: null },
   configError: '',               // why config.toml could not be read
   ssh: { hosts: [], available: [] }, // SSH hosts added, and names in the SSH configuration
-  draft: { cwd: null, host: null, provider: null, model: null, thinking: '', speed: '', ultra: false },
+  draft: { cwd: null, host: null, provider: null, model: null, thinking: '', speed: '' },
   drafts: {},                   // session id (or 'new') -> unsent text
   notices: [],
   sidebar: true,
@@ -28,8 +32,6 @@ let state = {
   settingsOpen: false,
   settingsTab: 'providers',
   rightPanel: false,
-  /** Per conversation: the subagent whose tab is shown, and the tabs closed. */
-  agentTab: {}, closedTabs: {},
   filePaneOpen: false,
   terminalOpen: false,
   terminalHeight: 280,
@@ -165,6 +167,23 @@ export function openSession(id) {
   if (!state.transcripts[id]?.loaded || state.transcripts[id]?.error) void loadSession(id);
 }
 export function newSession() { go({ view: 'new', activeId: null }); }
+export function openMap({ scope, focusId } = {}) {
+  const nextScope = scope ?? state.mapScope;
+  const focus = focusId ? { rootId: focusId, nonce: Date.now() } : { rootId: null, nonce: Date.now() };
+  set({ view: 'map', mapScope: nextScope, mapFocus: focus, settingsOpen: false, sidebarPeek: false });
+}
+export function toggleMap() {
+  if (state.view === 'map') {
+    if (state.activeId && state.sessions.some(s => s.id === state.activeId)) openSession(state.activeId);
+    else newSession();
+  } else {
+    openMap();
+  }
+}
+export const setMapScope = mapScope => set({ mapScope, mapFocus: { rootId: null, nonce: Date.now() } });
+export const openSpawnSheet = (parentId, fork = false) => set({ sessionSheet: { kind: 'spawn', parentId, fork } });
+export const openEditSheet = id => set({ sessionSheet: { kind: 'edit', id } });
+export const closeSessionSheet = () => set({ sessionSheet: null });
 
 export const sidebarShown = s => s.sidebarAuto ? s.sidebarPeek : s.sidebar;
 export const toggleSidebar = () => set(s => s.sidebarAuto ? { sidebarPeek: !s.sidebarPeek } : { sidebar: !s.sidebar });
@@ -275,8 +294,8 @@ export async function sendMessage(id, text, { queue = false, attachments = [] } 
 }
 
 export async function startSession(text, options) {
-  const { cwd, host, provider, model, thinking, speed, ultra } = state.draft;
-  const { warnings = [], ...info } = await api('sessions.create', { cwd, ...(host ? { host } : {}), ...(provider ? { provider } : {}), ...(model ? { model } : {}), thinking, ...(speed ? { speed } : {}), ...(ultra ? { ultra } : {}) });
+  const { cwd, host, provider, model, thinking, speed } = state.draft;
+  const { warnings = [], ...info } = await api('sessions.create', { cwd, ...(host ? { host } : {}), ...(provider ? { provider } : {}), ...(model ? { model } : {}), thinking, ...(speed ? { speed } : {}) });
   for (const warning of warnings) notify(warning, 'error');
   set(s => ({ sessions: [info, ...s.sessions.filter(x => x.id !== info.id)] }));
   await loadSession(info.id);
@@ -284,14 +303,17 @@ export async function startSession(text, options) {
   await sendMessage(info.id, text, options);
 }
 
-export const showAgentTab = (id, agent) => set(s => ({
-  agentTab: { ...s.agentTab, [id]: agent },
-  ...(agent ? { closedTabs: { ...s.closedTabs, [id]: (s.closedTabs[id] ?? []).filter(x => x !== agent) } } : {}),
-}));
-export const closeAgentTab = (id, agent) => set(s => ({
-  agentTab: s.agentTab[id] === agent ? { ...s.agentTab, [id]: null } : s.agentTab,
-  closedTabs: { ...s.closedTabs, [id]: [...(s.closedTabs[id] ?? []), agent] },
-}));
+export async function spawnSession(params) {
+  const info = await api('sessions.spawn', params);
+  set(s => ({ sessions: [info, ...s.sessions.filter(x => x.id !== info.id)] }));
+  return info;
+}
+
+export async function updateSessionMeta(id, patch) {
+  const info = await api('session.updateMeta', { id, ...patch });
+  set(s => ({ sessions: s.sessions.map(x => x.id === id ? { ...x, ...info } : x) }));
+  return info;
+}
 
 export const stopSession = id => api('session.stop', { id }).catch(report);
 
@@ -358,7 +380,10 @@ function receive({ channel, payload }) {
     if (payload.event === 'session') queueEvent(payload);
     else if (payload.event === 'sessions') {
       set({ sessions: payload.data });
-      if (state.activeId && !payload.data.some(s => s.id === state.activeId)) newSession();
+      if (state.activeId && !payload.data.some(s => s.id === state.activeId)) {
+        if (state.view === 'map') set({ activeId: null });
+        else newSession();
+      }
     } else if (payload.event === 'settings') set({ providers: payload.data });
     else if (payload.event === 'hosts') hostsChanged(payload.data);
   } else if (channel === 'connection') {
@@ -382,9 +407,21 @@ export async function archiveSession(id, archived) {
   if (archived && state.activeId === id) newSession();
 }
 export async function deleteSession(id) {
+  const index = buildTreeIndex(state.sessions);
+  const removed = new Set(index.subtreeIds(id));
+  removed.add(id);
+  const fallbackParent = index.byId.get(id)?.parent_id ?? null;
   await api('session.delete', { id });
-  set(s => { const { [id]: _, ...transcripts } = s.transcripts; return { transcripts }; });
-  if (state.activeId === id) newSession();
+  set(s => {
+    const transcripts = { ...s.transcripts };
+    for (const rid of removed) delete transcripts[rid];
+    return { transcripts };
+  });
+  if (state.activeId && removed.has(state.activeId)) {
+    if (state.view === 'map') set({ activeId: fallbackParent && !removed.has(fallbackParent) ? fallbackParent : null });
+    else if (fallbackParent && !removed.has(fallbackParent)) openSession(fallbackParent);
+    else newSession();
+  }
 }
 export async function forkSession(id, before = null) {
   const info = await api('session.fork', { id, ...(before ? { before } : {}) });

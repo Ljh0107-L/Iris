@@ -7,13 +7,16 @@ use serde_json::{Value, json};
 
 use crate::agent::Rewind;
 use crate::ask::Reply;
+use crate::control::TaskNotice;
 use crate::mcp;
 use crate::message::{Image, Outgoing};
+use crate::prompt;
 use crate::store::{NewSession, Session};
 use crate::tasks::Kind;
+use crate::tools::subagent::SpawnRequest;
 use crate::tools::{self, Toolset};
 
-use super::hub::Hub;
+use super::hub::{Hub, format_session_event};
 use super::info::{self, Info};
 use super::{PROTOCOL, VERSION};
 use super::{commands, files, git, providers, workspace};
@@ -106,6 +109,33 @@ async fn dispatch(
             })?;
             Value::Null
         }
+        "session.updateMeta" => {
+            let host = host()?;
+            let new_title = match params.get("title") {
+                Some(Value::String(s)) => {
+                    let trimmed = s.trim();
+                    if trimmed.is_empty() {
+                        return Err("the title is empty".into());
+                    }
+                    Some(trimmed.chars().take(120).collect::<String>())
+                }
+                _ => None,
+            };
+            let new_desc = match params.get("description") {
+                Some(Value::String(s)) => Some(s.trim().chars().take(240).collect::<String>()),
+                _ => None,
+            };
+            host.update_info(|info| {
+                if let Some(title) = new_title {
+                    info.title = title;
+                    info.renamed = true;
+                }
+                if let Some(description) = new_desc {
+                    info.description = description;
+                }
+            })?;
+            json!(host.info())
+        }
         "session.archive" => {
             let archived = params["archived"].as_bool().unwrap_or(true);
             let host = host()?;
@@ -135,15 +165,12 @@ async fn dispatch(
                 .map(str::to_string)
                 .unwrap_or(current.speed);
             let target = hub.target(&provider, &model, &thinking, &speed)?;
-            let ultra = params["ultra"].as_bool().unwrap_or(current.ultra);
             host.update_info(|info| {
                 info.provider = target.name.clone();
                 info.model = target.provider.model.clone();
                 info.thinking = thinking;
                 info.speed = speed;
-                info.ultra = ultra;
             })?;
-            host.control.set_ultra(ultra);
             host.retarget().await?;
             json!(host.info())
         }
@@ -220,6 +247,7 @@ async fn dispatch(
             Value::Null
         }
         "sessions.create" => create(hub, params).await?,
+        "sessions.spawn" => spawn(hub, params).await?,
         // The user's answer to a question.
         "session.reply" => {
             let reply: Reply = serde_json::from_value(params["reply"].clone())
@@ -283,7 +311,7 @@ async fn dispatch(
             Value::Null
         }
         "session.stop" => {
-            host()?.control.stop();
+            host()?.stop_by_user();
             Value::Null
         }
         "session.takeBack" => match host()?.control.take_back() {
@@ -353,6 +381,7 @@ fn fork(hub: &Arc<Hub>, params: &Value) -> Result<Value, String> {
         .map_err(|error| format!("cannot fork this conversation: {error}"))?;
     let info = Info {
         id,
+        parent_id: None,
         title: if original.title.is_empty() {
             String::new()
         } else {
@@ -370,11 +399,39 @@ fn fork(hub: &Arc<Hub>, params: &Value) -> Result<Value, String> {
     Ok(json!(info))
 }
 
-/// Stops a conversation and removes its record. Files the agent made stay: a
-/// No Folder workspace is only removed when it is empty.
-async fn delete(hub: &Arc<Hub>, id: &str) -> Result<(), String> {
+/// Manually spawns (or forks) a child session under `parent_id` from the UI.
+async fn spawn(hub: &Arc<Hub>, params: &Value) -> Result<Value, String> {
+    let parent_id = text(params, "parent_id")?.to_string();
+    let opt = |key: &str| {
+        params[key]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let req = SpawnRequest {
+        parent_id,
+        title: params["title"].as_str().unwrap_or_default().to_string(),
+        description: params["description"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
+        prompt: params["prompt"].as_str().unwrap_or_default().to_string(),
+        fork: params["fork"].as_bool().unwrap_or(false),
+        provider: opt("provider"),
+        model: opt("model"),
+        effort: opt("effort").or_else(|| opt("thinking")),
+        by_user: true,
+    };
+    let info = hub.spawn_session(req).await?;
+    Ok(json!(info))
+}
+
+/// Stops and removes a single session's files without broadcasting.
+async fn delete_one(hub: &Arc<Hub>, id: &str) -> Result<Info, String> {
     let host = hub.host(id)?;
     let info = host.info();
+    host.suppress_next_idle();
     host.shut_down();
     hub.terminals.close_session(id);
     for _ in 0..200 {
@@ -401,12 +458,55 @@ async fn delete(hub: &Arc<Hub>, id: &str) -> Result<(), String> {
         _ => {}
     }
     if info.no_folder
+        && info.parent_id.is_none()
         && info.cwd.starts_with(
             std::fs::canonicalize(hub.home.workspaces()).unwrap_or_else(|_| hub.home.workspaces()),
         )
     {
         // Fails, and rightly, if anything is in it.
         let _ = std::fs::remove_dir(&info.cwd);
+    }
+    Ok(info)
+}
+
+/// Stops a conversation and its entire descendant subtree and removes their
+/// records. When the deleted root has a parent session, notifies that direct
+/// parent immediately.
+async fn delete(hub: &Arc<Hub>, id: &str) -> Result<(), String> {
+    let order = hub.subtree_postorder(id);
+    let targets = if order.is_empty() {
+        vec![id.to_string()]
+    } else {
+        order
+    };
+    let mut removed_root = None;
+    for target_id in targets {
+        let info = delete_one(hub, &target_id).await?;
+        if target_id == id {
+            removed_root = Some(info);
+        }
+    }
+    if let Some(info) = removed_root
+        && let Some(parent_id) = info.parent_id.as_deref()
+    {
+        let title = if info.title.is_empty() {
+            "Untitled"
+        } else {
+            &info.title
+        };
+        let summary = format!(
+            "The user deleted child session \"{title}\" ({}) from the session tree.",
+            info.id
+        );
+        let text = format_session_event(&info, "removed", "user", &summary, None, None);
+        hub.notify_parent(
+            parent_id,
+            TaskNotice {
+                task: format!("session:{}", info.id),
+                text,
+                wake: true,
+            },
+        );
     }
     hub.sessions_changed();
     Ok(())
@@ -453,7 +553,9 @@ async fn create(hub: &Arc<Hub>, params: &Value) -> Result<Value, String> {
             }
         }
     }
-    let session = Session::create(&hub.home, NewSession { cwd, tools })
+    let models_text = prompt::models_section(&hub.configured_models());
+    let extra = (!models_text.is_empty()).then_some(models_text.as_str());
+    let session = Session::create_with_extra(&hub.home, NewSession { cwd, tools }, extra)
         .map_err(|error| format!("cannot start a conversation: {error}"))?;
     let info = Info {
         id: session.id().to_string(),
@@ -465,7 +567,6 @@ async fn create(hub: &Arc<Hub>, params: &Value) -> Result<Value, String> {
         model: target.provider.model,
         thinking: thinking.to_string(),
         speed: speed.to_string(),
-        ultra: params["ultra"].as_bool().unwrap_or(false),
         ..Info::default()
     };
     // The host opens the record again when it needs it.

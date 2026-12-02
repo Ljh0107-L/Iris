@@ -61,8 +61,11 @@ test('rename, fork, edit, archive and delete', async t => {
   await seen(page, 'founded in 1913');
   assert.equal(await transcript(page).getByText('Only in the fork.').count(), 0);
 
-  // Search and Projects are not there any more.
-  assert.equal(await page.locator('.sidebar-nav .nav-item').count(), 1);
+  // Sidebar nav holds only New and Map (Search and Projects are gone).
+  assert.deepEqual(
+    await page.locator('.sidebar-nav .nav-item').evaluateAll(list => list.map(el => el.getAttribute('aria-label'))),
+    ['New', 'Map'],
+  );
   assert.deepEqual(await page.locator('.sidebar-top button').evaluateAll(list => list.map(el => el.getAttribute('aria-label'))), ['Hide sidebar']);
   await page.keyboard.press('Meta+k');
   assert.equal(await page.getByRole('dialog').count(), 0);
@@ -157,16 +160,13 @@ test('model services, the Keychain, switching models, context and compaction', a
   await page.getByRole('button', { name: 'Model', exact: true }).click();
   await page.locator('.model-menu').getByText('fake-large').click();
   await page.locator('.model-trigger', { hasText: 'fake-large' }).waitFor();
-  // The composer bar has the standalone Ultracode switch and the Model trigger.
+  // The composer bar has only the Model trigger (no Ultracode switch).
   const bar = page.locator('.composer-bar');
-  const ultraSwitch = bar.getByRole('switch', { name: 'Ultracode' });
-  await ultraSwitch.waitFor();
-  assert.equal(await ultraSwitch.getAttribute('aria-checked'), 'false');
+  assert.equal(await bar.getByRole('switch', { name: 'Ultracode' }).count(), 0);
   assert.equal(await bar.getByRole('button', { name: 'Model', exact: true }).count(), 1);
   await page.getByRole('button', { name: 'Model', exact: true }).click();
   await page.locator('.model-menu').getByRole('button', { name: /^Effort/ }).click();
   const effort = page.locator('.effort-menu');
-  // Only the levels are in the Effort submenu now; Ultracode lives on the bar.
   assert.equal(await effort.getByRole('switch').count(), 0);
   assert.deepEqual(await effort.locator('.menu-item .menu-label').allTextContents(), ['Medium', 'High', 'Extra', 'Max']);
   // It opens to the right of the menu, its foot level with the row it came from.

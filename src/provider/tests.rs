@@ -200,6 +200,88 @@ fn gemini_separates_function_responses_from_user_text_and_handles_edge_cases() {
 }
 
 #[test]
+fn gemini_streams_partial_function_call_arguments() {
+    let chunk = |part: Value| json!({"candidates": [{"content": {"parts": [part]}}]});
+    let (parser, updates) = feed(
+        Protocol::Gemini,
+        &[
+            chunk(json!({
+                "functionCall": {"name": "write_file", "id": "call-1", "willContinue": true},
+                "thoughtSignature": "SIG-1"
+            })),
+            chunk(json!({
+                "functionCall": {
+                    "partialArgs": [{"jsonPath": "$.path", "stringValue": "src/a.rs", "willContinue": true}],
+                    "willContinue": true
+                }
+            })),
+            chunk(json!({
+                "functionCall": {
+                    "partialArgs": [{"jsonPath": "$.path", "stringValue": ""}],
+                    "willContinue": true
+                }
+            })),
+            chunk(json!({
+                "functionCall": {
+                    "partialArgs": [{"jsonPath": "$.content", "stringValue": "fn main() {\n", "willContinue": true}],
+                    "willContinue": true
+                }
+            })),
+            chunk(json!({
+                "functionCall": {
+                    "partialArgs": [{"jsonPath": "$.content", "stringValue": "}\n"}],
+                    "willContinue": true
+                }
+            })),
+            chunk(json!({
+                "functionCall": {
+                    "partialArgs": [{"jsonPath": "$.count", "numberValue": 3}, {"jsonPath": "$.flag", "boolValue": true}],
+                    "willContinue": true
+                }
+            })),
+            chunk(json!({"functionCall": {}})),
+            json!({"candidates": [{"finishReason": "STOP"}]}),
+        ],
+    );
+    assert_eq!(parser.stop(), StopReason::ToolUse);
+    let deltas: String = updates
+        .iter()
+        .filter_map(|u| match u {
+            Update::ToolArgs { delta, .. } => Some(delta.as_str()),
+            _ => None,
+        })
+        .collect();
+    let streamed_json: Value =
+        serde_json::from_str(&deltas).expect("streamed deltas form valid JSON");
+    assert_eq!(
+        streamed_json,
+        json!({"path": "src/a.rs", "content": "fn main() {\n}\n", "count": 3, "flag": true})
+    );
+    let call = updates
+        .iter()
+        .find_map(|u| match u {
+            Update::ToolCall(c) => Some(c),
+            _ => None,
+        })
+        .expect("final ToolCall emitted");
+    assert_eq!(call.id, "call-1");
+    assert_eq!(call.name, "write_file");
+    assert_eq!(call.parsed().unwrap(), streamed_json);
+    // The stored raw block keeps the assembled args and thoughtSignature for replay.
+    assert_eq!(
+        raws(&parser.slots().collect(Keep::All)),
+        [json!({
+            "functionCall": {
+                "name": "write_file",
+                "id": "call-1",
+                "args": {"path": "src/a.rs", "content": "fn main() {\n}\n", "count": 3, "flag": true}
+            },
+            "thoughtSignature": "SIG-1"
+        })]
+    );
+}
+
+#[test]
 fn chat_assembles_parallel_calls_by_index() {
     let delta = |delta: Value| json!({"choices": [{"delta": delta}]});
     let part = |i: u64, id: &str, name: &str, args: &str| {

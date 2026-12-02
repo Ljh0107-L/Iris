@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import { Icon, IrisMark } from './Icons.jsx';
 import { Sidebar, SessionMenuItems } from './Sidebar.jsx';
 import { Composer, ComposerBar, NewSessionTrayHead } from './Composer.jsx';
@@ -7,14 +7,41 @@ import { HostBanner } from './Hosts.jsx';
 import { Transcript, transcriptBlocks } from './Conversation.jsx';
 import { RightPanel, Speed, contextOf } from './RightPanel.jsx';
 import { RunningPill } from './TasksUI.jsx';
-import { AgentView, TabStrip, useAgentTabs } from './AgentTabs.jsx';
+import { SessionMap } from './SessionMap.jsx';
+import { SessionSheets } from './SessionSheets.jsx';
 import { SettingsPage } from './Settings.jsx';
 import { FilePane } from './FilePane.jsx';
 import { TerminalPanel } from './TerminalPanel.jsx';
 import { Modal, Popover, Spinner, Trigger } from './ui.jsx';
 import { UpdateProgress } from './UpdateProgress.jsx';
 import { emptyTranscript, findBlocks } from './transcript.js';
-import { api, bootstrap, loadProviders, closeConfirm, dismissNotice, getState, notify, openFile, openSettings, renameSession, runCommand, sendMessage, set as setStore, setFilePaneOpen, setSidebarAuto, sidebarShown, startSession, stopSession, toggleSidebar, useStore } from './store.js';
+import { buildTreeIndex } from './session-tree.js';
+import {
+  api,
+  bootstrap,
+  closeConfirm,
+  dismissNotice,
+  getState,
+  loadProviders,
+  notify,
+  openEditSheet,
+  openFile,
+  openMap,
+  openSession,
+  openSettings,
+  renameSession,
+  runCommand,
+  sendMessage,
+  set as setStore,
+  setFilePaneOpen,
+  setSidebarAuto,
+  sidebarShown,
+  startSession,
+  stopSession,
+  toggleMap,
+  toggleSidebar,
+  useStore,
+} from './store.js';
 
 function ConfirmHost() {
   const confirm = useStore(s => s.confirm);
@@ -83,8 +110,6 @@ function SessionFindBar({ sessionId, onClose }) {
   const [count, setCount] = useState(0);
   const inputRef = useRef(null);
   useEffect(() => { inputRef.current?.focus(); }, []);
-  // Search what the conversation says, not what happens to be rendered: rows away from the viewport
-  // are placeholders, and folded steps keep their details out of the DOM.
   const collect = q => {
     const shown = transcriptBlocks.get(sessionId);
     return shown ? findBlocks(shown.blocks, shown.tools, q) : [];
@@ -100,7 +125,6 @@ function SessionFindBar({ sessionId, onClose }) {
     if (!row) return;
     row.classList.add('find-active-block');
     row.scrollIntoView({ block: 'center' });
-    // A row that was a placeholder gets its real height once it mounts: centre it again.
     requestAnimationFrame(() => requestAnimationFrame(() => { if (row.isConnected && row.classList.contains('find-active-block')) row.scrollIntoView({ block: 'center' }); }));
   };
   useEffect(() => () => { document.querySelectorAll('.find-active-block').forEach(el => el.classList.remove('find-active-block')); }, []);
@@ -127,7 +151,7 @@ function useEscapeStops(sessionId, running) {
     if (!running) return;
     const onKey = e => {
       if (e.key !== 'Escape' || e.defaultPrevented || e.isComposing) return;
-      if (document.querySelector('.modal, .popover, .session-find-bar, .settings-page')) return;
+      if (document.querySelector('.modal, .sheet-backdrop, .popover, .session-find-bar, .settings-page')) return;
       if (e.target.closest?.('input, .terminal-panel, .file-pane')) return;
       e.preventDefault();
       stopSession(sessionId);
@@ -143,7 +167,6 @@ function SessionView({ session }) {
   const filePaneOpen = useStore(s => s.filePaneOpen);
   const terminalOpen = useStore(s => s.terminalOpen);
   const filePaneMax = useStore(s => s.filePaneMax) && filePaneOpen;
-  // Relative links in replies open in the file pane.
   useEffect(() => {
     const onOpen = e => openFile(session.id, e.detail);
     window.addEventListener('iris:open-file', onOpen);
@@ -157,8 +180,7 @@ function SessionView({ session }) {
   const [findOpen, setFindOpen] = useState(false);
   const findRequest = useStore(s => s.findRequest?.id === session.id ? s.findRequest : null);
   useEffect(() => { if (findRequest) { setFindOpen(true); setStore({ findRequest: null }); } }, [findRequest]);
-  const { shown: agent } = useAgentTabs(session.id);
-  useEscapeStops(session.id, !agent && (transcript.running || transcript.compacting));
+  useEscapeStops(session.id, transcript.running || transcript.compacting);
   const pending = transcript.queue.steers.length + transcript.queue.followups.length;
   const placeholder = session.offline ? `Waiting for ${session.host}`
     : transcript.asks.length ? 'Answer above, or type what to do instead'
@@ -167,8 +189,7 @@ function SessionView({ session }) {
   return (
     <div className={`session-view ${filePaneMax ? 'files-max' : ''}`}>
       <div className="session-main">
-        {findOpen && !agent && <SessionFindBar sessionId={session.id} onClose={() => setFindOpen(false)} />}
-        {agent ? <AgentView session={session} task={agent} /> : <>
+        {findOpen && <SessionFindBar sessionId={session.id} onClose={() => setFindOpen(false)} />}
         {empty ? <div className="code-empty" aria-label="Ready to code"><IrisMark /></div>
           : <Transcript session={session} transcript={transcript} />}
         <div className="dock">
@@ -180,7 +201,6 @@ function SessionView({ session }) {
               disabled={!!session.offline} onSubmit={(text, options) => sendMessage(session.id, text, options)} footer={<ComposerBar session={session} />} />
           </div>
         </div>
-        </>}
         {terminalOpen && <TerminalPanel session={session} />}
       </div>
       {filePaneOpen ? <FilePane key={session.id} session={session} /> : rightPanel && <RightPanel session={session} />}
@@ -210,7 +230,8 @@ function ContextPill({ session }) {
   );
 }
 
-function Header({ session }) {
+function Header({ session, view }) {
+  const sessions = useStore(s => s.sessions);
   const rightPanel = useStore(s => s.rightPanel);
   const filePaneOpen = useStore(s => s.filePaneOpen);
   const terminalOpen = useStore(s => s.terminalOpen);
@@ -220,26 +241,102 @@ function Header({ session }) {
   const [menu, setMenu] = useState(false);
   const [renaming, setRenaming] = useState(false);
   const [title, setTitle] = useState('');
+
+  const chain = useMemo(() => {
+    if (!session) return [];
+    const index = buildTreeIndex(sessions);
+    return index.pathTo(session.id);
+  }, [sessions, session?.id]);
+
+  if (view === 'map') {
+    if (sidebar) return null;
+    return (
+      <div className="map-floating-sidebar-btn no-drag">
+        <button className="tool-button" onClick={toggleSidebar} aria-label="Show sidebar" title="Show sidebar (⌘\)">
+          <Icon name="sidebarToggle" size={18} />
+        </button>
+      </div>
+    );
+  }
+
   const name = session?.title || 'New conversation';
-  const { agents, shown } = useAgentTabs(session?.id);
-  const renameBox = session && <input className="title-input no-drag" autoFocus value={title} onChange={e => setTitle(e.target.value)} onBlur={() => { setRenaming(false); if (title.trim() && title !== session.title) renameSession(session.id, title.trim()).catch(e => notify(e.message, 'error')); }} onKeyDown={e => { if (e.key === 'Enter') e.currentTarget.blur(); if (e.key === 'Escape') setRenaming(false); }} />;
+  const rootId = chain[0]?.id ?? session?.id ?? null;
+  const renameBox = session && (
+    <input
+      className="title-input no-drag"
+      autoFocus
+      value={title}
+      onChange={e => setTitle(e.target.value)}
+      onBlur={() => {
+        setRenaming(false);
+        if (title.trim() && title !== session.title) {
+          renameSession(session.id, title.trim()).catch(e => notify(e.message, 'error'));
+        }
+      }}
+      onKeyDown={e => {
+        if (e.key === 'Enter') e.currentTarget.blur();
+        if (e.key === 'Escape') setRenaming(false);
+      }}
+    />
+  );
+
   return (
-    <header className={`main-head drag ${session ? '' : 'welcome-head'} ${agents.length ? 'tabbed' : ''} ${sidebar ? '' : 'no-sidebar'}`}>
+    <header className={`main-head drag ${session ? '' : 'welcome-head'} ${sidebar ? '' : 'no-sidebar'}`}>
       {!sidebar && <div className="window-tools no-drag"><button className="tool-button" onClick={toggleSidebar} aria-label="Show sidebar"><Icon name="sidebarToggle" size={18} /></button></div>}
       {session ? <>
-        {agents.length
-          // The title is the first tab: on another tab, a click goes back to it; on it, it opens its menu.
-          ? <TabStrip sessionId={session.id} agents={agents} shown={shown} main={(active, back) => renaming ? renameBox : <button ref={anchor} type="button" role="tab" aria-selected={active} className="tab-name no-drag" onClick={() => active ? setMenu(m => !m) : back()} aria-expanded={active ? menu : undefined} title={name}><span className="tab-title">{name}</span>{active && <Icon name="chevronDown" size={12} />}</button>} />
-          : renaming ? renameBox
-          : <div className="header-context">
-              <button ref={anchor} className="title-button no-drag" onClick={() => setMenu(m => !m)} aria-expanded={menu} title={name}><span>{name}</span><Icon name="chevronDown" size={12} /></button>
-            </div>}
+        {renaming ? renameBox : (
+          <nav className="header-context breadcrumb" aria-label="Session path">
+            {chain.length > 1 && chain.slice(0, -1).map(ancestor => (
+              <Fragment key={ancestor.id}>
+                <button
+                  type="button"
+                  className="crumb no-drag"
+                  title={ancestor.title || 'New conversation'}
+                  onClick={() => openSession(ancestor.id)}
+                >
+                  {ancestor.title || 'New conversation'}
+                </button>
+                <span className="crumb-sep" aria-hidden="true">›</span>
+              </Fragment>
+            ))}
+            <button
+              ref={anchor}
+              className="title-button no-drag"
+              onClick={() => setMenu(m => !m)}
+              aria-expanded={menu}
+              title={session.description ? `${name} — ${session.description}` : name}
+            >
+              <span>{name}</span>
+              <Icon name="chevronDown" size={12} />
+            </button>
+          </nav>
+        )}
         <Popover anchor={anchor} open={menu} onClose={() => setMenu(false)} width={220} placement="bottom-start">
           <SessionMenuItems session={session} close={() => setMenu(false)} onRename={() => { setTitle(session.title); setRenaming(true); }} />
         </Popover>
         <div className="main-tools no-drag">
           <RunningPill session={session} />
           <ContextPill session={session} />
+          <button
+            type="button"
+            className="header-pill head-action-pill"
+            onClick={() => openEditSheet(session.id)}
+            aria-label="Edit session"
+            title="Edit title and description"
+          >
+            <Icon name="edit" size={13} />
+            <span>Edit</span>
+          </button>
+          <button
+            type="button"
+            className="header-pill head-action-pill"
+            onClick={() => openMap({ focusId: rootId })}
+            aria-label="Open in Map"
+            title="Open in Session Map (⌘⇧M)"
+          >
+            <Icon name="map" size={14} />
+            <span>Map</span>
+          </button>
           <button className={`tool-button ${terminalOpen ? 'on' : ''}`} onClick={() => setStore({ terminalOpen: !terminalOpen })} aria-label="Terminal" aria-pressed={terminalOpen} title="Terminal (⌃`)"><Icon name="terminalPanel" size={16} /></button>
           <button className={`tool-button ${filePaneOpen ? 'on' : ''}`} onClick={() => setFilePaneOpen(!filePaneOpen)} aria-label="Files" aria-pressed={filePaneOpen} title="Files"><Icon name="folder" size={16} /></button>
           <button className={`tool-button ${detailsShown ? 'on' : ''}`} onClick={() => setStore({ rightPanel: !detailsShown, filePaneOpen: false, filePaneMax: false })} aria-label="Conversation details" aria-pressed={detailsShown} title="Conversation details"><Icon name="panel" size={16} /></button>
@@ -258,12 +355,10 @@ export function App() {
   const notices = useStore(s => s.notices);
   const sidebar = useStore(sidebarShown);
   useEffect(() => { bootstrap().catch(e => notify(e.message, 'error')); }, []);
-  // A narrow window keeps the conversation readable: the sidebar steps aside.
   const width = useWindowWidth();
   const sideOpen = useStore(s => s.view === 'session' && (s.rightPanel || s.filePaneOpen));
   const peek = useStore(s => s.sidebarAuto && s.sidebarPeek);
   useEffect(() => setSidebarAuto(width < (sideOpen ? 1180 : 860)), [width, sideOpen]);
-  // Dim the chrome while the window is in the background.
   useEffect(() => {
     const sync = () => setTimeout(() => document.body.classList.toggle('window-inactive', !document.hasFocus()), 0);
     const activate = () => document.body.classList.remove('window-inactive');
@@ -273,6 +368,7 @@ export function App() {
   useEffect(() => {
     const onKey = e => {
       if (e.metaKey && e.key.toLowerCase() === 'n') { e.preventDefault(); runCommand('new'); }
+      else if (e.metaKey && e.shiftKey && e.key.toLowerCase() === 'm') { e.preventDefault(); toggleMap(); }
       else if (e.metaKey && e.key === '\\') { e.preventDefault(); runCommand('sidebar'); }
       else if (e.metaKey && e.key === ',') { e.preventDefault(); runCommand('settings'); }
       else if (e.metaKey && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'f') { e.preventDefault(); runCommand('find'); }
@@ -283,7 +379,7 @@ export function App() {
     return () => window.removeEventListener('keydown', onKey);
   }, []);
   const session = view === 'session' ? sessions.find(s => s.id === activeId) : null;
-  useEffect(() => { document.title = session?.title || 'Iris'; }, [session?.title]);
+  useEffect(() => { document.title = view === 'map' ? 'Iris — Map' : (session?.title || 'Iris'); }, [view, session?.title]);
   const connection = useStore(s => s.connection);
   if (!ready) return <div className="app loading">{!connection.connected && <div className="block-error">{connection.message}</div>}</div>;
   return (
@@ -291,10 +387,13 @@ export function App() {
       {sidebar && <Sidebar peek={peek} />}
       {peek && <div className="sidebar-scrim" onClick={toggleSidebar} />}
       <main className="main">
-        <Header session={session} />
-        {session ? <SessionView key={session.id} session={session} /> : <NewSessionView />}
+        <Header session={session} view={view} />
+        {view === 'map' ? <SessionMap />
+          : session ? <SessionView key={session.id} session={session} />
+          : <NewSessionView />}
       </main>
       {settingsOpen && <SettingsPage />}
+      <SessionSheets />
       <ConfirmHost />
       <UpdateProgress />
       <div className="toasts">{notices.map(n => <div key={n.id} className={`toast ${n.level}`}><Icon name={n.level === 'error' ? 'alert' : 'check'} size={15} /> <span className="toast-text">{n.message}</span>

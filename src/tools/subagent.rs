@@ -1,6 +1,10 @@
-//! Subagents: second agents with histories of their own, each doing one task
-//! in the background and reporting back. They share the working directory,
-//! the MCP servers and the record of file changes.
+//! Session delegation: child sessions with histories of their own, each running
+//! in the background and reporting back to its parent session.
+//!
+//! In daemon mode, `SessionTree` is implemented by `Hub`, so every child is a
+//! first-class persistent session visible in the Session Map. In standalone
+//! mode (CLI and direct kernel tests), a lightweight local fallback runs child
+//! sessions in-process with depth-limited nesting.
 
 use std::future::Future;
 use std::path::PathBuf;
@@ -12,7 +16,6 @@ use serde_json::Value;
 use tokio::sync::mpsc::{self, UnboundedReceiver};
 
 use crate::agent::{Agent, AgentOptions};
-use crate::agent_types::{self, AgentType, FORK, GENERAL};
 use crate::config::{Limits, Provider};
 use crate::control::Control;
 use crate::event::Event;
@@ -24,9 +27,12 @@ use crate::thinking;
 
 use super::{CallContext, NOT_FOR_SUBAGENTS, Toolbox};
 
-/// How many may run at once, normally and with Ultra on.
-const MAX_RUNNING: usize = 5;
-const MAX_RUNNING_ULTRA: usize = 16;
+/// Maximum running child sessions at once for one session tree.
+pub const MAX_RUNNING: usize = 12;
+/// Maximum nesting depth for child sessions (root is depth 0).
+pub const MAX_DEPTH: usize = 4;
+/// Default reply budget for standalone fallback child sessions.
+const CHILD_REPLIES: u32 = 100;
 
 /// Request fields a thinking level sets.
 const THINKING_FIELDS: [&str; 5] = [
@@ -37,11 +43,50 @@ const THINKING_FIELDS: [&str; 5] = [
     "generationConfig",
 ];
 
-/// What a subagent inherits from the conversation that starts it.
+/// Parameters for creating a child session.
+#[derive(Debug, Clone)]
+pub struct SpawnRequest {
+    pub parent_id: String,
+    pub title: String,
+    pub description: String,
+    pub prompt: String,
+    pub fork: bool,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    /// True when the human triggered it from the UI Map.
+    pub by_user: bool,
+}
+
+/// Summary returned to the caller immediately after spawning a child session.
+#[derive(Debug, Clone)]
+pub struct SpawnedSession {
+    pub id: String,
+    pub title: String,
+    pub provider: String,
+    pub model: String,
+}
+
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Daemon-backed first-class session tree operations exposed to agent tools.
+pub trait SessionTree: Send + Sync {
+    fn spawn(&self, req: SpawnRequest) -> BoxFuture<'_, Result<SpawnedSession, String>>;
+    fn send(
+        &self,
+        parent_id: &str,
+        id: &str,
+        message: &str,
+    ) -> BoxFuture<'_, Result<String, String>>;
+    fn stop(&self, parent_id: &str, id: &str) -> BoxFuture<'_, Result<String, String>>;
+    fn list(&self, session_id: &str) -> String;
+}
+
+/// What a standalone child session inherits from its parent.
 #[derive(Clone)]
 pub struct Parent {
     pub session_id: String,
-    /// The conversation's own folder; subagent records go under it.
+    /// The conversation's own folder; standalone records go under it.
     pub dir: PathBuf,
     pub system: String,
     pub tools: Vec<ToolSpec>,
@@ -49,20 +94,21 @@ pub struct Parent {
     pub instructions: String,
     pub limits: Limits,
     pub hidden_env: Vec<String>,
+    pub depth: usize,
 }
 
-const ROLE: &str = "\n# You are a subagent\n\nAnother agent gave you the task in the first message. Do only that task. You cannot ask the user questions, and the user does not read your replies. Your final reply goes back to that agent as your report, so make it complete: what you found or changed, how you checked it, and what you could not do.\n\nEvery shell command starts in the working directory and a `cd` does not carry to the next call: use absolute paths. In your report, give absolute paths for files you touched and keep code snippets to the lines that matter.\n";
+pub const CHILD_ROLE: &str = "\n# You are a child session\n\nAnother session delegated the task in the first message to you. Do that task thoroughly. Your final reply is automatically sent back to your parent session as a report, and the user may also open this session to read or message you directly.\n\nEvery shell command starts in the working directory and a `cd` does not carry to the next call: use absolute paths. In your report, give absolute paths for files you touched and keep code snippets to the lines that matter.\n";
 
 /// What a fork is told. Its system prompt and tools stay the original's, so
 /// the service can reuse what it has cached.
-fn fork_task(prompt: &str) -> String {
+pub fn fork_task(prompt: &str) -> String {
     format!(
-        "[You are now a fork: a copy of the agent in this conversation, running in the background to do one task. The original carries on separately. Do only the task below. Do not start subagents, ask the user questions, or change the task list or the goal. Your final reply goes back to the original as your report; the user does not read it.]\n\n<task>\n{prompt}\n</task>"
+        "[You are now a forked child session: a copy of the parent session, running in the background to do the task below. The parent carries on separately. Your final reply goes back to your parent session as your report, and the user may also open this session directly.]\n\n<task>\n{prompt}\n</task>"
     )
 }
 
-/// One subagent, kept while its conversation is open so that it can be sent
-/// more to do.
+/// One standalone child worker, kept while its conversation is open so that it
+/// can be sent more to do.
 pub struct Worker {
     pub control: Control,
     toolbox: Arc<Toolbox>,
@@ -83,14 +129,6 @@ impl Worker {
     }
 }
 
-fn limit(toolbox: &Toolbox, control: &Control) -> usize {
-    if control.ultra() || toolbox.boosted() {
-        MAX_RUNNING_ULTRA
-    } else {
-        MAX_RUNNING
-    }
-}
-
 fn text<'a>(arguments: &'a Value, key: &str) -> Option<&'a str> {
     arguments[key]
         .as_str()
@@ -102,14 +140,12 @@ fn needed<'a>(arguments: &'a Value, key: &str) -> Result<&'a str, String> {
     text(arguments, key).ok_or_else(|| format!("missing required string argument `{key}`"))
 }
 
-/// The conversation's model, or another one of the same service.
+/// The conversation's model, or another one of the same service (standalone fallback).
 fn model_for(
     mut provider: Provider,
     asked: Option<&str>,
-    kind: &AgentType,
-) -> Result<(Provider, Option<String>), String> {
-    let mut note = None;
-    // The speed goes with the conversation, if the other model has it too.
+    effort: Option<&str>,
+) -> Result<Provider, String> {
     let field = thinking::speed_field(provider.protocol);
     let speed = provider
         .extra_body
@@ -118,32 +154,21 @@ fn model_for(
         .filter(|speed| thinking::SPEEDS.contains(speed))
         .map(str::to_string);
     let before = provider.model.clone();
-    match (asked, &kind.model) {
-        (Some(model), _) if model != provider.model => {
-            if provider.listed(model).is_none() {
-                let listed: Vec<&str> = provider
-                    .models
-                    .iter()
-                    .map(|model| model.id.as_str())
-                    .collect();
-                return Err(format!(
-                    "this service has no model `{model}`. Leave `model` out to use the conversation's; the others listed are: {}",
-                    listed.join(", ")
-                ));
-            }
-            provider.select(model);
+    if let Some(model) = asked
+        && model != provider.model
+    {
+        if provider.listed(model).is_none() {
+            let listed: Vec<&str> = provider
+                .models
+                .iter()
+                .map(|model| model.id.as_str())
+                .collect();
+            return Err(format!(
+                "this service has no model `{model}`. Leave `model` out to use the conversation's; the others listed are: {}",
+                listed.join(", ")
+            ));
         }
-        (None, Some(model)) if *model != provider.model => {
-            if provider.listed(model).is_some() {
-                provider.select(model);
-            } else {
-                note = Some(format!(
-                    " Its type asks for the model `{model}`, which this service does not list, so it uses {}.",
-                    provider.model
-                ));
-            }
-        }
-        _ => {}
+        provider.select(model);
     }
     if let Some(speed) = speed
         && provider.model != before
@@ -151,48 +176,68 @@ fn model_for(
         provider.extra_body.remove(field);
         thinking::apply_speed(&mut provider, &speed);
     }
-    if let Some(level) = &kind.thinking {
+    if let Some(level) = effort {
         for field in THINKING_FIELDS {
             provider.extra_body.remove(field);
         }
         thinking::apply(&mut provider, level);
     }
-    Ok((provider, note))
+    Ok(provider)
 }
 
-/// `spawn_agent`.
-pub fn spawn(arguments: &Value, context: &CallContext) -> Result<String, String> {
-    let description = needed(arguments, "description")?;
+/// `spawn_session`: creates and starts a child session.
+pub async fn spawn(arguments: &Value, context: &CallContext) -> Result<String, String> {
+    let title = text(arguments, "title")
+        .or_else(|| text(arguments, "description"))
+        .ok_or("missing required string argument `title`")?;
     let prompt = needed(arguments, "prompt")?;
+    let description = text(arguments, "description").unwrap_or("").to_string();
+    let fork = arguments["fork"].as_bool().unwrap_or(false);
+    let asked_provider = text(arguments, "provider").map(str::to_string);
+    let asked_model = text(arguments, "model").map(str::to_string);
+    let effort = text(arguments, "effort").map(str::to_string);
+
     let toolbox = &context.toolbox;
     let parent = toolbox
         .parent
         .clone()
-        .ok_or("a subagent cannot start another")?;
-    let name = text(arguments, "type").unwrap_or(GENERAL);
-    let kind = agent_types::builtin(name)
-        .or_else(|| {
-            toolbox
-                .agent_types
-                .iter()
-                .find(|kind| kind.name == name)
-                .cloned()
-        })
-        .ok_or_else(|| format!("there is no subagent type `{name}`"))?;
-    let limit = limit(toolbox, &context.control);
-    let running = toolbox.tasks.running(crate::tasks::Kind::Agent);
-    if running >= limit {
-        return Err(format!(
-            "{running} subagents are already running, which is the most at once: wait for one to report"
+        .ok_or("this session cannot spawn child sessions")?;
+
+    // Daemon mode: create a real first-class persistent Session in Hub.
+    if let Some(tree) = toolbox.session_tree() {
+        let spawned = tree
+            .spawn(SpawnRequest {
+                parent_id: parent.session_id.clone(),
+                title: title.to_string(),
+                description,
+                prompt: prompt.to_string(),
+                fork,
+                provider: asked_provider,
+                model: asked_model,
+                effort,
+                by_user: false,
+            })
+            .await?;
+        return Ok(format!(
+            "Started child session {} ({}, {}/{}). It runs in the background; its report will arrive automatically (starting a new turn if you have ended yours). Do not poll or wait with sleep: continue with independent work, or end your turn.",
+            spawned.id, spawned.title, spawned.provider, spawned.model
         ));
     }
-    let fork = kind.name == FORK;
-    let asked = text(arguments, "model");
-    let (provider, api_key) = toolbox.model();
-    if fork && asked.is_some_and(|model| model != provider.model) {
-        return Err("a fork uses the same model as the conversation".into());
+
+    // Standalone fallback (CLI / direct kernel tests without daemon Hub).
+    if parent.depth >= MAX_DEPTH {
+        return Err(format!(
+            "maximum session nesting depth ({MAX_DEPTH}) reached"
+        ));
     }
-    let (provider, note) = model_for(provider, asked, &kind)?;
+    let running = toolbox.tasks.running(crate::tasks::Kind::Agent);
+    if running >= MAX_RUNNING {
+        return Err(format!(
+            "{running} child sessions are already running, which is the most at once: wait for one to report"
+        ));
+    }
+    let (provider, api_key) = toolbox.model();
+    let provider = model_for(provider, asked_model.as_deref(), effort.as_deref())?;
 
     let (system, tools, instructions, history) = if fork {
         let (history, instructions) = toolbox.sent();
@@ -203,15 +248,11 @@ pub fn spawn(arguments: &Value, context: &CallContext) -> Result<String, String>
             history,
         )
     } else {
-        let mut system = format!("{}{ROLE}", parent.system);
-        if !kind.role.is_empty() {
-            system.push_str(&format!("\n{}\n", kind.role));
-        }
+        let system = format!("{}{CHILD_ROLE}", parent.system);
         let tools = parent
             .tools
             .iter()
             .filter(|tool| !NOT_FOR_SUBAGENTS.contains(&tool.name.as_str()))
-            .filter(|tool| kind.allows(&tool.name))
             .cloned()
             .collect();
         (system, tools, parent.instructions.clone(), Vec::new())
@@ -225,7 +266,7 @@ pub fn spawn(arguments: &Value, context: &CallContext) -> Result<String, String>
         instructions,
         history,
     })
-    .map_err(|error| format!("could not start the subagent: {error}"))?;
+    .map_err(|error| format!("could not start the child session: {error}"))?;
     let (events, incoming) = mpsc::unbounded_channel();
     let control = context.control.child();
     let id = toolbox.tasks.next_agent_id();
@@ -240,11 +281,11 @@ pub fn spawn(arguments: &Value, context: &CallContext) -> Result<String, String>
         control.clone(),
         events,
         toolbox,
-        description.to_string(),
+        title.to_string(),
+        parent.depth + 1,
     )?;
-    agent.limit_replies(kind.max_replies);
+    agent.limit_replies(CHILD_REPLIES);
     let first = if fork {
-        // Reads of the same cached prefix go to the same place.
         agent.share_cache(parent.session_id.clone());
         fork_task(prompt)
     } else {
@@ -258,8 +299,8 @@ pub fn spawn(arguments: &Value, context: &CallContext) -> Result<String, String>
     });
     toolbox.tasks.add_agent(
         &id,
-        description,
-        &kind.name,
+        title,
+        "session",
         AgentRecord {
             worker: worker.clone(),
             prompt: prompt.to_string(),
@@ -269,37 +310,73 @@ pub fn spawn(arguments: &Value, context: &CallContext) -> Result<String, String>
     );
     tokio::spawn(drive(worker, toolbox.tasks.clone(), id.clone()));
     Ok(format!(
-        "Started subagent {id}. It works in the background. Its report will reach you as task news, in a new turn if you have ended yours. Do not wait for it with commands, and do not guess what it will find: carry on with work that does not depend on it, or end your turn.{}",
-        note.unwrap_or_default()
+        "Started child session {id} ({title}). It runs in the background; its report will arrive automatically (starting a new turn if you have ended yours). Do not poll or wait with sleep: continue with independent work, or end your turn."
     ))
 }
 
-/// `send_agent`: more for a subagent to do, whether or not it has reported.
-pub fn send(arguments: &Value, context: &CallContext) -> Result<String, String> {
+/// `send_session`: send a follow-up message to a child session.
+pub async fn send(arguments: &Value, context: &CallContext) -> Result<String, String> {
     let id = needed(arguments, "id")?;
     let message = needed(arguments, "message")?;
     let toolbox = &context.toolbox;
-    let limit = limit(toolbox, &context.control);
-    let (worker, resumed) = toolbox.tasks.message_agent(id, message, limit)?;
+    if let Some(tree) = toolbox.session_tree() {
+        let parent_id = toolbox
+            .parent
+            .as_ref()
+            .map(|p| p.session_id.as_str())
+            .unwrap_or_default();
+        return tree.send(parent_id, id, message).await;
+    }
+    let (worker, resumed) = toolbox.tasks.message_agent(id, message, MAX_RUNNING)?;
     if resumed {
         tokio::spawn(drive(worker, toolbox.tasks.clone(), id.to_string()));
         Ok(format!(
-            "Subagent {id} is working again, with everything it did before. Its next report will reach you as task news."
+            "Child session {id} is working again, with everything it did before. Its next report will arrive automatically."
         ))
     } else {
         Ok(format!(
-            "Subagent {id} is still working. It gets your message before its next step."
+            "Child session {id} is still working. It gets your message before its next step."
         ))
     }
 }
 
-/// Hands an event of a subagent's conversation on before it is looked at.
+/// `stop_session`: stop a running child session.
+pub async fn stop(arguments: &Value, context: &CallContext) -> Result<String, String> {
+    let id = needed(arguments, "id")?;
+    let toolbox = &context.toolbox;
+    if let Some(tree) = toolbox.session_tree() {
+        let parent_id = toolbox
+            .parent
+            .as_ref()
+            .map(|p| p.session_id.as_str())
+            .unwrap_or_default();
+        return tree.stop(parent_id, id).await;
+    }
+    toolbox
+        .tasks
+        .stop_agent(id)
+        .map(|()| format!("Stopped child session {id}."))
+}
+
+/// `list_sessions`: describe the current session tree.
+pub fn list(context: &CallContext) -> String {
+    let toolbox = &context.toolbox;
+    if let Some(tree) = toolbox.session_tree() {
+        let session_id = toolbox
+            .parent
+            .as_ref()
+            .map(|p| p.session_id.as_str())
+            .unwrap_or_default();
+        return tree.list(session_id);
+    }
+    toolbox.tasks.describe()
+}
+
 fn passed_on(tasks: &Tasks, id: &str, event: Event) -> Event {
     tasks.agent_event(id, &event);
     event
 }
 
-// Boxed, because an agent runs tools and a tool starts an agent.
 fn drive(
     worker: Arc<Worker>,
     tasks: Arc<Tasks>,
@@ -371,7 +448,6 @@ fn drive(
             if !worker.toolbox.processes.running().is_empty() {
                 note.push_str("The commands it left running were stopped when it finished.\n");
             }
-            // Commands a subagent left running end with it.
             worker.toolbox.processes.kill_all();
             if tasks.agent_ended(&id, failure.as_deref(), report.as_deref(), &note) {
                 break;

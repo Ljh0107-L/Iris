@@ -1,5 +1,5 @@
-// What runs in the background of a conversation. Commands are listed beside it (Background tasks, as in
-// Claude); subagents have tabs of their own (AgentTabs.jsx). irisd pushes the list; the output of a
+// What runs in the background of a conversation: long-running shell commands
+// listed beside it (Background tasks). irisd pushes the list; the output of a
 // command is read only while it is open.
 import { useEffect, useState } from 'react';
 import { Icon } from './Icons.jsx';

@@ -30,6 +30,9 @@ export function Icon({ name, size = 16, stroke = 1.75, className, style }) {
   if (name === 'sidebarToggle') {
     return <svg className={className} style={style} width={size} height={size} viewBox="0 0 18 18" fill="none" stroke="currentColor" strokeWidth={1.3} strokeLinecap="round" aria-hidden="true"><rect x="1.15" y="2.65" width="15.7" height="12.7" rx="3" /><path d="M5.1 6.2v5.6" /></svg>;
   }
+  if (name === 'map') {
+    return <svg className={className} style={style} width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={stroke} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><circle cx="5" cy="12" r="2.5" /><circle cx="19" cy="6" r="2.5" /><circle cx="19" cy="18" r="2.5" /><path d="M7.5 12h4c2 0 2-6 5-6" /><path d="M11.5 12c2 0 2 6 5 6" /></svg>;
+  }
   if (GLYPHS[name]) {
     return <svg className={className} style={style} width={size} height={size} viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d={GLYPHS[name]} /></svg>;
   }

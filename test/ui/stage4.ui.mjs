@@ -94,67 +94,67 @@ test('going back restores the conversation and the files', async t => {
   w.check();
 });
 
-test('a subagent, and a goal that carries on until it is reached', async t => {
+test('a child session tree, Map view, quiet timeline, and a goal that carries on until it is reached', async t => {
   const w = await world();
   t.after(() => w.close());
   const page = await w.launch();
   const { provider } = w;
   await chooseProject(page);
 
-  provider.push([call('spawn_agent', { description: 'Count the files', prompt: 'Count the files here.' })]);
-  provider.push([text('A subagent is counting.')]);
-  provider.pushFor('You are a subagent', [exec('ls | wc -l')]);
-  provider.pushFor('You are a subagent', [text('There are **no** files.')], { pauseAt: 'start' });
+  provider.push([call('spawn_session', { title: 'Count the files', description: 'Counts project files', prompt: 'Count the files here.' })]);
+  provider.push([text('A child session is counting.')]);
+  provider.pushFor('You are a child session', [exec('ls | wc -l')]);
+  provider.pushFor('You are a child session', [text('There are **no** files.')], { pauseAt: 'start' });
   await send(page, 'how many files?');
   await provider.waitForPause(1);
-  // The turn is over while the subagent works: it is in the title bar and on its card.
-  await seen(page, 'A subagent is counting.');
+  // The parent turn is over while the child works: quiet timeline row appears and sidebar shows root with tree count 2.
+  await seen(page, 'A child session is counting.');
   await settled(page);
-  const agent = transcript(page).getByRole('region', { name: 'Subagent: Count the files' });
-  await agent.getByText('Running ls | wc -l').waitFor();
-  // A tab for it beside the conversation's own, as a terminal has for its shells.
-  const tabs = page.getByRole('tablist', { name: 'Conversation and subagents' });
-  const own = tabs.getByRole('tab', { name: /^Count the files/ });
-  const main = tabs.getByRole('tab', { name: /^how many files/ });
-  assert.equal(await tabs.getByRole('tab').count(), 2);
-  // A running agent tab carries its own stop button; the close X appears only after it ends.
-  const tabStop = tabs.getByRole('button', { name: 'Stop subagent Count the files' });
-  await tabStop.waitFor();
-  assert.equal(await tabs.getByRole('button', { name: 'Close tab Count the files' }).count(), 0);
-  await shots(page, 'stage4-tabs');
-  await own.click();
-  await seen(page, 'Count the files here.');
-  await transcript(page).locator('.tool-group-head').first().waitFor();
-  await page.getByRole('status').getByText('general subagent · Working').waitFor();
-  assert.equal(await composer(page).count(), 0);
-  await shots(page, 'stage4-subagent');
-  // Escape goes back to the conversation.
-  await page.keyboard.press('Escape');
-  await seen(page, 'A subagent is counting.');
-  assert.equal(await main.getAttribute('aria-selected'), 'true');
+  const spawnRow = transcript(page).locator('.tl-item', { hasText: 'Count the files' });
+  await spawnRow.getByText('Spawned').waitFor();
+  // Sidebar lists only the root session with a subtree count badge of 2.
+  const rows = page.locator('.sidebar-sessions .session-row');
+  assert.equal(await rows.count(), 1);
+  await rows.first().locator('.branch-count', { hasText: '2' }).waitFor();
 
-  // Its report starts a turn without anything from the user.
-  provider.push([text('The subagent found none.')]);
+  // Open the Session Map from the sidebar.
+  await page.locator('.sidebar-nav').getByRole('button', { name: 'Map' }).click();
+  const map = page.getByRole('region', { name: 'Session Map' });
+  await map.waitFor();
+  await map.locator('.map-node', { hasText: 'how many files?' }).waitFor();
+  const childNode = map.locator('.map-node', { hasText: 'Count the files' });
+  await childNode.waitFor();
+  await shots(page, 'stage4-map');
+
+  // Clicking the child node opens its first-class session with a breadcrumb header and full composer.
+  await childNode.click();
+  await seen(page, 'Count the files here.');
+  await page.getByRole('navigation', { name: 'Session path' }).getByRole('button', { name: 'how many files?' }).waitFor();
+  assert.equal(await composer(page).count(), 1);
+  await shots(page, 'stage4-child-session');
+
+  // Edit title and description via the header Edit button.
+  await page.getByRole('button', { name: 'Edit session' }).click();
+  const editDialog = page.getByRole('dialog', { name: 'Edit session' });
+  await editDialog.getByRole('textbox', { name: 'Session title' }).fill('File Counter');
+  await editDialog.getByRole('textbox', { name: 'Session description' }).fill('Counts workspace files');
+  await editDialog.getByRole('button', { name: /Save/ }).click();
+  await editDialog.waitFor({ state: 'detached' });
+  await page.locator('.title-button', { hasText: 'File Counter' }).waitFor();
+
+  // Navigate back to root via breadcrumb.
+  await page.getByRole('navigation', { name: 'Session path' }).getByRole('button', { name: 'how many files?' }).click();
+  await seen(page, 'A child session is counting.');
+
+  // Release the child: its report arrives as a quiet timeline row and wakes the parent.
+  provider.push([text('The child session found none.')]);
   provider.release();
-  await seen(page, 'The subagent found none.');
+  await seen(page, 'The child session found none.');
   await settled(page);
-  const news = transcript(page).getByRole('button', { name: /Subagent reported/ });
-  await news.waitFor();
-  // Its card opens the same tab, where the whole of its conversation is.
-  await agent.getByRole('button').first().click();
-  await seen(page, 'There are');
-  await page.getByRole('status').getByText('general subagent · Reported').waitFor();
-  assert.equal(await own.getAttribute('aria-selected'), 'true');
-  await shots(page, 'stage4-subagent-reported');
-  // A finished one's tab can be closed; with none left the title is back, and the card reopens it.
-  await own.hover();
-  await tabs.getByRole('button', { name: 'Close tab Count the files' }).click();
-  await tabs.waitFor({ state: 'detached' });
-  await seen(page, 'The subagent found none.');
-  await agent.getByRole('button').first().click();
-  await tabs.getByRole('tab', { name: /^Count the files/ }).waitFor();
-  await main.click();
-  await seen(page, 'The subagent found none.');
+  const reportRow = transcript(page).locator('.tl-item', { hasText: 'From' }).filter({ hasText: 'File Counter' });
+  await reportRow.locator('.tl-row-main').click();
+  await reportRow.locator('.tl-body').getByText('There are').waitFor();
+  await shots(page, 'stage4-child-reported');
 
   // Round one, an automatic round two held mid-reply, then pause and resume.
   provider.push([exec('echo one >> work')]);
@@ -182,30 +182,38 @@ test('a subagent, and a goal that carries on until it is reached', async t => {
   w.check();
 });
 
-test('a running subagent is stopped from its tab', async t => {
+test('a running child session is stopped from the Map and notifies its parent', async t => {
   const w = await world();
   t.after(() => w.close());
   const page = await w.launch();
   const { provider } = w;
   await chooseProject(page);
 
-  provider.push([call('spawn_agent', { description: 'Long job', prompt: 'Do the long job.' })]);
-  provider.push([text('Subagent started.')]);
-  // Stopping the agent tells the parent and starts a turn of its own.
-  provider.push([text('The subagent was stopped.')]);
-  provider.pushFor('You are a subagent', [exec('sleep 30')]);
+  provider.push([call('spawn_session', { title: 'Long job', prompt: 'Do the long job.' })]);
+  provider.push([text('Child session started.')]);
+  // Stopping the child session wakes the parent with a stopped notice.
+  provider.push([text('The child session was stopped.')]);
+  provider.pushFor('You are a child session', [exec('sleep 30')]);
   await send(page, 'start a long job');
+  await seen(page, 'Child session started.');
+  await settled(page);
 
-  const tabs = page.getByRole('tablist', { name: 'Conversation and subagents' });
-  const stop = tabs.getByRole('button', { name: 'Stop subagent Long job' });
-  await stop.waitFor();
-  await shots(page, 'stage4-tab-stop');
-  await stop.click();
-  // The tab leaves Running: the stop button is replaced by the close X (it is
-  // opacity 0 until the tab is hovered, so wait for it in the DOM).
-  await tabs.getByRole('button', { name: 'Close tab Long job' }).waitFor({ state: 'attached' });
-  await stop.waitFor({ state: 'detached' });
-  await seen(page, 'The subagent was stopped.');
+  await page.getByRole('button', { name: 'Open in Map' }).click();
+  const map = page.getByRole('region', { name: 'Session Map' });
+  const childNode = map.locator('.map-node:not(.is-root)', { hasText: 'Long job' });
+  await childNode.waitFor();
+  await childNode.hover();
+  const stopBtn = childNode.getByRole('button', { name: 'Stop', exact: true });
+  await stopBtn.waitFor();
+  await shots(page, 'stage4-map-stop');
+  // shots() clicks the appearance toggle, moving the pointer off the node; hover again before clicking Stop.
+  await childNode.hover();
+  await stopBtn.click();
+  await childNode.getByRole('button', { name: 'Remove', exact: true }).waitFor({ state: 'attached' });
+
+  // Click the root node to return to the parent session and see its reaction.
+  await map.locator('.map-node.is-root', { hasText: 'start a long job' }).click();
+  await seen(page, 'The child session was stopped.');
   await settled(page);
   w.check();
 });

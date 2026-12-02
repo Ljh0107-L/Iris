@@ -123,7 +123,7 @@ function createWindow() {
     title: 'Iris',
     backgroundColor: nativeTheme.shouldUseDarkColors ? '#121214' : '#fdfdfd',
     titleBarStyle: 'hiddenInset',
-    trafficLightPosition: { x: 17, y: 15 },
+    trafficLightPosition: { x: 18, y: 16 },
     icon: join(root, 'build/icon.png'),
     show: !testing,
     webPreferences: { preload: join(root, 'app/main/preload.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true, backgroundThrottling: !testing },

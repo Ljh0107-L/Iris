@@ -61,14 +61,15 @@
 | 后台任务结束、出现指定输出、太久没消息时唤醒模型 | 完成 | `tests/background.rs::a_background_command_that_ends_starts_a_turn_by_itself` `tests/background.rs::an_end_the_model_already_read_is_not_told_again` `tests/background.rs::watched_output_wakes_and_a_server_is_left_alone` `tests/background.rs::a_task_waited_on_too_long_wakes_the_model_to_look` `src/tasks.rs::waking_twice_for_nothing_makes_the_next_wait_longer` `src/control.rs::only_so_many_turns_start_without_the_user` |
 | Background tasks 列表和顶栏的 running 按钮 | 完成 | `test/ui/tools.ui.mjs::background commands are listed beside the conversation, and their news starts a turn` |
 | 模型知道什么是 Background Tasks：提示词单独一节、`background` 参数、`list_tasks` | 完成（真实模型照不照做没有验证） | `tests/background.rs::a_command_can_start_in_the_background_and_the_tasks_can_be_listed` `src/prompt.rs::the_model_is_told_what_background_tasks_are_and_how_to_use_them` |
-| 子 agent 标签页，里面是它的完整对话 | 完成 | `test/ui/stage4.ui.mjs::a subagent, and a goal that carries on until it is reached` `tests/background.rs::a_subagent_works_in_the_background_and_reports_back` |
-| 子 agent：后台运行、报告唤醒、不带用户权限 | 完成 | `tests/background.rs::a_subagent_works_in_the_background_and_reports_back` `tests/background.rs::esc_leaves_a_subagent_working_and_its_stop_button_ends_it` `test/ui/stage4.ui.mjs::a subagent, and a goal that carries on until it is reached` `src/tasks.rs::quoted_text_cannot_close_its_block` |
-| fork，给做完的子 agent 续发任务 | 完成（假服务；缓存命中没有用真实接口验证） | `tests/background.rs::a_fork_has_the_conversation_and_a_finished_subagent_can_be_sent_more` |
-| explore 和自定义子 agent 类型，回复次数上限 | 完成 | `tests/background.rs::explore_and_agent_files_limit_what_a_subagent_may_do` `src/agent_types.rs::a_claude_agent_file_reads_as_a_type` `src/agent_types.rs::tools_may_be_a_list_and_built_in_names_are_taken` |
-| Ultracode 开关和 ultracode 关键词 | 完成（是否按要求多开子 agent 没有用真实模型验证） | `tests/background.rs::ultra_is_told_at_the_end_of_the_history_and_the_prompt_stays` `test/ui/tools.ui.mjs::Esc leaves the command running, and nothing starts until you say something` |
+| 一等子 Session 树、Session Map 画布、静默时间线、面包屑与元数据编辑 | 完成 | `test/ui/stage4.ui.mjs::a child session tree, Map view, quiet timeline, and a goal that carries on until it is reached` `tests/background.rs::a_child_session_is_first_class_and_reports_back` `test/session-tree.test.mjs::session tree index builds roots, paths, and aggregated subtree stats` |
+| 子 Session 后台运行、停止通知父系、报告唤醒、防标签逃逸 | 完成 | `tests/background.rs::a_child_session_is_first_class_and_reports_back` `tests/background.rs::stopping_parent_leaves_child_running_and_stopping_child_notifies_parent` `test/ui/stage4.ui.mjs::a running child session is stopped from the Map and notifies its parent` `src/tasks.rs::quoted_text_cannot_close_its_block` |
+| Fork 继承上下文、多层嵌套（深度 4）与 `send_session` 追问 | 完成（假服务；缓存命中没有用真实接口验证） | `tests/background.rs::a_fork_child_keeps_parent_context_and_supports_send_session_and_nesting` |
+| 跨 Provider / 跨模型派生与系统提示可用模型列表 | 完成 | `tests/background.rs::cross_provider_spawn_and_model_list_in_prompt` |
+| 两阶段父系通知（人工介入子 Session、Map 手动 Spawn/Stop/Remove、级联删子树） | 完成 | `tests/background.rs::human_intervention_and_manual_map_operations_notify_parent` `test/session-tree.test.mjs::parseNews parses structured session_event blocks with full message and user intervention` |
+| Gemini 流式工具参数（`streamFunctionCallArguments` + `partialArgs`） | 完成 | `src/provider/tests.rs::gemini_streams_partial_function_call_arguments` |
 | MCP（stdio、HTTP；在 `config.toml` 里设置） | 完成 | `tests/agent_powers.rs::mcp_tools_are_offered_and_called` |
 | 技能 | 完成 | `tests/agent_powers.rs::skills_are_named_in_the_prompt_and_loaded_on_demand` `test/ui/stage4.ui.mjs::a skill is offered after a slash, and the agent can load one itself` |
-| /goal 自动续跑 | 完成 | `tests/agent_powers.rs::a_goal_is_worked_on_until_the_model_says_it_is_reached` `tests/agent_powers.rs::a_goal_pauses_on_no_progress_stop_and_restart` `tests/background.rs::a_goal_waits_for_background_work_instead_of_going_round` `test/ui/stage4.ui.mjs::a subagent, and a goal that carries on until it is reached` |
+| /goal 自动续跑 | 完成 | `tests/agent_powers.rs::a_goal_is_worked_on_until_the_model_says_it_is_reached` `tests/agent_powers.rs::a_goal_pauses_on_no_progress_stop_and_restart` `tests/background.rs::a_goal_waits_for_background_work_instead_of_going_round` `test/ui/stage4.ui.mjs::a child session tree, Map view, quiet timeline, and a goal that carries on until it is reached` |
 | OpenAI 模型用 apply_patch 和可续接命令 | 完成 | `tests/agent_powers.rs::openai_models_get_apply_patch_and_resumable_commands` `src/tools/patch.rs::adds_updates_moves_and_deletes` `src/tools/patch.rs::matching_forgives_whitespace_and_typography` `src/tools/patch.rs::a_patch_that_does_not_fit_changes_nothing` |
 
 ## 阶段 5：SSH 远程
@@ -134,10 +135,9 @@
 | Effort/Speed 选中一档后整个菜单自动关闭 | 完成 | `test/ui/stage2.ui.mjs::model services, the Keychain, switching models, context and compaction` |
 | Ultracode 从 Effort 二级菜单移到输入框工具条，成为模型按钮旁的独立开关 | 完成 | `test/ui/tools.ui.mjs::Esc leaves the command running, and nothing starts until you say something` `test/ui/stage2.ui.mjs::model services, the Keychain, switching models, context and compaction` |
 | 内置斜杠只留 `/goal`、`/compact`；自定义命令和技能的 `/名字` 保留 | 完成 | `test/docs.test.mjs::the guide covers every settings page and built-in command` `test/ui/stage3.ui.mjs::mentions, attachments, commands of yours and slash commands` |
-| 运行中的子 agent 标签上直接有停止按钮（结束后变成关闭 ×） | 完成 | `test/ui/stage4.ui.mjs::a running subagent is stopped from its tab` `test/ui/stage4.ui.mjs::a subagent, and a goal that carries on until it is reached` |
+| 运行中的子 Session 可从 Map 直接停止并唤醒父 Session | 完成 | `test/ui/stage4.ui.mjs::a running child session is stopped from the Map and notifies its parent` `test/ui/stage4.ui.mjs::a child session tree, Map view, quiet timeline, and a goal that carries on until it is reached` |
 | 内置 `grep_files`（正则内容搜索）和 `glob_files`（glob 找文件），返回 path:line，跳过隐藏与依赖目录 | 完成 | `src/tools/search.rs::grep_finds_literal_and_regex_with_line_numbers` `src/tools/search.rs::glob_matches_recursive_and_basename_patterns` `src/tools/search.rs::grep_skips_hidden_and_dependency_dirs` |
-| 新增内置 `review` 只读验证子 agent，报告以 `VERDICT: PASS/FAIL` 结尾 | 完成（真实模型效果未验证） | `src/agent_types.rs::builtin_review_is_read_only_and_contractual` |
-| 系统提示加入工作纪律（不扩大任务、如实报告、并行调用、path:line）；子 agent 追加绝对路径与报告契约；搜索建议按本机是否有 rg 给出 | 完成 | `src/prompt.rs::the_prompt_names_dedicated_search_tools_and_work_discipline` |
+| 系统提示加入工作纪律（不扩大任务、如实报告、并行调用、path:line）；搜索建议按本机是否有 rg 给出 | 完成 | `src/prompt.rs::the_prompt_names_dedicated_search_tools_and_work_discipline` |
 | 每轮按消息相关性推送最多 3 个技能（英文词 + 中文二元组匹配） | 完成 | `src/skills.rs::english_keywords_rank_matching_skills` `src/skills.rs::cjk_bigrams_match_chinese_descriptions` |
 | 自动压缩连续失败 3 次后熔断（手动 `/compact` 仍可用并复位）；压缩输入里旧工具结果分层更短 | 完成 | `src/compact.rs::old_tool_results_are_cut_harder_than_recent_ones` `tests/replay.rs::manual_compaction_and_its_failures` |
 

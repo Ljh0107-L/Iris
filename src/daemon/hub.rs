@@ -10,11 +10,21 @@ use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{Config, Limits, Model, Provider};
+use crate::control::TaskNotice;
 use crate::home::Home;
+use crate::mcp;
+use crate::message::Outgoing;
+use crate::prompt;
 use crate::secrets;
+use crate::store::{NewSession, Session};
+use crate::tools::subagent::{
+    BoxFuture, CHILD_ROLE, MAX_DEPTH, MAX_RUNNING, SessionTree, SpawnRequest, SpawnedSession,
+    fork_task,
+};
+use crate::tools::{self, NOT_FOR_SUBAGENTS, Toolset};
 
 use super::host::{Host, lock};
-use super::info;
+use super::info::{self, Info};
 use super::remote::Remotes;
 use super::terminal;
 
@@ -180,7 +190,8 @@ impl Hub {
                 let info = host.as_ref().map_or(info, |host| host.info());
                 let mut value = json!(info);
                 value["waiting"] = json!(host.as_ref().is_some_and(|host| host.is_waiting()));
-                value["running"] = json!(host.is_some_and(|host| host.is_running()));
+                value["running"] = json!(host.as_ref().is_some_and(|host| host.is_running()));
+                value["failed"] = json!(host.as_ref().is_some_and(|host| host.is_failed()));
                 value
             })
             .collect();
@@ -188,6 +199,526 @@ impl Hub {
         list.extend(self.remotes.sessions());
         list.sort_by_key(|info| std::cmp::Reverse(info["updated"].as_u64()));
         Value::Array(list)
+    }
+
+    /// All configured `(provider, model_id, display_name)` entries, for the
+    /// system prompt's model list.
+    pub fn configured_models(&self) -> Vec<(String, String, Option<String>)> {
+        let Ok(config) = self.config() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for (provider_name, provider) in &config.providers {
+            if provider.models.is_empty() {
+                if !provider.model.is_empty() {
+                    out.push((provider_name.clone(), provider.model.clone(), None));
+                }
+            } else {
+                for model in &provider.models {
+                    out.push((
+                        provider_name.clone(),
+                        model.id.clone(),
+                        model.name.clone().filter(|n| !n.is_empty()),
+                    ));
+                }
+            }
+        }
+        out
+    }
+
+    /// The latest info map for all local sessions (preferring loaded hosts).
+    pub(crate) fn all_infos(&self) -> HashMap<String, Info> {
+        info::list(&self.home)
+            .into_iter()
+            .map(|item| {
+                let info = self.loaded(&item.id).map_or(item, |host| host.info());
+                (info.id.clone(), info)
+            })
+            .collect()
+    }
+
+    /// Walks up `parent_id` to find `(root_id, depth)` of `session_id`.
+    fn root_and_depth(infos: &HashMap<String, Info>, session_id: &str) -> (String, usize) {
+        let mut current = session_id.to_string();
+        let mut depth = 0usize;
+        let mut seen = HashSet::new();
+        seen.insert(current.clone());
+        while let Some(parent) = infos.get(&current).and_then(|i| i.parent_id.as_ref()) {
+            if !infos.contains_key(parent) || !seen.insert(parent.clone()) {
+                break;
+            }
+            current = parent.clone();
+            depth += 1;
+        }
+        (current, depth)
+    }
+
+    /// Whether `candidate` is a strict descendant of `ancestor`.
+    fn is_descendant(infos: &HashMap<String, Info>, ancestor: &str, candidate: &str) -> bool {
+        let mut current = candidate;
+        let mut seen = HashSet::new();
+        seen.insert(current.to_string());
+        while let Some(parent) = infos.get(current).and_then(|i| i.parent_id.as_deref()) {
+            if parent == ancestor {
+                return true;
+            }
+            if !seen.insert(parent.to_string()) {
+                break;
+            }
+            current = parent;
+        }
+        false
+    }
+
+    /// Returns `id` and all its descendants in post-order (leaves first, `id` last).
+    pub fn subtree_postorder(&self, id: &str) -> Vec<String> {
+        let infos = self.all_infos();
+        let mut children_map: HashMap<String, Vec<String>> = HashMap::new();
+        for info in infos.values() {
+            if let Some(parent) = &info.parent_id {
+                children_map
+                    .entry(parent.clone())
+                    .or_default()
+                    .push(info.id.clone());
+            }
+        }
+        fn visit(
+            node: &str,
+            children_map: &HashMap<String, Vec<String>>,
+            seen: &mut HashSet<String>,
+            out: &mut Vec<String>,
+        ) {
+            if !seen.insert(node.to_string()) {
+                return;
+            }
+            if let Some(children) = children_map.get(node) {
+                for child in children {
+                    visit(child, children_map, seen, out);
+                }
+            }
+            out.push(node.to_string());
+        }
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        visit(id, &children_map, &mut seen, &mut out);
+        out
+    }
+
+    /// Whether any direct child session of `parent_id` is currently running or
+    /// waiting on a question.
+    pub fn has_running_children(&self, parent_id: &str) -> bool {
+        let hosts: Vec<Arc<Host>> = lock(&self.hosts).values().cloned().collect();
+        hosts.into_iter().any(|host| {
+            host.info().parent_id.as_deref() == Some(parent_id)
+                && (host.is_running() || host.is_waiting())
+        })
+    }
+
+    /// Delivers a structured `<session_event>` notice to a parent session.
+    pub fn notify_parent(self: &Arc<Self>, parent_id: &str, notice: TaskNotice) {
+        let wake = notice.wake;
+        let Ok(parent) = self.host(parent_id) else {
+            return;
+        };
+        parent.control.notify(notice);
+        if wake && parent.control.wake_due() {
+            parent.schedule_wake();
+        }
+    }
+
+    /// Resolves `(provider, model, thinking, speed)` for spawning a child session,
+    /// allowing cross-provider and cross-model delegation.
+    fn resolve_spawn_target(
+        &self,
+        parent: &Info,
+        asked_provider: Option<&str>,
+        asked_model: Option<&str>,
+        asked_effort: Option<&str>,
+    ) -> Result<(Target, String, String), String> {
+        let config = self.config()?;
+        let provider_name = match (asked_provider, asked_model) {
+            (Some(p), _) => {
+                if !config.providers.contains_key(p) {
+                    let available: Vec<&str> =
+                        config.providers.keys().map(String::as_str).collect();
+                    return Err(format!(
+                        "unknown provider `{p}`. Configured providers: {}",
+                        available.join(", ")
+                    ));
+                }
+                p.to_string()
+            }
+            (None, Some(m)) => {
+                // Prefer the parent's provider if it has this model; otherwise look
+                // across all configured providers for a matching model id or name.
+                let parent_has = config.providers.get(&parent.provider).is_some_and(|p| {
+                    p.model == m
+                        || p.listed(m).is_some()
+                        || p.models.iter().any(|item| item.name.as_deref() == Some(m))
+                });
+                if parent_has {
+                    parent.provider.clone()
+                } else {
+                    let matches: Vec<&str> = config
+                        .providers
+                        .iter()
+                        .filter(|(_, p)| {
+                            p.model == m
+                                || p.listed(m).is_some()
+                                || p.models.iter().any(|item| item.name.as_deref() == Some(m))
+                        })
+                        .map(|(name, _)| name.as_str())
+                        .collect();
+                    if matches.len() == 1 {
+                        matches[0].to_string()
+                    } else {
+                        parent.provider.clone()
+                    }
+                }
+            }
+            (None, None) => parent.provider.clone(),
+        };
+
+        let (_, mut found) = config.provider(Some(&provider_name))?;
+        let switching_provider = provider_name != parent.provider;
+        let resolved_model = match asked_model {
+            Some(m) => {
+                if let Some(listed) = found
+                    .models
+                    .iter()
+                    .find(|item| item.id == m || item.name.as_deref() == Some(m))
+                {
+                    listed.id.clone()
+                } else if found.models.is_empty() || found.model == m {
+                    m.to_string()
+                } else {
+                    let listed: Vec<&str> =
+                        found.models.iter().map(|item| item.id.as_str()).collect();
+                    return Err(format!(
+                        "provider `{provider_name}` has no model `{m}`. Available models: {}",
+                        listed.join(", ")
+                    ));
+                }
+            }
+            None if switching_provider => found.model.clone(),
+            None => parent.model.clone(),
+        };
+        if !resolved_model.is_empty() {
+            found.select(&resolved_model);
+        }
+        let same_model = !switching_provider && found.model == parent.model;
+        let thinking = match asked_effort {
+            Some(level) => level.to_string(),
+            None if same_model => parent.thinking.clone(),
+            None => String::new(),
+        };
+        let speed = if same_model {
+            parent.speed.clone()
+        } else {
+            String::new()
+        };
+        let target = self.target(&provider_name, &found.model, &thinking, &speed)?;
+        Ok((target, thinking, speed))
+    }
+
+    /// Creates a first-class persistent child session under `req.parent_id`,
+    /// optionally forking context and/or switching provider/model, and starts it
+    /// if `req.prompt` is non-empty.
+    pub async fn spawn_session(self: &Arc<Self>, req: SpawnRequest) -> Result<Info, String> {
+        let parent_host = self.host(&req.parent_id)?;
+        let parent_info = parent_host.info();
+        if !parent_info.cwd.is_dir() {
+            return Err(format!(
+                "the folder of the parent session, {}, is not there any more",
+                parent_info.cwd.display()
+            ));
+        }
+
+        let infos = self.all_infos();
+        let (root_id, parent_depth) = Self::root_and_depth(&infos, &parent_info.id);
+        if parent_depth >= MAX_DEPTH {
+            return Err(format!(
+                "maximum session nesting depth ({MAX_DEPTH}) reached"
+            ));
+        }
+
+        let running_in_tree = {
+            let hosts: Vec<Arc<Host>> = lock(&self.hosts).values().cloned().collect();
+            hosts
+                .into_iter()
+                .filter(|host| {
+                    host.is_running()
+                        && host.info().parent_id.is_some()
+                        && Self::root_and_depth(&infos, &host.id).0 == root_id
+                })
+                .count()
+        };
+        if running_in_tree >= MAX_RUNNING {
+            return Err(format!(
+                "{running_in_tree} child sessions are already running in this tree (limit {MAX_RUNNING}): wait for one to finish"
+            ));
+        }
+
+        let (target, thinking, speed) = self.resolve_spawn_target(
+            &parent_info,
+            req.provider.as_deref(),
+            req.model.as_deref(),
+            req.effort.as_deref(),
+        )?;
+
+        let prompt_trimmed = req.prompt.trim();
+        let title_trimmed = req.title.trim();
+        let (title, renamed) = if !title_trimmed.is_empty() {
+            (title_trimmed.chars().take(120).collect(), true)
+        } else if req.fork && !parent_info.title.is_empty() {
+            (format!("{} (fork)", parent_info.title), false)
+        } else if !prompt_trimmed.is_empty() {
+            (info::title_from(prompt_trimmed), false)
+        } else {
+            ("Child session".to_string(), false)
+        };
+        let description: String = req.description.trim().chars().take(240).collect();
+
+        let (child_id, created_ms) = if req.fork {
+            let snapshot = parent_host.sent_snapshot();
+            let id = match snapshot {
+                Some((history, instructions)) if !history.is_empty() => {
+                    Session::fork_with_history(&self.home, &parent_info.id, history, instructions)
+                }
+                _ => Session::fork(&self.home, &parent_info.id, None),
+            }
+            .map_err(|error| format!("cannot fork child session: {error}"))?;
+            (id, crate::util::unix_millis())
+        } else {
+            let mut tools: Vec<_> = tools::specs_for(Toolset::for_provider(&target.provider))
+                .into_iter()
+                .filter(|tool| !NOT_FOR_SUBAGENTS.contains(&tool.name.as_str()))
+                .collect();
+            let config = self.config()?;
+            if !config.mcp_servers.is_empty() {
+                let servers = mcp::Servers::new(
+                    config.mcp_servers.clone(),
+                    parent_info.cwd.clone(),
+                    config.secret_env_names(),
+                );
+                for offer in servers.offers().await {
+                    if let Ok(offered) = offer.tools {
+                        for tool in offered {
+                            if tools.iter().all(|known| known.name != tool.name) {
+                                tools.push(tool);
+                            }
+                        }
+                    }
+                }
+            }
+            let models_text = prompt::models_section(&self.configured_models());
+            let extra_system = format!("{models_text}{CHILD_ROLE}");
+            let session = Session::create_with_extra(
+                &self.home,
+                NewSession {
+                    cwd: Some(parent_info.cwd.clone()),
+                    tools,
+                },
+                Some(&extra_system),
+            )
+            .map_err(|error| format!("cannot start child session: {error}"))?;
+            let id = session.id().to_string();
+            let created = session.meta.created * 1000;
+            drop(session);
+            (id, created)
+        };
+
+        let now = crate::util::unix_millis();
+        let info = Info {
+            id: child_id.clone(),
+            parent_id: Some(parent_info.id.clone()),
+            title: title.clone(),
+            description,
+            renamed,
+            created: created_ms,
+            updated: now,
+            cwd: parent_info.cwd.clone(),
+            no_folder: parent_info.no_folder,
+            provider: target.name.clone(),
+            model: target.provider.model.clone(),
+            thinking,
+            speed,
+            archived: false,
+            forked_from: req.fork.then(|| parent_info.id.clone()),
+            goal: None,
+        };
+        info::save(&self.home, &info).map_err(|error| error.to_string())?;
+        self.sessions_changed();
+
+        if req.by_user {
+            let summary = if prompt_trimmed.is_empty() {
+                format!(
+                    "The user manually created a child session \"{}\" ({}, {}/{}) under you.",
+                    info.title, info.id, info.provider, info.model
+                )
+            } else {
+                format!(
+                    "The user manually spawned a child session \"{}\" ({}, {}/{}) under you. It is running now; its report will arrive automatically when it finishes.",
+                    info.title, info.id, info.provider, info.model
+                )
+            };
+            let notice_text = format_session_event(
+                &info,
+                "spawned",
+                "user",
+                &summary,
+                None,
+                (!prompt_trimmed.is_empty()).then_some(prompt_trimmed),
+            );
+            self.notify_parent(
+                &parent_info.id,
+                TaskNotice {
+                    task: format!("session:{}", info.id),
+                    text: notice_text,
+                    wake: false,
+                },
+            );
+        }
+
+        if !prompt_trimmed.is_empty() {
+            let child_host = self.host(&child_id)?;
+            let first = if req.fork && !req.by_user {
+                fork_task(prompt_trimmed)
+            } else {
+                prompt_trimmed.to_string()
+            };
+            child_host
+                .send_internal(Outgoing::from(first), false)
+                .await?;
+        }
+
+        Ok(info)
+    }
+
+    /// Sends a follow-up message from a parent/ancestor session to a descendant session.
+    pub async fn send_child(
+        self: &Arc<Self>,
+        parent_id: &str,
+        id: &str,
+        message: &str,
+    ) -> Result<String, String> {
+        let infos = self.all_infos();
+        if !infos.contains_key(id) {
+            return Err(format!("there is no session with id `{id}`"));
+        }
+        if !Self::is_descendant(&infos, parent_id, id) {
+            return Err(format!(
+                "session `{id}` is not a child or descendant of this session"
+            ));
+        }
+        let child = self.host(id)?;
+        let was_running = child.is_running();
+        if let Some(parent) = self.loaded(parent_id) {
+            parent.control.drop_notice(&format!("session:{id}"));
+        }
+        child
+            .send_internal(Outgoing::from(message.to_string()), false)
+            .await?;
+        if was_running {
+            Ok(format!(
+                "Child session {id} is still working. It gets your message before its next step."
+            ))
+        } else {
+            Ok(format!(
+                "Child session {id} is working again, with everything it did before. Its next report will arrive automatically."
+            ))
+        }
+    }
+
+    /// Stops a running descendant session on behalf of its parent/ancestor agent.
+    pub async fn stop_child(self: &Arc<Self>, parent_id: &str, id: &str) -> Result<String, String> {
+        let infos = self.all_infos();
+        if !infos.contains_key(id) {
+            return Err(format!("there is no session with id `{id}`"));
+        }
+        if !Self::is_descendant(&infos, parent_id, id) {
+            return Err(format!(
+                "session `{id}` is not a child or descendant of this session"
+            ));
+        }
+        let Some(child) = self.loaded(id) else {
+            return Err(format!("child session `{id}` is not running"));
+        };
+        if !child.is_running() {
+            return Err(format!("child session `{id}` is not running"));
+        }
+        child.suppress_next_idle();
+        child.control.stop();
+        if let Some(parent) = self.loaded(parent_id) {
+            parent.control.drop_notice(&format!("session:{id}"));
+        }
+        Ok(format!("Stopped child session {id}."))
+    }
+
+    /// Human-readable tree listing for `list_sessions`.
+    pub fn describe_tree(&self, session_id: &str) -> String {
+        let infos = self.all_infos();
+        if !infos.contains_key(session_id) {
+            return "No sessions found in this tree.".into();
+        }
+        let (root_id, _) = Self::root_and_depth(&infos, session_id);
+        let mut children_map: HashMap<String, Vec<String>> = HashMap::new();
+        for info in infos.values() {
+            if let Some(parent) = &info.parent_id {
+                children_map
+                    .entry(parent.clone())
+                    .or_default()
+                    .push(info.id.clone());
+            }
+        }
+        for list in children_map.values_mut() {
+            list.sort_by_key(|id| infos.get(id).map_or(0, |i| i.created));
+        }
+
+        let mut lines = Vec::new();
+        let mut stack: Vec<(String, usize)> = vec![(root_id, 0)];
+        let mut seen = HashSet::new();
+        while let Some((id, depth)) = stack.pop() {
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+            let Some(info) = infos.get(&id) else {
+                continue;
+            };
+            let host = self.loaded(&id);
+            let state = match host {
+                Some(h) if h.is_waiting() => "waiting",
+                Some(h) if h.is_running() => "running",
+                Some(h) if h.is_failed() => "failed",
+                _ => "idle",
+            };
+            let indent = "  ".repeat(depth);
+            let marker = if id == session_id { " (you)" } else { "" };
+            let title = if info.title.is_empty() {
+                "Untitled"
+            } else {
+                &info.title
+            };
+            let desc = if info.description.is_empty() {
+                String::new()
+            } else {
+                format!(" — {}", info.description)
+            };
+            lines.push(format!(
+                "{indent}- {id}{marker} [{state}] \"{title}\" ({}/{}){desc}",
+                info.provider, info.model
+            ));
+            if let Some(children) = children_map.get(&id) {
+                for child in children.iter().rev() {
+                    stack.push((child.clone(), depth + 1));
+                }
+            }
+        }
+        if lines.is_empty() {
+            "No sessions found in this tree.".into()
+        } else {
+            lines.join("\n")
+        }
     }
 
     pub fn sessions_changed(&self) {
@@ -293,4 +824,98 @@ impl Hub {
             hidden_env: config.secret_env_names(),
         })
     }
+}
+
+/// Exposes `Arc<Hub>` to agent tool calls as a `SessionTree`.
+pub struct HubTree(pub Arc<Hub>);
+
+impl SessionTree for HubTree {
+    fn spawn(&self, req: SpawnRequest) -> BoxFuture<'_, Result<SpawnedSession, String>> {
+        let hub = self.0.clone();
+        Box::pin(async move {
+            let info = hub.spawn_session(req).await?;
+            Ok(SpawnedSession {
+                id: info.id,
+                title: info.title,
+                provider: info.provider,
+                model: info.model,
+            })
+        })
+    }
+
+    fn send(
+        &self,
+        parent_id: &str,
+        id: &str,
+        message: &str,
+    ) -> BoxFuture<'_, Result<String, String>> {
+        let hub = self.0.clone();
+        let parent_id = parent_id.to_string();
+        let id = id.to_string();
+        let message = message.to_string();
+        Box::pin(async move { hub.send_child(&parent_id, &id, &message).await })
+    }
+
+    fn stop(&self, parent_id: &str, id: &str) -> BoxFuture<'_, Result<String, String>> {
+        let hub = self.0.clone();
+        let parent_id = parent_id.to_string();
+        let id = id.to_string();
+        Box::pin(async move { hub.stop_child(&parent_id, &id).await })
+    }
+
+    fn list(&self, session_id: &str) -> String {
+        self.0.describe_tree(session_id)
+    }
+}
+
+fn attr_clean(text: &str) -> String {
+    text.replace(['"', '\n', '\r'], " ")
+}
+
+fn body_clean(text: &str) -> String {
+    text.replace("</session_event>", "< /session_event>")
+        .replace("</message>", "< /message>")
+        .replace("</user_message>", "< /user_message>")
+}
+
+/// Formats a structured `<session_event>` block delivered to a parent session.
+pub(crate) fn format_session_event(
+    child: &Info,
+    kind: &str,
+    by: &str,
+    summary: &str,
+    user_message: Option<&str>,
+    body: Option<&str>,
+) -> String {
+    let title = if child.title.is_empty() {
+        "Untitled"
+    } else {
+        child.title.as_str()
+    };
+    let model = if child.provider.is_empty() {
+        child.model.clone()
+    } else if child.model.is_empty() {
+        child.provider.clone()
+    } else {
+        format!("{}/{}", child.provider, child.model)
+    };
+    let mut out = format!(
+        "<session_event id=\"{}\" title=\"{}\" kind=\"{kind}\" by=\"{by}\" model=\"{}\">\n{}\n",
+        attr_clean(&child.id),
+        attr_clean(title),
+        attr_clean(&model),
+        body_clean(summary),
+    );
+    if let Some(msg) = user_message.filter(|s| !s.trim().is_empty()) {
+        out.push_str("<user_message>\n");
+        out.push_str(&body_clean(msg.trim()));
+        out.push_str("\n</user_message>\n");
+    }
+    if let Some(msg) = body.filter(|s| !s.trim().is_empty()) {
+        out.push_str("<message>\n");
+        out.push_str(&body_clean(msg.trim()));
+        out.push_str("\n</message>\n");
+    }
+    out.push_str("</session_event>");
+    out
 }

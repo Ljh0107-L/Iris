@@ -204,9 +204,9 @@ body.window-inactive .nav-item:not(:hover):not(:focus-visible) .nav-shortcut { o
 .session-view > :is(.right-panel, .file-pane) { max-width: calc(100% - 460px); }
 .sidebar-top {
   height: 44px;
-  padding: 0 8px 0 84px;
+  padding: 0 10px 0 88px;
 }
-.sidebar-top .window-tools { margin-left: 0; gap: 0; flex-shrink: 0; }
+.sidebar-top .window-tools { margin-left: auto; gap: 0; flex-shrink: 0; }
 .sidebar-top .tool-button { width: 28px; height: 28px; border-radius: var(--r-md); color: var(--text); }
 .sidebar-top .tool-button:disabled { color: var(--muted); opacity: 0.6; }
 
@@ -315,9 +315,9 @@ body.window-inactive .nav-item:not(:hover):not(:focus-visible) .nav-shortcut { o
   gap: 8px;
 }
 .main-head.welcome-head { border-bottom-color: transparent; }
-.main-head.no-sidebar { padding-left: 84px; }
+.main-head.no-sidebar { padding-left: 92px; }
 /* Full screen has no traffic lights to leave room for. */
-:root[data-fullscreen] .sidebar-top { padding-left: 8px; }
+:root[data-fullscreen] .sidebar-top { padding-left: 10px; }
 :root[data-fullscreen] .main-head.no-sidebar { padding-left: 12px; }
 .header-context {
   flex: 1;

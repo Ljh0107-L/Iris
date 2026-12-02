@@ -210,7 +210,7 @@ fn common() -> Vec<ToolSpec> {
         ),
         spec(
             "list_tasks",
-            "List this conversation's background tasks, commands and subagents, with their ids and how they are doing.",
+            "List this session's background commands, with their ids and status.",
             json!({}),
             &[],
         ),
@@ -251,27 +251,39 @@ fn common() -> Vec<ToolSpec> {
             &["url"],
         ),
         spec(
-            "spawn_agent",
-            SPAWN_AGENT,
+            "spawn_session",
+            SPAWN_SESSION,
             json!({
-                "description": {"type": "string", "description": "A few words naming the task, in the user's language."},
-                "prompt": {"type": "string", "description": "The task and what to report."},
-                "type": {"type": "string", "description": "general (default), explore, review, fork, or a type listed in the system prompt."},
-                "model": {"type": "string", "description": "Only when the user asked for a particular model."},
+                "title": {"type": "string", "description": "Short name for the child session (a few words, in the user's language)."},
+                "description": {"type": "string", "description": "One-line summary of what this child session is responsible for."},
+                "prompt": {"type": "string", "description": "The full task message to send to the child session, including what to report back."},
+                "fork": {"type": "boolean", "description": "When true, copies this session's conversation history so the child starts with your context and shares prompt cache. Default false."},
+                "provider": {"type": "string", "description": "Optional provider name from Available models; defaults to this session's provider."},
+                "model": {"type": "string", "description": "Optional model id (from the chosen provider or any configured provider); defaults to this session's model."},
+                "effort": {"type": "string", "enum": ["low", "medium", "high", "xhigh", "max"], "description": "Optional thinking effort level for the child session."},
             }),
-            &["description", "prompt"],
+            &["title", "prompt"],
         ),
         spec(
-            "send_agent",
-            "Send a subagent more to do. One that has reported starts again with everything it did before; one still working gets the message before its next step.",
-            json!({"id": {"type": "string"}, "message": {"type": "string"}}),
+            "send_session",
+            "Send a follow-up message to a child session. If it has finished, it resumes with its full history; if it is still running, it receives your message before its next step.",
+            json!({
+                "id": {"type": "string", "description": "The child session id."},
+                "message": {"type": "string", "description": "The message to send."},
+            }),
             &["id", "message"],
         ),
         spec(
-            "stop_agent",
-            "Stop a running subagent and the commands it started.",
-            json!({"id": {"type": "string"}}),
+            "stop_session",
+            "Stop a running child session and the commands it started.",
+            json!({"id": {"type": "string", "description": "The child session id."}}),
             &["id"],
+        ),
+        spec(
+            "list_sessions",
+            "List the sessions in the current session tree (ids, parent_ids, titles, descriptions, models and states).",
+            json!({}),
+            &[],
         ),
         spec(
             "skill",
@@ -282,27 +294,17 @@ fn common() -> Vec<ToolSpec> {
     ]
 }
 
-/// Tools a subagent does not get: it works alone and starts no others.
-pub const NOT_FOR_SUBAGENTS: [&str; 6] = [
-    "spawn_agent",
-    "send_agent",
-    "stop_agent",
-    "ask_user",
-    "update_goal",
-    "update_plan",
-];
+/// Tools a child session running in standalone fallback mode does not get.
+/// In daemon mode, child sessions are full first-class sessions that can nest.
+pub const NOT_FOR_SUBAGENTS: [&str; 2] = ["ask_user", "update_goal"];
 
-/// When to start a subagent, normally and with Ultra on. Both are here so
-/// that switching Ultra leaves the tool list, and so the cache, as it was.
-const SPAWN_AGENT: &str = "Start a subagent: a second agent that does one task in the background and reports back. You get its id at once; its report arrives later as task news, in a new turn if you have ended yours. Never poll for it, and never guess what it will say.
+const SPAWN_SESSION: &str = "Create and start a child session in the background. Every child is a full first-class session (there are no agent types): it has its own persistent history, full tool access, can spawn further child sessions (up to depth 4), and can run on any configured provider/model.
 
-Normally, start one only when the user asks for subagents or parallel work, or when answering takes reading a lot of material of which you need just the conclusion. Otherwise do the work yourself: a subagent costs several times the tokens of doing it. Wanting to be thorough, or a task with several parts, is not a reason.
+You get its session id immediately; its final reply arrives later as a session report (starting a new turn if you have ended yours). Never poll or wait with sleep: carry on with independent work, or end your turn.
 
-With Ultra on (you are told when it is): use subagents readily. When a task means reading ten or more files, or has three or more independent parts, run those parts in parallel. Before you finish a substantial change, have a fresh subagent review it: give it the acceptance criteria and the commands to run, and do not accept a pass that shows no evidence.
+Set `fork: true` when the child needs your current conversation context (and to share prompt cache). Otherwise give it a complete, self-contained `prompt` (objective, paths, constraints, and what to report). Split work by independent scope; child sessions share the working directory, so do not run two at once that edit the same files.
 
-Types: general (the default) starts with a fresh context and all the file and command tools. explore starts fresh, has no editing tools and is told to change nothing; use it to search and read. review starts fresh with no editing tools and is an independent adversarial checker for a finished change: it reads the diff and files, may run the checks, and its report ends with exactly one verdict line, `VERDICT: PASS` or `VERDICT: FAIL` with the problems. Use review before reporting a substantial change (three or more files, backend or infrastructure) made by you or by another agent; your own self-check does not replace it. fork is a copy of you that has this whole conversation and shares your cache; use it when the task needs what you already know. The system prompt may list more.
-
-A general or explore subagent sees none of this conversation, so brief it: the objective, what to report and in what form, where to look and what to use, and what is out of bounds. A fork only needs the task. Split work by what can be done independently, not by role (planner, implementer, tester). Subagents share your working directory: never run two at once that may edit the same files.";
+Use `provider`, `model`, and `effort` when a task benefits from a different model (e.g. a faster model for narrow checks or a stronger model for deep analysis).";
 
 /// The built-in tools of a set.
 pub fn specs_for(toolset: Toolset) -> Vec<ToolSpec> {

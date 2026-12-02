@@ -159,7 +159,7 @@ pub fn split(id: &str) -> Option<(&str, &str)> {
 
 /// Renames the ids in a conversation's info.
 fn rename_info(host: &str, info: &mut Value) {
-    for key in ["id", "forked_from"] {
+    for key in ["id", "forked_from", "parent_id"] {
         if let Some(id) = info[key].as_str() {
             info[key] = json!(prefixed(host, id));
         }
@@ -178,7 +178,8 @@ fn rename_term(host: &str, value: &mut Value) {
 /// Renames whatever in a result names a conversation or a terminal.
 fn rename_result(host: &str, method: &str, result: &mut Value) {
     match method {
-        "sessions.create" | "session.fork" | "session.update" => rename_info(host, result),
+        "sessions.create" | "sessions.spawn" | "session.fork" | "session.update"
+        | "session.updateMeta" => rename_info(host, result),
         "session.open" => rename_info(host, &mut result["info"]),
         "terminal.open" => rename_term(host, result),
         "terminal.list" => result

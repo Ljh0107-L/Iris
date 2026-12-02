@@ -94,10 +94,6 @@ test('Esc leaves the command running, and nothing starts until you say something
   t.after(() => w.close());
   const page = await w.launch();
   const { provider } = w;
-  // Ultracode is a standalone switch in the composer bar, beside the model button.
-  await page.locator('.composer-bar').getByRole('switch', { name: 'Ultracode' }).click();
-  await page.keyboard.press('Escape');
-  await page.waitForFunction(() => document.querySelector('.composer-bar .bar-ultra')?.getAttribute('aria-checked') === 'true');
   provider.push([call('exec_command', { command: 'echo begun; sleep 2; echo done > survived', description: 'Take a while' })]);
   await send(page, 'take your time');
   await transcript(page).getByText('Take a while').first().waitFor();
@@ -110,8 +106,6 @@ test('Esc leaves the command running, and nothing starts until you say something
   await tasks.getByRole('button', { name: /1 finished/ }).waitFor();
   await page.waitForTimeout(1000);
   assert.equal(provider.requests.length, 1, 'a turn started by itself after Esc');
-  assert.match(JSON.stringify(provider.requests[0].body.messages), /turned Ultra on/);
-  await page.waitForFunction(() => document.querySelector('.composer-bar .bar-ultra')?.getAttribute('aria-checked') === 'true');
 
   provider.push([text('It had finished.')]);
   await send(page, 'and now?');

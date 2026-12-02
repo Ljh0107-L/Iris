@@ -124,21 +124,77 @@ function userBlock(id, at, entry) {
   return { kind: 'user', key: `u${id}`, text, files, images: (entry.images ?? []).map(i => ({ data: i.data, mimeType: i.media_type })), entryId: id, at, ...(entry.kind === 'steer' ? { steer: true } : {}) };
 }
 
-// Calls with a card of their own instead of a folded step.
-const CARDS = { update_plan: 'todo', ask_user: 'ask', spawn_agent: 'agent' };
+// Calls with a card or timeline row of their own instead of a folded step.
+const CARDS = { update_plan: 'todo', ask_user: 'ask', spawn_session: 'session_spawn', spawn_agent: 'session_spawn' };
 
-// News of background tasks (src/tasks.rs): one block for each task it tells of.
-const NEWS = /^<task id="([^"]*)" kind="(command|subagent)" state="(\w+)"(?: status="([^"]*)")? title="([^"]*)">\n([\s\S]*?)\n?<\/task>$/gm;
-export const parseNews = text => [...String(text ?? '').matchAll(NEWS)].map(([, id, kind, state, status, title, body]) => ({ id, kind, state, status: status ?? '', title, body }));
-export function newsLabel({ kind, state, body }) {
-  if (kind === 'subagent') return { running: 'Checking on subagent', done: 'Subagent reported', failed: 'Subagent failed', stopped: 'Subagent stopped' }[state];
+// News of background tasks (src/tasks.rs) and child session events (src/daemon/hub.rs).
+const TASK_NEWS = /^<task id="([^"]*)" kind="(command|subagent)" state="(\w+)"(?: status="([^"]*)")? title="([^"]*)">\n([\s\S]*?)\n?<\/task>$/gm;
+const SESSION_EVENT = /^<session_event id="([^"]*)" title="([^"]*)" kind="([^"]*)" by="([^"]*)" model="([^"]*)">\n([\s\S]*?)\n?<\/session_event>$/gm;
+
+function parseSessionEventBody(raw) {
+  const userMessage = /<user_message>\n([\s\S]*?)\n<\/user_message>/.exec(raw)?.[1] ?? '';
+  const message = /<message>\n([\s\S]*?)\n<\/message>/.exec(raw)?.[1] ?? '';
+  const summary = raw
+    .replace(/<user_message>\n[\s\S]*?\n<\/user_message>/g, '')
+    .replace(/<message>\n[\s\S]*?\n<\/message>/g, '')
+    .trim();
+  return { summary, userMessage, message };
+}
+
+export function parseNews(text) {
+  const source = String(text ?? '');
+  const found = [];
+  for (const m of source.matchAll(TASK_NEWS)) {
+    const [, id, kind, state, status, title, body] = m;
+    found.push({ index: m.index, id, kind, state, status: status ?? '', title, body });
+  }
+  for (const m of source.matchAll(SESSION_EVENT)) {
+    const [, id, title, eventKind, by, model, raw] = m;
+    const { summary, userMessage, message } = parseSessionEventBody(raw);
+    const state = eventKind === 'failed' ? 'failed'
+      : eventKind === 'stopped' || eventKind === 'removed' ? 'stopped'
+      : eventKind === 'intervened' || eventKind === 'spawned' ? 'running'
+      : 'done';
+    found.push({
+      index: m.index,
+      id,
+      kind: 'session_event',
+      eventKind,
+      by,
+      model,
+      state,
+      status: '',
+      title,
+      body: raw,
+      summary,
+      userMessage,
+      message,
+    });
+  }
+  found.sort((a, b) => a.index - b.index);
+  return found.map(({ index: _, ...item }) => item);
+}
+
+export function newsLabel(news) {
+  const { kind, state, body, eventKind } = news;
+  if (kind === 'session_event') {
+    return {
+      report: 'From',
+      failed: 'Failed',
+      stopped: 'Stopped',
+      removed: 'Removed',
+      spawned: 'Spawned',
+      intervened: 'Stepped into',
+    }[eventKind] ?? 'From';
+  }
+  if (kind === 'subagent') return { running: 'Checking on child', done: 'From', failed: 'Failed', stopped: 'Stopped' }[state];
   if (state === 'running') return body.startsWith('The text you asked') ? 'Watched output appeared' : 'Checking on';
   return { done: 'Command finished', failed: 'Command failed', stopped: 'Command stopped' }[state];
 }
 /** A command's news without the lines that only help the model find the log. */
 export const commandNews = news => news.body.replace(/^Full output: .*\n/m, '').replace(/^The end of its output:\n/m, '').trim();
-/** What a subagent reported, from the news that carried it. */
-export const reportOf = news => /<report>\n([\s\S]*)\n<\/report>/.exec(news.body)?.[1] ?? news.body.trim();
+/** What a child session reported, from the news that carried it. */
+export const reportOf = news => news.message || /<report>\n([\s\S]*)\n<\/report>/.exec(news.body)?.[1] || news.body.trim();
 
 /** Blocks: your messages, the agent's text and thinking, and groups of consecutive tool calls. */
 export function displayBlocks(t, tools = toolStates(t)) {
@@ -243,7 +299,7 @@ export function blockSearchText(block, tools = {}) {
   switch (block.kind) {
     case 'user': return [block.text, ...(block.files ?? [])].join('\n');
     case 'text': case 'thinking': case 'notice': case 'error': return block.text ?? '';
-    case 'news': return `${newsLabel(block.news)} ${block.news.title}`;
+    case 'news': return [newsLabel(block.news), block.news.title, block.news.userMessage, block.news.message, block.news.summary].filter(Boolean).join('\n');
     case 'goal': return block.objective ?? '';
     case 'shell': return `${block.command}\n${block.output}`;
     case 'compaction': return block.summary ?? '';

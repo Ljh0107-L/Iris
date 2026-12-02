@@ -280,7 +280,6 @@ function MentionMenu({ items, index, onPick }) {
 // ---------------------------------------------------------------- choices
 // A search box earns its place only when there is something to search through.
 const SEARCH_FROM = 9;
-const ULTRACODE_HINT = 'Iris starts subagents readily, and has large changes reviewed by one. It costs many more tokens.\nFor a single message, write “ultracode” in it.';
 
 // A row that opens a list beside the menu, as Claude's Effort does: to the right, level with its row.
 const SUBMENU_WIDTH = 220;
@@ -352,7 +351,6 @@ export function ComposerBar({ session }) {
   const speeds = model?.speeds ?? [];
   const wantedSpeed = session ? session.speed : draft.speed;
   const speed = speeds.includes(wantedSpeed) ? wantedSpeed : 'standard';
-  const ultra = !!(session ? session.ultra : draft.ultra);
   const change = patch => {
     if (!session) { setDraft(patch); return; }
     api('session.update', { id: session.id, ...patch }).catch(error => notify(error.message, 'error'));
@@ -370,11 +368,6 @@ export function ComposerBar({ session }) {
   }
   return (
     <div className="composer-bar model-bar">
-      <button type="button" role="switch" aria-checked={ultra} aria-label="Ultracode"
-        className={`trigger bar-ultra ${ultra ? 'on' : ''}`} title={ULTRACODE_HINT}
-        onClick={() => change({ ultra: !ultra })}>
-        <span>Ultracode</span>
-      </button>
       <Trigger label="Model" width={250} placement="top-end" menuClassName="compact-menu" title={service ? `${service.name}/${id}` : undefined}
         className="model-trigger" reserveRight={SUBMENU_WIDTH}
         menu={close => <ModelMenu providers={settings.providers} value={{ provider: service?.name, id }} onPick={pick} close={close}

@@ -111,13 +111,13 @@ pub fn prompt_for(cwd: &Path, no_folder: bool, instructions: &str, codex: bool) 
          - For work with several steps, keep the task list with update_plan.\n\
          - Report what you actually did and saw, including failures. Never claim a check passed when it failed or you did not run it; say plainly when something could not be verified.\n\
          \n\
-         # Background tasks\n\
-         A background task is a command or a subagent that goes on running while the conversation does. The user calls them that too (\"background tasks\", \"后台任务\"): Iris lists the commands under Background tasks beside the conversation, and gives each subagent a tab of its own at the top.\n\
-         - To run a command as one, call exec_command with background set to true. Do that for builds, test suites, training runs, downloads, servers and anything else that may take longer than a few seconds when you need not watch it. A command still running after its wait becomes one as well. spawn_agent always starts one.\n\
-         - This is built into your tools. When the user asks you to use, check or stop background tasks, use those tools: there is nothing to look up in processes, files or Iris's own folders. {controls}\n\
-         - You are told when one ends or a subagent reports. Never wait with sleep or by reading again and again: do other work, or end your turn and you will be started again.\n\
+         # Sessions and background tasks\n\
+         Iris organizes delegated work as a tree of first-class sessions (visible in Map), while long-running shell commands run as background tasks.\n\
+         - To run a command in the background, call exec_command with background set to true (for builds, test suites, downloads, servers, etc.). A command still running after its wait becomes a background task as well. {controls}\n\
+         - To delegate independent work, call spawn_session: it creates a child session with its own full conversation history (and may pick another configured provider/model or fork your context). Child sessions can spawn further child sessions (up to depth 4). Use send_session, stop_session and list_sessions to manage your session tree.\n\
+         - You are told automatically when a background command ends or a child session reports back (or if the user steps into or stops a child session). Never wait with sleep or poll in a loop: do other work, or end your turn and you will be started again.\n\
          - For a server or watcher set keeps_running, and wake_on to be told when it is ready.\n\
-         - The user can stop one from its list. When they interrupt you, background tasks go on.\n\
+         - When the user interrupts you, background commands and child sessions keep running.\n\
          \n\
          # Environment\n\
          - Working directory: {cwd}\n\
@@ -146,6 +146,26 @@ pub fn prompt_for(cwd: &Path, no_folder: bool, instructions: &str, codex: bool) 
     prompt
 }
 
+/// Lists the configured provider/model choices so an agent can pick another
+/// model when spawning a child session.
+pub fn models_section(models: &[(String, String, Option<String>)]) -> String {
+    if models.len() <= 1 {
+        return String::new();
+    }
+    let mut out = String::from(
+        "\n# Available models for spawn_session\n\nYou may pass `provider` and `model` to spawn_session to run a child session on any configured model:\n",
+    );
+    for (provider, id, name) in models {
+        match name.as_deref().filter(|n| !n.is_empty() && *n != id) {
+            Some(name) => out.push_str(&format!(
+                "- provider: `{provider}`, model: `{id}` ({name})\n"
+            )),
+            None => out.push_str(&format!("- provider: `{provider}`, model: `{id}`\n")),
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -154,7 +174,12 @@ mod tests {
     fn the_model_is_told_what_background_tasks_are_and_how_to_use_them() {
         for codex in [false, true] {
             let prompt = prompt_for(Path::new("/tmp"), false, "", codex);
-            for said in ["# Background tasks", "background set to true", "list_tasks"] {
+            for said in [
+                "# Sessions and background tasks",
+                "background set to true",
+                "list_tasks",
+                "spawn_session",
+            ] {
                 assert!(prompt.contains(said), "{said}");
             }
             assert_eq!(prompt.contains("write_command"), !codex);

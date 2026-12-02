@@ -38,8 +38,6 @@ struct State {
     held: bool,
     /// Turns started on their own since the user last sent something.
     wakes: u32,
-    /// The user's Ultra switch.
-    ultra: bool,
     goal: Option<Goal>,
     /// Present while a turn is running.
     turn: Option<CancellationToken>,
@@ -235,14 +233,6 @@ impl Control {
 
     pub fn watch_pending(&self) -> watch::Receiver<u64> {
         self.shared.changed.subscribe()
-    }
-
-    pub fn ultra(&self) -> bool {
-        self.state().ultra
-    }
-
-    pub fn set_ultra(&self, on: bool) {
-        self.state().ultra = on;
     }
 
     /// Leaves news for the model.

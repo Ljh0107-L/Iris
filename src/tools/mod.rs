@@ -10,7 +10,6 @@ pub mod subagent;
 mod web;
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -18,7 +17,6 @@ use serde_json::Value;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
 
-use crate::agent_types::AgentType;
 use crate::config::Provider;
 use crate::control::Control;
 use crate::event::Event;
@@ -88,17 +86,15 @@ pub struct Toolbox {
     pub codex: bool,
     pub skills: Vec<Skill>,
     pub mcp: Arc<mcp::Servers>,
-    /// What a subagent starts from. `None` where there can be none.
+    /// What a child session starts from. `None` where there can be none.
     pub parent: Option<subagent::Parent>,
+    /// Daemon-backed session tree operations (first-class persistent sessions).
+    sessions: Mutex<Option<Arc<dyn subagent::SessionTree>>>,
     /// What runs in the background.
     pub tasks: Arc<Tasks>,
-    /// Subagent types described in files.
-    pub agent_types: Vec<AgentType>,
     /// The history and instructions of the request under way, which a fork
     /// starts from.
     sent: Mutex<(Vec<Entry>, String)>,
-    /// The message being worked on asked for Ultra.
-    boost: AtomicBool,
     /// The model in use, for requests tools make themselves.
     pub model: Mutex<(Provider, Option<String>)>,
     /// Token use of those requests, not yet recorded.
@@ -129,13 +125,26 @@ impl Toolbox {
             codex: false,
             skills: Vec::new(),
             parent: None,
+            sessions: Mutex::default(),
             tasks: Arc::default(),
-            agent_types: Vec::new(),
             sent: Mutex::default(),
-            boost: AtomicBool::new(false),
             model: Mutex::new((provider, None)),
             spending: Mutex::default(),
         }
+    }
+
+    pub fn set_session_tree(&self, tree: Arc<dyn subagent::SessionTree>) {
+        *self
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(tree);
+    }
+
+    pub fn session_tree(&self) -> Option<Arc<dyn subagent::SessionTree>> {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     pub fn model(&self) -> (Provider, Option<String>) {
@@ -164,14 +173,6 @@ impl Toolbox {
             .sent
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = (history, instructions);
-    }
-
-    pub(crate) fn boosted(&self) -> bool {
-        self.boost.load(Ordering::Relaxed)
-    }
-
-    pub(crate) fn set_boost(&self, on: bool) {
-        self.boost.store(on, Ordering::Relaxed);
     }
 
     pub fn spent(&self, protocol: Protocol, model: &str, usage: Usage) {
@@ -356,16 +357,10 @@ async fn dispatch(
         }
         "web_fetch" => web::fetch(arguments, context).await,
         "web_search" => web::search(arguments, context).await,
-        "spawn_agent" => subagent::spawn(arguments, context).into(),
-        "send_agent" => subagent::send(arguments, context).into(),
-        "stop_agent" => {
-            let id = required(arguments, "id")?;
-            toolbox
-                .tasks
-                .stop_agent(id)
-                .map(|()| format!("Stopped subagent {id}."))
-                .into()
-        }
+        "spawn_session" => subagent::spawn(arguments, context).await.into(),
+        "send_session" => subagent::send(arguments, context).await.into(),
+        "stop_session" => subagent::stop(arguments, context).await.into(),
+        "list_sessions" => ToolOutput::ok(subagent::list(context)),
         "skill" => crate::skills::load(&toolbox.skills, required(arguments, "name")?).into(),
         name if name.starts_with("mcp__") => {
             tokio::select! {

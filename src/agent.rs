@@ -29,10 +29,6 @@ use crate::tools::{self, CallContext, ToolOutput, Toolbox, subagent};
 use crate::transport;
 
 pub const INTERRUPTED_NOTE: &str = "[The user interrupted the previous turn on purpose. A command you were waiting for was NOT stopped: it carries on in the background. Other calls that were under way may have run only partly. Do not take the interrupted work up again unless the user asks.]";
-pub const ULTRA_ON: &str = "[The user turned Ultra on for this conversation. From now on use subagents readily, as the description of spawn_agent says for Ultra.]";
-pub const ULTRA_OFF: &str =
-    "[The user turned Ultra off. From now on use subagents sparingly again, as you normally do.]";
-pub const ULTRA_ONCE: &str = "[This message says \"ultracode\": handle this request as with Ultra on, as the description of spawn_agent says, until it is done.]";
 const LAST_REPLY_NOTE: &str = "[This is the last reply you may make. Do not call tools: they will not run. Report what you have found or done and what is left.]";
 const OUT_OF_REPLIES: &str = "Not run: the limit of replies has been reached.";
 const CUT_OFF_NOTE: &str = "[Your reply was cut off by the output limit. Continue from where it stopped. If you were writing a tool call, split the work into smaller calls.]";
@@ -137,7 +133,6 @@ impl Agent {
         );
         toolbox.journal = Arc::new(Journal::new(session.dir().join("changes")));
         toolbox.skills = crate::skills::list(session.home(), &session.meta.cwd);
-        toolbox.agent_types = crate::agent_types::list(session.home(), &session.meta.cwd);
         toolbox.parent = Some(subagent::Parent {
             session_id: session.id().to_string(),
             dir: session.dir().to_path_buf(),
@@ -147,9 +142,10 @@ impl Agent {
             instructions: session.meta.instructions.clone(),
             limits: options.limits.clone(),
             hidden_env: options.hidden_env.clone(),
+            depth: 0,
         });
         let agent = Self::build(session, options, control, events, toolbox, None)?;
-        // Each subagent there has been left a record.
+        // Each standalone child session there has been left a record.
         let records = std::fs::read_dir(agent.session.dir().join("agents"));
         let before = records.map_or(0, |entries| {
             entries
@@ -161,7 +157,7 @@ impl Agent {
         Ok(agent)
     }
 
-    /// A subagent: its changes and servers are the parent's.
+    /// A standalone child session: its changes and servers are the parent's.
     pub(crate) fn child(
         session: Session,
         options: AgentOptions,
@@ -169,6 +165,7 @@ impl Agent {
         events: UnboundedSender<Event>,
         parent: &Toolbox,
         name: String,
+        depth: usize,
     ) -> Result<Agent, String> {
         let mut toolbox = Toolbox::new(
             session.meta.cwd.clone(),
@@ -180,6 +177,19 @@ impl Agent {
         toolbox.journal = parent.journal.clone();
         toolbox.mcp = parent.mcp.clone();
         toolbox.skills = parent.skills.clone();
+        if depth < subagent::MAX_DEPTH {
+            toolbox.parent = Some(subagent::Parent {
+                session_id: session.id().to_string(),
+                dir: session.dir().to_path_buf(),
+                system: session.meta.system.clone(),
+                tools: session.meta.tools.clone(),
+                no_folder: session.meta.no_folder,
+                instructions: session.meta.instructions.clone(),
+                limits: options.limits.clone(),
+                hidden_env: options.hidden_env.clone(),
+                depth,
+            });
+        }
         Self::build(session, options, control, events, toolbox, Some(name))
     }
 
@@ -476,62 +486,6 @@ impl Agent {
         )
     }
 
-    /// A message of the user's that says "ultracode" gets Ultra for as long
-    /// as it is being worked on.
-    fn check_keyword(&mut self, text: &str) -> Result<bool, String> {
-        let said = text
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .any(|word| word.eq_ignore_ascii_case("ultracode"));
-        if !said || self.toolbox.parent.is_none() {
-            return Ok(false);
-        }
-        self.toolbox.set_boost(true);
-        if !self.control.ultra() {
-            self.append_user(ULTRA_ONCE.into(), UserKind::Notice, Vec::new())?;
-        }
-        Ok(true)
-    }
-
-    /// Tells the model when the Ultra switch is not as it last heard. A new
-    /// message leaves the system prompt and tools, and so the cache, alone.
-    fn check_ultra(&mut self) -> Result<(), String> {
-        if self.toolbox.parent.is_none()
-            || !self
-                .session
-                .meta
-                .tools
-                .iter()
-                .any(|tool| tool.name == "spawn_agent")
-        {
-            return Ok(());
-        }
-        let heard = self
-            .session
-            .history()
-            .iter()
-            .rev()
-            .find_map(|entry| match entry {
-                Entry::User {
-                    kind: UserKind::Notice,
-                    text,
-                    ..
-                } if text == ULTRA_ON => Some(true),
-                Entry::User {
-                    kind: UserKind::Notice,
-                    text,
-                    ..
-                } if text == ULTRA_OFF => Some(false),
-                _ => None,
-            })
-            .unwrap_or(false);
-        let on = self.control.ultra();
-        if on != heard {
-            let note = if on { ULTRA_ON } else { ULTRA_OFF };
-            self.append_user(note.into(), UserKind::Notice, Vec::new())?;
-        }
-        Ok(())
-    }
-
     fn deliver_news(&mut self) -> Result<(), String> {
         let notices = self.control.take_notices();
         if notices.is_empty() {
@@ -545,7 +499,6 @@ impl Agent {
         let Some(message) = message else {
             return Ok(());
         };
-        self.toolbox.set_boost(false);
         let text = message.text.clone();
         let kind = if message.goal {
             UserKind::Goal
@@ -554,7 +507,6 @@ impl Agent {
         };
         self.append_user(message.text, kind, message.images)?;
         if kind == UserKind::Input {
-            self.check_keyword(&text)?;
             self.push_skill_hint(&text)?;
         }
         self.emit(Event::UserDelivered { text, kind });
@@ -628,7 +580,6 @@ impl Agent {
         for message in self.control.take_steers() {
             let text = message.text.clone();
             self.append_user(message.text, UserKind::Steer, message.images)?;
-            self.check_keyword(&text)?;
             self.emit(Event::UserDelivered {
                 text,
                 kind: UserKind::Steer,
@@ -657,7 +608,6 @@ impl Agent {
             }
             self.deliver_steers()?;
             self.deliver_news()?;
-            self.check_ultra()?;
             if let Some((provider, api_key)) = self.control.take_target() {
                 let limit = provider.max_output_tokens;
                 self.set_provider(provider, api_key)?;

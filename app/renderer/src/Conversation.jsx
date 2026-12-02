@@ -1,9 +1,9 @@
 import { Fragment, createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Icon } from './Icons.jsx';
-import { stepLabel, useTasks } from './TasksUI.jsx';
 import { FileContextMenu, Markdown, Spinner, fileBadgeKind, looksLikePath, pointAnchor } from './ui.jsx';
-import { changesOf, commandNews, displayBlocks, estimateTokens, failureTitle, formatTokens, listsAtTurnEnd, newsLabel, parseNews, reportOf, retainWorkKeys, toolStates, toolSummary } from './transcript.js';
-import { api, compactSession, editMessage, lastActivityAt, notify, onFollowRequest, openChanges, openSettings, showAgentTab, stopSession, useStore } from './store.js';
+import { changesOf, commandNews, displayBlocks, estimateTokens, failureTitle, formatTokens, listsAtTurnEnd, newsLabel, reportOf, retainWorkKeys, toolStates, toolSummary } from './transcript.js';
+import { sessionStateOf } from './session-tree.js';
+import { api, compactSession, editMessage, lastActivityAt, notify, onFollowRequest, openChanges, openSession, openSettings, stopSession, useStore } from './store.js';
 import { VirtualHistory } from './VirtualHistory.jsx';
 import { historyBookmark, restoreHistoryBookmark } from './history-scroll.js';
 import { ImagePreview } from './ImagePreview.jsx';
@@ -100,10 +100,10 @@ function Elapsed({ since }) {
 const NOW = { read: 'Reading', write: 'Writing', edit: 'Editing', web_search: 'Searching the web for', web_fetch: 'Fetching' };
 export function runningLabel(call) {
   if (call.summary && !Object.keys(call.arguments ?? {}).length) {
-    const key = { exec_command: 'command', bash: 'command', web_fetch: 'url', web_search: 'query', skill: 'name', spawn_agent: 'description' }[call.name] ?? 'path';
+    const key = { exec_command: 'command', bash: 'command', web_fetch: 'url', web_search: 'query', skill: 'name', spawn_session: 'title', spawn_agent: 'description' }[call.name] ?? 'path';
     call = { ...call, arguments: { [key]: call.summary } };
   }
-  if (call.name === 'spawn_agent') return 'Starting a subagent';
+  if (call.name === 'spawn_session' || call.name === 'spawn_agent') return 'Starting child session';
   if (call.name === 'update_plan') return 'Updating the task list';
   if (call.name === 'grep_files') return `Searching ${call.arguments?.pattern ?? ''}`.trim();
   if (call.name === 'glob_files') return `Finding files ${call.arguments?.pattern ?? ''}`.trim();
@@ -137,12 +137,16 @@ export function describeCall(call) {
     case 'web_fetch': return { verb: 'Fetched', subject: urlLabel(a.url), title: a.url };
     case 'grep_files': return { verb: 'Searched', subject: a.pattern ?? '', title: a.path || undefined };
     case 'glob_files': return { verb: 'Found files', subject: a.pattern ?? '', title: a.path || undefined };
-    case 'spawn_agent': return { verb: 'Subagent', subject: firstWords(a.description) };
+    case 'spawn_session': return { verb: a.fork ? 'Forked' : 'Spawned', subject: firstWords(a.title || a.description) };
+    case 'send_session': return { verb: 'Messaged session', subject: `${a.id ?? ''}`, title: a.message };
+    case 'stop_session': return { verb: 'Stopped session', subject: `${a.id ?? ''}` };
+    case 'list_sessions': return { verb: 'Checked', subject: 'session tree' };
+    case 'spawn_agent': return { verb: 'Spawned', subject: firstWords(a.description) };
     case 'update_plan': return { verb: 'Updated', subject: 'the task list' };
     case 'skill': return { verb: 'Used skill', subject: a.name ?? 'skill' };
     case 'list_tasks': return { verb: 'Checked', subject: 'background tasks' };
-    case 'send_agent': return { verb: 'Messaged subagent', subject: `${a.id ?? ''}`, title: a.message };
-    case 'stop_agent': return { verb: 'Stopped', subject: `subagent ${a.id ?? ''}` };
+    case 'send_agent': return { verb: 'Messaged session', subject: `${a.id ?? ''}`, title: a.message };
+    case 'stop_agent': return { verb: 'Stopped session', subject: `${a.id ?? ''}` };
     case 'get_goal': return { verb: 'Read the goal', subject: '' };
     case 'update_goal': return { verb: { complete: 'Marked the goal achieved', blocked: 'Marked the goal blocked' }[a.status] ?? 'Updated the goal', subject: '' };
     default: {
@@ -607,54 +611,102 @@ function AskBlock({ call, tool }) {
   ));
 }
 
-// What the news after a call said of the subagent it started: all there is once Iris has been restarted.
-function laterNews(entries, callId, agentId) {
-  let after = false;
-  for (const { entry } of entries) {
-    if (entry.role === 'tool_result' && entry.call_id === callId) after = true;
-    else if (after && entry.role === 'user' && entry.kind === 'task') {
-      const found = parseNews(entry.text).find(news => news.kind === 'subagent' && news.id === agentId && news.state !== 'running');
-      if (found) return found;
-    }
-  }
-  return null;
-}
-const AGENT_STATE = { running: 'Working', done: 'Reported', failed: 'Failed', stopped: 'Stopped' };
-
-// A subagent where it was started: its task and how it is doing. It opens its tab; once Iris has been
-// restarted there is none, and the card holds what was asked and reported.
-function AgentCard({ call, tool }) {
-  const [open, setOpen] = useDisclosure(`agent:${call.id}`);
+// Quiet, borderless Iris-style timeline row for spawning/forking a child session.
+function SessionSpawnRow({ call, tool }) {
+  const [open, setOpen] = useDisclosure(`spawn:${call.id}`);
   const { sessionId } = useContext(DisclosureContext);
   const output = textOf(tool?.result);
-  const agentId = /^Started subagent (a\d+)/.exec(output)?.[1];
-  const tasks = useTasks(sessionId);
-  const task = tasks.tasks.find(candidate => candidate.kind === 'agent' && candidate.id === agentId);
-  const entries = useStore(s => task ? null : s.transcripts[sessionId]?.entries);
-  const news = useMemo(() => entries && agentId ? laterNews(entries, call.id, agentId) : null, [entries, call.id, agentId]);
-  const failedToStart = tool && !agentId && tool.status !== 'running';
-  const state = failedToStart ? 'failed' : task?.state ?? news?.state ?? (agentId ? null : 'running');
-  const title = call.arguments?.description || 'Delegated task';
+  const childId = /^Started (?:child session|subagent) ([A-Za-z0-9_-]+)/.exec(output)?.[1] ?? null;
+  const child = useStore(s => childId ? s.sessions.find(x => x.id === childId) ?? null : null);
+  const a = call.arguments ?? {};
+  const failedToStart = tool && !childId && tool.status !== 'running';
+  const dotState = failedToStart ? 'failed'
+    : child ? sessionStateOf(child)
+    : !tool || tool.status === 'running' ? 'running'
+    : 'idle';
+  const title = child?.title || a.title || a.description || 'Child session';
+  const preview = a.description && a.description !== title ? a.description : firstLine(a.prompt);
   return (
-    <section className={`agent-task-card ${state ?? ''} ${open && !task ? 'open' : ''}`} data-tool-id={call.id} aria-label={`Subagent: ${title}`}>
-      <button type="button" className="agent-task-head" aria-expanded={task ? undefined : open} title={task ? 'Open its tab' : undefined}
-        onClick={() => task ? showAgentTab(sessionId, task.id) : setOpen(o => !o)}>
-        <span className="agent-task-badge">Subagent</span>
-        <FadeText className="agent-task-title" title={title}>{title}</FadeText>
-        {state && <span className="agent-task-meta">{failedToStart ? 'Did not start' : AGENT_STATE[state]}</span>}
-        {task ? <Icon name="chevronRight" size={14} /> : <Caret open={open} />}
-      </button>
-      {state === 'running' && task?.step && <div className="agent-task-live"><span className="shimmer">{stepLabel(task.step)}</span></div>}
-      {open && !task && <div className="agent-task-body">
-        {call.arguments?.prompt && <div className="agent-task-prompt"><span className="agent-task-key">Task</span><span>{call.arguments.prompt}</span></div>}
-        {(news || failedToStart) && <div className="agent-task-report"><Markdown text={news ? reportOf(news) : output} sessionId={sessionId} documentPath="" /></div>}
-      </div>}
-    </section>
+    <div className={`tl-item ${open ? 'open' : ''} ${failedToStart ? 'failed' : ''}`} data-tool-id={call.id}>
+      <div className="tl-row">
+        <button type="button" className="tl-row-main" aria-expanded={open} onClick={() => setOpen(o => !o)}>
+          <span className={`tree-dot ${dotState}`} />
+          <span className="tl-verb">{a.fork ? 'Forked' : 'Spawned'}</span>
+          <span className="tl-name">{title}</span>
+          {preview && <FadeText className="tl-preview" title={preview}>{preview}</FadeText>}
+          <Caret open={open} />
+        </button>
+        {child && (
+          <button type="button" className="tl-jump" title={`Open ${title}`} onClick={() => openSession(child.id)}>
+            Open ↗
+          </button>
+        )}
+      </div>
+      {open && (
+        <div className="tl-body">
+          {a.prompt && <Markdown text={a.prompt} sessionId={sessionId} documentPath="" />}
+          {failedToStart && <div className="tl-error">{output}</div>}
+          {!a.prompt && !failedToStart && output && <div className="tl-note">{output}</div>}
+        </div>
+      )}
+    </div>
   );
 }
 
-// News of a background task: one line, and what the model was told when opened.
+// Quiet, borderless Iris-style timeline row for inter-session reports, stops, removals, and human interventions.
+function SessionEventRow({ news, blockKey }) {
+  const [open, setOpen] = useDisclosure(blockKey);
+  const { sessionId } = useContext(DisclosureContext);
+  const target = useStore(s => news.id ? s.sessions.find(x => x.id === news.id) ?? null : null);
+  const dotState = news.eventKind === 'failed' ? 'failed'
+    : news.eventKind === 'stopped' || news.eventKind === 'removed' ? 'stopped'
+    : target ? sessionStateOf(target)
+    : news.state === 'running' ? 'running'
+    : 'done';
+  const title = target?.title || news.title || 'Child session';
+  const preview = firstLine(news.message || news.userMessage || news.summary);
+  return (
+    <div className={`tl-item ${open ? 'open' : ''} ${news.eventKind === 'failed' ? 'failed' : ''}`}>
+      <div className="tl-row">
+        <button type="button" className="tl-row-main" aria-expanded={open} onClick={() => setOpen(o => !o)}>
+          <span className={`tree-dot ${dotState}`} />
+          <span className="tl-verb">{newsLabel(news)}</span>
+          <span className="tl-name">{title}</span>
+          {preview && <FadeText className="tl-preview" title={preview}>{preview}</FadeText>}
+          <Caret open={open} />
+        </button>
+        {target && (
+          <button type="button" className="tl-jump" title={`Open ${title}`} onClick={() => openSession(target.id)}>
+            Open ↗
+          </button>
+        )}
+      </div>
+      {open && (
+        <div className="tl-body">
+          {news.userMessage && (
+            <div className="tl-section">
+              <div className="tl-subhead">You sent</div>
+              <Markdown text={news.userMessage} sessionId={sessionId} documentPath="" />
+            </div>
+          )}
+          {news.message && (
+            <div className="tl-section">
+              {news.userMessage && <div className="tl-subhead">Reply</div>}
+              <Markdown text={news.message} sessionId={sessionId} documentPath="" />
+            </div>
+          )}
+          {!news.message && !news.userMessage && news.summary && (
+            <div className="tl-note">{news.summary}</div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// News of a background task or child session event.
 function NewsRow({ news, blockKey }) {
+  if (news.kind === 'session_event') return <SessionEventRow news={news} blockKey={blockKey} />;
   const [open, setOpen] = useDisclosure(blockKey);
   const { sessionId } = useContext(DisclosureContext);
   return (
@@ -826,7 +878,7 @@ export function Transcript({ session, transcript, readOnly = false, onOpenFile }
       const b = blocks[i];
       if (b.kind === 'user') later = false;
       else if ((b.kind === 'work' || b.kind === 'tools') && later) keys.add(b.key);
-      else if (['text', 'agent', 'ask'].includes(b.kind)) later = true;
+      else if (['text', 'session_spawn', 'ask'].includes(b.kind)) later = true;
     }
     return keys;
   }, [blocks]);
@@ -928,7 +980,7 @@ export function Transcript({ session, transcript, readOnly = false, onOpenFile }
             case 'todos': return <TodoCard key={block.key} call={block.call} live={working && block.key === currentList?.key} />;
             // While it waits for you, the card at the end of the conversation shows it.
             case 'ask': return tools[block.call.id] && tools[block.call.id].status !== 'running' ? <AskBlock key={block.key} call={block.call} tool={tools[block.call.id]} /> : null;
-            case 'agent': return <AgentCard key={block.key} call={block.call} tool={tools[block.call.id]} />;
+            case 'session_spawn': return <SessionSpawnRow key={block.key} call={block.call} tool={tools[block.call.id]} />;
             case 'news': return <NewsRow key={block.key} blockKey={block.key} news={block.news} />;
             case 'error': return <ErrorBlock key={block.key} block={block} sessionId={readOnly ? null : session?.id} />;
             case 'notice': return <div key={block.key} className="block-notice" title={block.text}><FadeText>{block.text}</FadeText></div>;

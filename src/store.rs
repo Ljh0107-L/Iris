@@ -338,6 +338,14 @@ pub struct NewSession {
 
 impl Session {
     pub fn create(home: &Home, new: NewSession) -> io::Result<Session> {
+        Self::create_with_extra(home, new, None)
+    }
+
+    pub fn create_with_extra(
+        home: &Home,
+        new: NewSession,
+        extra_system: Option<&str>,
+    ) -> io::Result<Session> {
         home.ensure()?;
         let id = util::new_id();
         let created = util::unix_seconds();
@@ -354,10 +362,13 @@ impl Session {
         let instructions = crate::prompt::load_instructions(&cwd);
         let skills = crate::skills::list(home, &cwd);
         let codex = new.tools.iter().any(|tool| tool.name == "apply_patch");
-        let agent_types = crate::agent_types::list(home, &cwd);
-        let system = crate::prompt::prompt_for(&cwd, no_folder, &instructions, codex)
-            + &crate::skills::prompt_section(&skills)
-            + &crate::agent_types::prompt_section(&agent_types);
+        let mut system = crate::prompt::prompt_for(&cwd, no_folder, &instructions, codex)
+            + &crate::skills::prompt_section(&skills);
+        if let Some(extra) = extra_system
+            && !extra.is_empty()
+        {
+            system.push_str(extra);
+        }
         let meta = Meta {
             version: FORMAT_VERSION,
             system,
@@ -520,6 +531,43 @@ impl Session {
             write(&Record::Entry {
                 id: stamp.id,
                 at: stamp.at,
+                entry,
+            })?;
+        }
+        Ok(id)
+    }
+
+    /// Forks a session using an explicit history snapshot (e.g. the clean
+    /// prefix already sent to the model while a tool call is still in flight).
+    pub fn fork_with_history(
+        home: &Home,
+        source: &str,
+        history: Vec<Entry>,
+        instructions: String,
+    ) -> io::Result<String> {
+        let replay = Replay::read(&record_path(home, source))?;
+        let id = util::new_id();
+        let mut meta = replay.meta;
+        meta.id = id.clone();
+        meta.created = util::unix_seconds();
+        meta.instructions = instructions;
+        home::create_private_dir(&home.sessions().join(&id).join("outputs"))?;
+        let mut file = OpenOptions::new()
+            .append(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(record_path(home, &id))?;
+        let mut write = |record: &Record| -> io::Result<()> {
+            let mut line = serde_json::to_vec(record)?;
+            line.push(b'\n');
+            file.write_all(&line)
+        };
+        write(&Record::Meta(meta))?;
+        let now = util::unix_millis();
+        for (idx, entry) in history.into_iter().enumerate() {
+            write(&Record::Entry {
+                id: (idx as u64) + 1,
+                at: now,
                 entry,
             })?;
         }

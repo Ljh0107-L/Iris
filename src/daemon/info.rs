@@ -18,7 +18,11 @@ const TITLE_CHARS: usize = 60;
 #[serde(default)]
 pub struct Info {
     pub id: String,
+    /// Parent session id in the session tree; `None` for a root session.
+    pub parent_id: Option<String>,
     pub title: String,
+    /// Short one-line summary of what this session is for.
+    pub description: String,
     /// A title the user chose is never replaced.
     pub renamed: bool,
     pub created: u64,
@@ -35,8 +39,6 @@ pub struct Info {
     /// The session this one was forked from.
     pub forked_from: Option<String>,
     pub goal: Option<Goal>,
-    /// Use subagents readily.
-    pub ultra: bool,
 }
 
 fn path(home: &Home, id: &str) -> PathBuf {

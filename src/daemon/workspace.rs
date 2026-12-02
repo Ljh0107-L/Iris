@@ -16,8 +16,9 @@ use super::remote::{self, SEPARATOR};
 use super::ssh;
 
 /// Methods without a conversation that can still be asked of a host.
-const ASK_A_HOST: [&str; 6] = [
+const ASK_A_HOST: [&str; 7] = [
     "sessions.create",
+    "sessions.spawn",
     "files.search",
     "commands.list",
     "fs.dirs",
@@ -41,7 +42,7 @@ pub async fn route(
     }
     let mut params = params.clone();
     let mut host = None;
-    for key in ["id", "term"] {
+    for key in ["id", "term", "parent_id"] {
         let Some((name, rest)) = params[key].as_str().and_then(remote::split) else {
             continue;
         };

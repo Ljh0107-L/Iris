@@ -1,7 +1,6 @@
 //! The Iris agent kernel.
 
 pub mod agent;
-pub mod agent_types;
 pub mod ask;
 pub mod compact;
 pub mod config;

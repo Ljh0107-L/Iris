@@ -42,6 +42,20 @@ pub fn request(
     }
     if !tools.is_empty() {
         body["tools"] = json!([{"functionDeclarations": tools}]);
+        // Vertex AI and Gemini Enterprise proxies stream function call args
+        // incrementally when asked; the public Developer API does not accept
+        // this field.
+        if !provider
+            .base_url
+            .contains("generativelanguage.googleapis.com")
+        {
+            body["toolConfig"] = json!({
+                "functionCallingConfig": {
+                    "mode": "AUTO",
+                    "streamFunctionCallArguments": true,
+                }
+            });
+        }
     }
     HttpRequest {
         url: url_of(
@@ -145,11 +159,229 @@ fn model_parts(reply: &Assistant) -> Vec<Value> {
         .collect()
 }
 
+/// A function call whose arguments are arriving across multiple `partialArgs`
+/// chunks (`streamFunctionCallArguments: true` on Vertex/Gemini 3+).
+struct StreamingCall {
+    slot: usize,
+    id: String,
+    native_id: Option<String>,
+    name: String,
+    thought_signature: Option<Value>,
+    args: Value,
+    /// Streaming JSON emission state for `Update::ToolArgs`.
+    open_string_field: Option<String>,
+    emitted_fields: usize,
+}
+
+impl StreamingCall {
+    fn apply_partial(&mut self, partial: &Value, delta: &mut String) {
+        let Some(path) = partial["jsonPath"].as_str() else {
+            return;
+        };
+        let top_field = top_level_field(path);
+        let continues = partial["willContinue"].as_bool().unwrap_or(false);
+
+        if let Some(piece) = partial["stringValue"].as_str() {
+            set_json_path(&mut self.args, path, Value::String(piece.to_string()), true);
+            if let Some(field) = top_field {
+                if self.open_string_field.as_deref() != Some(field) {
+                    self.close_open_string(delta);
+                    if self.emitted_fields > 0 {
+                        delta.push(',');
+                    }
+                    self.emitted_fields += 1;
+                    if let Ok(key) = serde_json::to_string(field) {
+                        delta.push_str(&key);
+                        delta.push_str(":\"");
+                    }
+                    self.open_string_field = Some(field.to_string());
+                }
+                if !piece.is_empty()
+                    && let Ok(encoded) = serde_json::to_string(piece)
+                {
+                    // Strip surrounding quotes to stream raw JSON string body.
+                    delta.push_str(&encoded[1..encoded.len() - 1]);
+                }
+                if !continues {
+                    self.close_open_string(delta);
+                }
+            }
+            return;
+        }
+
+        let value = if let Some(num) = partial.get("numberValue").filter(|v| v.is_number()) {
+            num.clone()
+        } else if let Some(flag) = partial["boolValue"].as_bool() {
+            Value::Bool(flag)
+        } else if partial.get("nullValue").is_some() {
+            Value::Null
+        } else {
+            return;
+        };
+        set_json_path(&mut self.args, path, value.clone(), false);
+        if let Some(field) = top_field {
+            self.close_open_string(delta);
+            if self.emitted_fields > 0 {
+                delta.push(',');
+            }
+            self.emitted_fields += 1;
+            if let Ok(key) = serde_json::to_string(field) {
+                delta.push_str(&key);
+                delta.push(':');
+                delta.push_str(&value.to_string());
+            }
+        }
+    }
+
+    fn close_open_string(&mut self, delta: &mut String) {
+        if self.open_string_field.take().is_some() {
+            delta.push('"');
+        }
+    }
+
+    fn finish(mut self, slots: &mut Slots, out: &mut Vec<Update>) {
+        let mut tail = String::new();
+        self.close_open_string(&mut tail);
+        tail.push('}');
+        out.push(Update::ToolArgs {
+            index: self.slot,
+            name: self.name.clone(),
+            delta: tail,
+        });
+        let arguments = self.args.to_string();
+        let mut fc = json!({
+            "name": self.name,
+            "args": self.args,
+        });
+        if let Some(native_id) = self.native_id {
+            fc["id"] = json!(native_id);
+        }
+        let mut raw = json!({"functionCall": fc});
+        if let Some(sig) = self.thought_signature {
+            raw["thoughtSignature"] = sig;
+        }
+        let call = ToolCall {
+            id: self.id,
+            name: self.name,
+            arguments,
+        };
+        let entry = &mut slots.0[self.slot];
+        entry.block = Block::tool_call(call.clone(), Some(raw));
+        entry.done = true;
+        out.push(Update::ToolCall(call));
+    }
+}
+
+enum PathSeg<'a> {
+    Key(&'a str),
+    Index(usize),
+}
+
+fn parse_json_path(path: &str) -> Vec<PathSeg<'_>> {
+    let mut rest = path.strip_prefix('$').unwrap_or(path);
+    let mut out = Vec::new();
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix('.') {
+            let end = after.find(['.', '[']).unwrap_or(after.len());
+            if end > 0 {
+                out.push(PathSeg::Key(&after[..end]));
+            }
+            rest = &after[end..];
+        } else if let Some(after) = rest.strip_prefix('[') {
+            if let Some(close) = after.find(']') {
+                let inner = &after[..close];
+                if let Ok(index) = inner.parse::<usize>() {
+                    out.push(PathSeg::Index(index));
+                } else {
+                    let trimmed = inner.trim_matches(['"', '\'']);
+                    if !trimmed.is_empty() {
+                        out.push(PathSeg::Key(trimmed));
+                    }
+                }
+                rest = &after[close + 1..];
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn top_level_field(path: &str) -> Option<&str> {
+    let segs = parse_json_path(path);
+    match segs.as_slice() {
+        [PathSeg::Key(name)] => Some(*name),
+        _ => None,
+    }
+}
+
+fn set_json_path(root: &mut Value, path: &str, value: Value, append_string: bool) {
+    let segs = parse_json_path(path);
+    if segs.is_empty() {
+        return;
+    }
+    let mut cur = root;
+    for (i, seg) in segs.iter().enumerate() {
+        let last = i + 1 == segs.len();
+        let next_is_index = matches!(segs.get(i + 1), Some(PathSeg::Index(_)));
+        match seg {
+            PathSeg::Key(key) => {
+                if !cur.is_object() {
+                    *cur = json!({});
+                }
+                let map = cur.as_object_mut().unwrap();
+                if last {
+                    if append_string
+                        && let Some(Value::String(existing)) = map.get_mut(*key)
+                        && let Value::String(more) = &value
+                    {
+                        existing.push_str(more);
+                    } else {
+                        map.insert((*key).to_string(), value);
+                    }
+                    return;
+                }
+                cur = map
+                    .entry((*key).to_string())
+                    .or_insert_with(|| if next_is_index { json!([]) } else { json!({}) });
+            }
+            PathSeg::Index(index) => {
+                if !cur.is_array() {
+                    *cur = json!([]);
+                }
+                let list = cur.as_array_mut().unwrap();
+                while list.len() <= *index {
+                    list.push(Value::Null);
+                }
+                if last {
+                    if append_string
+                        && let Value::String(existing) = &mut list[*index]
+                        && let Value::String(more) = &value
+                    {
+                        existing.push_str(more);
+                    } else {
+                        list[*index] = value;
+                    }
+                    return;
+                }
+                if list[*index].is_null() {
+                    list[*index] = if next_is_index { json!([]) } else { json!({}) };
+                }
+                cur = &mut list[*index];
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct GeminiParser {
     slots: Slots,
     /// The unsigned text or thought part still growing.
     growing: Option<usize>,
+    /// A function call whose arguments are arriving via `partialArgs`.
+    streaming_call: Option<StreamingCall>,
     usage: Option<Usage>,
     stop: Option<StopReason>,
 }
@@ -161,16 +393,106 @@ impl GeminiParser {
         }
     }
 
+    fn finish_streaming_call(&mut self, out: &mut Vec<Update>) {
+        if let Some(call) = self.streaming_call.take() {
+            call.finish(&mut self.slots, out);
+        }
+    }
+
     fn part(&mut self, part: &Value, out: &mut Vec<Update>) {
         if let Some(function) = part.get("functionCall") {
             self.close();
+            let will_continue = function["willContinue"].as_bool().unwrap_or(false);
+            let partials = function["partialArgs"].as_array();
+            let name = string(function, "name");
+
+            if !name.is_empty() && (will_continue || partials.is_some()) {
+                self.finish_streaming_call(out);
+                let raw_id = string(function, "id");
+                let (id, native_id) = if raw_id.is_empty() {
+                    (format!("{SYNTHETIC_ID}{}", crate::util::new_id()), None)
+                } else {
+                    (raw_id.to_string(), Some(raw_id.to_string()))
+                };
+                let args = function.get("args").cloned().unwrap_or_else(|| json!({}));
+                let slot = self.slots.push(
+                    Block::tool_call(
+                        ToolCall {
+                            id: id.clone(),
+                            name: name.to_string(),
+                            arguments: String::new(),
+                        },
+                        None,
+                    ),
+                    false,
+                );
+                let mut streaming = StreamingCall {
+                    slot,
+                    id,
+                    native_id,
+                    name: name.to_string(),
+                    thought_signature: part.get("thoughtSignature").cloned(),
+                    args,
+                    open_string_field: None,
+                    emitted_fields: 0,
+                };
+                let mut delta = String::from("{");
+                if let Some(partials) = partials {
+                    for partial in partials {
+                        streaming.apply_partial(partial, &mut delta);
+                    }
+                }
+                out.push(Update::ToolArgs {
+                    index: slot,
+                    name: name.to_string(),
+                    delta,
+                });
+                if will_continue {
+                    self.streaming_call = Some(streaming);
+                } else {
+                    streaming.finish(&mut self.slots, out);
+                }
+                return;
+            }
+
+            if let Some(mut streaming) = self.streaming_call.take() {
+                if let Some(sig) = part.get("thoughtSignature")
+                    && streaming.thought_signature.is_none()
+                {
+                    streaming.thought_signature = Some(sig.clone());
+                }
+                let mut delta = String::new();
+                if let Some(partials) = partials {
+                    for partial in partials {
+                        streaming.apply_partial(partial, &mut delta);
+                    }
+                }
+                if !delta.is_empty() {
+                    out.push(Update::ToolArgs {
+                        index: streaming.slot,
+                        name: streaming.name.clone(),
+                        delta,
+                    });
+                }
+                if will_continue {
+                    self.streaming_call = Some(streaming);
+                } else {
+                    streaming.finish(&mut self.slots, out);
+                }
+                return;
+            }
+
+            // Standard single-chunk function call (non-streamed arguments).
+            if name.is_empty() {
+                return;
+            }
             let id = match string(function, "id") {
                 "" => format!("{SYNTHETIC_ID}{}", crate::util::new_id()),
                 id => id.to_string(),
             };
             let call = ToolCall {
                 id,
-                name: string(function, "name").into(),
+                name: name.into(),
                 arguments: function
                     .get("args")
                     .map(Value::to_string)
@@ -186,6 +508,7 @@ impl GeminiParser {
             out.push(Update::ToolCall(call));
             return;
         }
+        self.finish_streaming_call(out);
         let thought = part["thought"].as_bool().unwrap_or(false);
         let text = string(part, "text");
         let signed = part.get("thoughtSignature").is_some();
@@ -259,6 +582,7 @@ impl Parser for GeminiParser {
             .filter(|reason| !reason.is_empty() && *reason != "FINISH_REASON_UNSPECIFIED")
         {
             self.close();
+            self.finish_streaming_call(out);
             let called = self
                 .slots
                 .0

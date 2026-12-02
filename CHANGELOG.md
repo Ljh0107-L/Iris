@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.2.0
+
+First-class Session Trees, Session Map, cross-model delegation, and streaming Gemini tool arguments:
+
+- **Unified Session Trees (replacing Subagents, Agent Types, and Ultracode)**: every delegated task is now a first-class, persisted `Session` linked by `parent_id`, surviving restarts with its full conversation history and composer. Removed `AgentTabs`, read-only subagent views, `agent_types`, and the `Ultracode` switch.
+- **Multi-level nesting & cross-provider / cross-model delegation**: child sessions can nest up to depth 4 (up to 12 running child sessions per tree) and run on any configured provider/model/effort via `spawn_session`, `send_session`, `stop_session`, and `list_sessions`. Available configured models are injected into the system prompt so agents can pick models directly.
+- **Session Map**: added the **Map** button (`⌘⇧M`) below **+ New** in the sidebar, with a clean Perfetto-style damped pan/zoom canvas (`Current` / `All` scopes, Bezier edges, hover actions for `+ Spawn`, `Fork`, `Edit`, `Stop`, `Remove`, and rainbow-accented Command Sheets for spawning/forking and editing title & description). Sidebar lists root sessions only, with aggregated subtree status dots and branch counts.
+- **Two-phase parent notifications & quiet timeline**: stepping into a child session as a human records a passive status notice to its direct parent while the child works, then merges your message and the child's latest reply into a single waking report once the child settles. Manual Map spawns, stops, and cascading subtree removals notify the direct parent as well. Inter-session spawn and report events render as borderless, collapsible single-line timeline rows (`Spawned` / `From` + `Open ↗`) showing the full message when expanded, with breadcrumb navigation (`Root › Parent › Current`) and `Edit` / `Map` actions in the header.
+- **Gemini streaming tool arguments**: enabled `streamFunctionCallArguments: true` for Gemini endpoints that support it (such as Vertex/custom endpoints) and incrementally streamed `partialArgs` into `Update::ToolArgs` so file edits and creations stream live.
+- **macOS Tahoe titlebar spacing**: moved the sidebar collapse button away from the top-left traffic lights and widened `.main-head.no-sidebar` padding so controls no longer crowd the window buttons.
+
 ## 1.1.3
 
 Polish, Keychain, composer flicker and Gemini protocol fixes:

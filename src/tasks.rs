@@ -661,7 +661,7 @@ impl Tasks {
             return;
         }
         let text = format!(
-            "{}Still working after {}. Latest step: {}\nTo keep waiting, say so briefly and end your turn; otherwise stop it with stop_agent.\n</task>",
+            "{}Still working after {}. Latest step: {}\nTo keep waiting, say so briefly and end your turn; otherwise stop it with stop_session.\n</task>",
             opening(&record.view),
             spoken(elapsed),
             clean(record.view.step.as_deref().unwrap_or("none yet")),

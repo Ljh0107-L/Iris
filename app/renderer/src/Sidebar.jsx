@@ -2,12 +2,31 @@ import { memo, useMemo, useRef, useState } from 'react';
 import { Icon } from './Icons.jsx';
 import { MenuItem, Popover, useResizable } from './ui.jsx';
 import { groupSessions } from './session-groups.js';
-import { archiveSession, askConfirm, deleteSession, forkSession, newSession, notify, openSession, openSettings, renameSession, setAppearance, toggleSidebar, useStore } from './store.js';
+import { buildTreeIndex } from './session-tree.js';
+import {
+  archiveSession,
+  askConfirm,
+  deleteSession,
+  forkSession,
+  newSession,
+  notify,
+  openEditSheet,
+  openSession,
+  openSettings,
+  openSpawnSheet,
+  renameSession,
+  setAppearance,
+  toggleMap,
+  toggleSidebar,
+  useStore,
+} from './store.js';
 
 export function SessionMenuItems({ session, close, onRename }) {
   const failed = error => notify(error.message, 'error');
   return <>
-    <MenuItem icon="edit" label="Rename" onClick={() => { close(); onRename(); }} />
+    <MenuItem icon="edit" label="Edit details" onClick={() => { close(); openEditSheet(session.id); }} />
+    {onRename && <MenuItem icon="edit" label="Rename" onClick={() => { close(); onRename(); }} />}
+    <MenuItem icon="plus" label="Spawn child" onClick={() => { close(); openSpawnSheet(session.id, false); }} />
     <MenuItem icon="fork" label="Fork" onClick={() => { close(); forkSession(session.id).catch(failed); }} />
     <MenuItem icon="archive" label={session.archived ? 'Unarchive' : 'Archive'} onClick={() => { close(); archiveSession(session.id, !session.archived).catch(failed); }} />
     <MenuItem icon="trash" label="Delete" className="danger" onClick={() => { close(); askConfirm({ title: 'Delete conversation?', message: session.title || 'New conversation', action: 'Delete', run: () => deleteSession(session.id).catch(failed) }); }} />
@@ -17,17 +36,22 @@ export function SessionMenuItems({ session, close, onRename }) {
 // A menu opened at the pointer (right-click).
 const pointAnchor = (x, y) => ({ current: { getBoundingClientRect: () => ({ left: x, right: x, top: y, bottom: y, width: 0, height: 0 }), contains: () => false } });
 
-// A row is drawn again only when its own conversation changes: a status change in one conversation arrives
-// as a new list, and there can be hundreds of rows.
-const SessionRow = memo(function SessionRow({ session, active }) {
+// A row is drawn again only when its own root conversation or its subtree summary changes.
+const SessionRow = memo(function SessionRow({ session, stats, active }) {
   const anchor = useRef(null);
   const [menu, setMenu] = useState(false);
   const [pointMenu, setPointMenu] = useState(null);
   const [editing, setEditing] = useState(false);
   const [title, setTitle] = useState(session.title);
   const rename = () => { setTitle(session.title); setEditing(true); };
-  const indicator = session.waiting ? <span className="row-dot attention" title="Waiting for your answer" />
-    : session.running ? <span className="row-dot working" title="Working" /> : null;
+  const waiting = stats ? stats.waiting > 0 : session.waiting;
+  const running = stats ? stats.running > 0 : session.running;
+  const failed = stats ? stats.failed > 0 : session.failed;
+  const count = stats ? stats.count : 1;
+  const indicator = waiting ? <span className="row-dot attention" title="Waiting for your answer" />
+    : running ? <span className="row-dot working" title="Working" />
+    : failed ? <span className="row-dot failed" title="Error" />
+    : null;
   const name = session.title || 'New conversation';
   return (
     <div className={`session-row ${active ? 'active' : ''} ${session.offline ? 'offline' : ''} ${menu || pointMenu ? 'menu-open' : ''}`} onContextMenu={e => { e.preventDefault(); setMenu(false); setPointMenu(pointAnchor(e.clientX, e.clientY)); }}>
@@ -37,6 +61,7 @@ const SessionRow = memo(function SessionRow({ session, active }) {
             onKeyDown={e => { if (e.key === 'Enter') e.currentTarget.blur(); if (e.key === 'Escape') { setTitle(session.title); setEditing(false); } }} />
         : <button className="session-row-main" onClick={() => openSession(session.id)} onDoubleClick={rename} title={name}>
             <span className="session-title">{name}</span>
+            {count > 1 && <span className="branch-count" title={`${count} sessions in tree`}>{count}</span>}
             {indicator && <span className="session-indicator">{indicator}</span>}
           </button>}
       <button ref={anchor} className="row-more" onClick={() => setMenu(m => !m)} aria-label="Conversation actions"><Icon name="more" size={16} /></button>
@@ -50,7 +75,7 @@ const SessionRow = memo(function SessionRow({ session, active }) {
   );
 });
 
-function Group({ group, activeId, view, closed = false }) {
+function Group({ group, activeRootId, view, statsByRoot, closed = false }) {
   const [open, setOpen] = useState(!closed);
   return (
     <section className="session-group">
@@ -59,24 +84,55 @@ function Group({ group, activeId, view, closed = false }) {
         {group.remote && <span className="group-env" title={group.env}>{group.env}</span>}
         <Icon name={open ? 'caretDown' : 'caretRight'} size={12} className="group-caret" />
       </button>
-      {open && <div className="group-items">{group.items.map(s => <SessionRow key={s.id} session={s} active={view === 'session' && activeId === s.id} />)}</div>}
+      {open && <div className="group-items">{group.items.map(s => (
+        <SessionRow
+          key={s.id}
+          session={s}
+          stats={statsByRoot?.get(s.id)}
+          active={view === 'session' && activeRootId === s.id}
+        />
+      ))}</div>}
     </section>
   );
 }
 
 export const Sidebar = memo(function Sidebar({ peek = false }) {
   const appearance = useStore(s => s.appearance);
-  const sessions = useStore(s => s.sessions.filter(x => !x.archived));
-  const archived = useStore(s => s.sessions.filter(x => x.archived));
+  const allSessions = useStore(s => s.sessions);
   const activeId = useStore(s => s.activeId);
   const view = useStore(s => s.view);
-  const groups = useMemo(() => groupSessions(sessions), [sessions]);
+
+  const { groups, archived, statsByRoot, activeRootId, runningTotal } = useMemo(() => {
+    const active = allSessions.filter(x => !x.archived);
+    const archivedList = allSessions.filter(x => x.archived && !x.parent_id);
+    const index = buildTreeIndex(active);
+    const stats = new Map();
+    for (const root of index.roots) {
+      stats.set(root.id, index.subtreeStats(root.id));
+    }
+    // Sort roots by their subtree's most recent activity so child updates bubble their tree up.
+    const rootsWithUpdated = index.roots.map(r => ({
+      ...r,
+      updated: Math.max(r.updated ?? 0, stats.get(r.id)?.latestUpdated ?? 0),
+    }));
+    const grouped = groupSessions(rootsWithUpdated);
+    const currentRoot = activeId ? (index.rootOf(activeId)?.id ?? activeId) : null;
+    const running = active.filter(s => s.running).length;
+    return {
+      groups: grouped,
+      archived: archivedList,
+      statsByRoot: stats,
+      activeRootId: currentRoot,
+      runningTotal: running,
+    };
+  }, [allSessions, activeId]);
+
   const [sidebarWidth, sidebarHandle] = useResizable('sidebar', 288, 260, 400, 'right');
   return (
     <aside className={`sidebar ${peek ? 'peek' : ''}`} style={{ width: sidebarWidth }}>
       {sidebarHandle}
       <div className="sidebar-top drag">
-        <div className="window-tools">
+        <div className="window-tools no-drag">
           <button className="tool-button" onClick={toggleSidebar} aria-label="Hide sidebar" title="Hide sidebar (⌘\)"><Icon name="sidebarToggle" size={18} /></button>
         </div>
       </div>
@@ -84,10 +140,22 @@ export const Sidebar = memo(function Sidebar({ peek = false }) {
         <button className={`nav-item new ${view === 'new' ? 'active' : ''}`} onClick={newSession} aria-label="New" title="New conversation (⌘N)">
           <span className="nav-icon"><Icon name="plus" size={22} stroke={1.45} /></span><span>New</span><span className="nav-shortcut">⌘N</span>
         </button>
+        <button className={`nav-item map ${view === 'map' ? 'active' : ''}`} onClick={toggleMap} aria-label="Map" aria-pressed={view === 'map'} title="Session Map (⌘⇧M)">
+          <span className="nav-icon"><Icon name="map" size={17} stroke={1.7} /></span>
+          <span>Map</span>
+          {runningTotal > 0 ? (
+            <span className="nav-pill" title={`${runningTotal} running`}>
+              <span className="tree-dot running" />
+              <span>{runningTotal}</span>
+            </span>
+          ) : (
+            <span className="nav-shortcut">⌘⇧M</span>
+          )}
+        </button>
       </nav>
       <div className="sidebar-sessions">
-        {groups.map(group => <Group key={group.key} group={group} activeId={activeId} view={view} />)}
-        {archived.length > 0 && <Group group={{ key: 'archived', project: 'Archived', cwd: 'Archived conversations', items: archived }} activeId={activeId} view={view} closed />}
+        {groups.map(group => <Group key={group.key} group={group} activeRootId={activeRootId} view={view} statsByRoot={statsByRoot} />)}
+        {archived.length > 0 && <Group group={{ key: 'archived', project: 'Archived', cwd: 'Archived conversations', items: archived }} activeRootId={activeRootId} view={view} closed />}
       </div>
       <div className="sidebar-foot">
         <button className="nav-item settings-button" onClick={() => openSettings(true)} aria-label="Settings" title="Settings (⌘,)"><span className="nav-icon"><Icon name="settings" size={20} stroke={1.6} /></span><span>Settings</span></button>
