@@ -49,17 +49,17 @@ impl Store for Memory {
 
 #[cfg(target_os = "macos")]
 mod keychain {
-    use std::collections::HashSet;
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
     use std::path::{Path, PathBuf};
-    use std::sync::Mutex;
 
     use security_framework::os::macos::keychain::{CreateOptions, SecKeychain};
 
     const SERVICE: &str = "dev.iris.provider-key";
     /// `errSecItemNotFound`.
     const NOT_FOUND: i32 = -25300;
-    /// Apple's stable CLI: used to write items whose ACL allows every app, so
-    /// an ad-hoc re-signed irisd (new CDHash every release) stops prompting.
+    /// Apple's stable CLI: used for production keychain access so the ACL
+    /// trusts a binary whose signature never changes with Iris releases.
     const SECURITY_CLI: &str = "/usr/bin/security";
 
     pub struct Keychain {
@@ -67,10 +67,8 @@ mod keychain {
         /// Keeps data directories apart: one account per directory and name.
         scope: String,
         /// `Some` for a test-only keychain file (Rust API, no ACL work);
-        /// `None` for the user's login keychain (open-ACL CLI writes).
+        /// `None` for the user's login keychain (stable CLI + open ACL).
         file: Option<PathBuf>,
-        /// Accounts already rewritten with the open ACL in this process.
-        migrated: Mutex<HashSet<String>>,
     }
 
     impl Keychain {
@@ -80,7 +78,6 @@ mod keychain {
                 keychain,
                 scope,
                 file: None,
-                migrated: Mutex::new(HashSet::new()),
             })
         }
 
@@ -101,7 +98,6 @@ mod keychain {
                 keychain,
                 scope,
                 file: Some(path.to_path_buf()),
-                migrated: Mutex::new(HashSet::new()),
             })
         }
 
@@ -146,38 +142,60 @@ mod keychain {
             Ok(())
         }
 
-        /// Rewrite a legacy, per-binary ACL item once so future updates never
-        /// trigger the keychain authorization dialog again.
+        fn run_security(&self, args: &[&str]) -> Option<std::process::Output> {
+            std::process::Command::new(SECURITY_CLI)
+                .args(args)
+                .output()
+                .ok()
+        }
+
+        /// Marker file for the one-time open-ACL migration of an account.
+        fn acl_marker(&self, account: &str) -> PathBuf {
+            let mut hasher = DefaultHasher::new();
+            account.hash(&mut hasher);
+            Path::new(&self.scope)
+                .join("run")
+                .join(format!(".keychain-acl-{:016x}", hasher.finish()))
+        }
+
+        /// Recreate a legacy item with a genuinely open ACL, once per account.
+        /// An in-place `-U -A` update keeps the old ACL, so the item is deleted
+        /// and added fresh with `-A`. A marker file makes this happen once.
         fn migrate_open_acl(&self, name: &str, password: &str) {
-            let account = self.account(name);
-            let mut migrated = self.migrated.lock().unwrap_or_else(|p| p.into_inner());
-            if migrated.contains(&account) {
+            if self.file.is_some() {
                 return;
             }
+            let account = self.account(name);
+            let marker = self.acl_marker(&account);
+            if marker.exists() {
+                return;
+            }
+            let _ = self.run_security(&["delete-generic-password", "-s", SERVICE, "-a", &account]);
             if self.write_open_acl(name, password).is_ok() {
-                eprintln!("irisd: migrated keychain item {account} to an open ACL");
-                migrated.insert(account);
+                if let Some(parent) = marker.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let _ = std::fs::write(&marker, b"v1\n");
+                eprintln!("irisd: recreated keychain item {account} with an open ACL");
             }
         }
 
-        /// CLI read fallback for items the Rust API cannot see yet.
+        /// CLI read through Apple's stable, code-signed `security` binary. Its
+        /// ACL trust survives Iris updates (unlike the ad-hoc irisd CDHash).
         fn read_cli(&self, name: &str) -> Option<String> {
-            let output = std::process::Command::new(SECURITY_CLI)
-                .args([
-                    "find-generic-password",
-                    "-s",
-                    SERVICE,
-                    "-a",
-                    &self.account(name),
-                    "-w",
-                ])
-                .output()
-                .ok()?;
+            let output = self.run_security(&[
+                "find-generic-password",
+                "-s",
+                SERVICE,
+                "-a",
+                &self.account(name),
+                "-w",
+            ])?;
             if !output.status.success() {
                 return None;
             }
             let password = String::from_utf8_lossy(&output.stdout)
-                .trim_end_matches('\n')
+                .trim_end_matches(['\n', '\r'])
                 .to_string();
             (!password.is_empty()).then_some(password)
         }
@@ -189,15 +207,18 @@ mod keychain {
             if self.file.is_some() {
                 return self.read_api(name);
             }
-            // Production login keychain: read, then migrate the item to an
-            // open ACL so later ad-hoc re-signs do not prompt.
+            // Production login keychain: go through the stable system CLI so
+            // the keychain trusts a binary that never changes with Iris builds.
+            if let Some(password) = self.read_cli(name) {
+                self.migrate_open_acl(name, &password);
+                return Some(password);
+            }
+            // Fallback to the in-process API (may surface the ACL dialog for irisd).
             if let Some(password) = self.read_api(name) {
                 self.migrate_open_acl(name, &password);
                 return Some(password);
             }
-            let password = self.read_cli(name)?;
-            self.migrate_open_acl(name, &password);
-            Some(password)
+            None
         }
 
         fn set(&self, name: &str, value: &str) -> Result<(), String> {

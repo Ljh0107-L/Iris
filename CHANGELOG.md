@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.1.2
+
+Urgent fixes after 1.1.1:
+
+- Keychain: quitting and reopening Iris no longer asks for the keychain password again. The 1.1.1 migration rewrote the legacy item in place with `-U -A`, which kept its old per-binary ACL, so the new ad-hoc `irisd` was still blocked. 1.1.2 reads the key through Apple's stable, code-signed `/usr/bin/security` binary (whose trust survives Iris updates) and recreates the item once with a genuinely open ACL — delete then `add-generic-password -A`, tracked by a per-account marker. The first launch of 1.1.2 may show one final authorization prompt for the old item; choose **Always Allow**, after which restarts and updates stop asking.
+- Ultracode: the on state now colors the letters themselves with the Iris rainbow (a slowly shifting gradient clipped to the text) instead of a flowing rainbow block.
+
 ## 1.1.1
 
 A small feedback release from using 1.1.0:
