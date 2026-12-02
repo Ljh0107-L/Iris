@@ -32,6 +32,8 @@ let state = {
   settingsOpen: false,
   settingsTab: 'providers',
   rightPanel: false,
+  /** Agent-created cron schedules, keyed by session id. */
+  crons: {},
   filePaneOpen: false,
   terminalOpen: false,
   terminalHeight: 280,
@@ -317,6 +319,27 @@ export async function updateSessionMeta(id, patch) {
 
 export const stopSession = id => api('session.stop', { id }).catch(report);
 
+// ---------------------------------------------------------------- cron schedules
+export async function loadCrons(id) {
+  try {
+    const data = await api('cron.list', { id });
+    set(s => ({ crons: { ...s.crons, [id]: data } }));
+    return data;
+  } catch (error) { report(error); return []; }
+}
+export async function toggleCron(sessionId, cronId, enabled) {
+  const job = await api('cron.toggle', { id: sessionId, cron_id: cronId, enabled });
+  set(s => ({ crons: { ...s.crons, [sessionId]: (s.crons[sessionId] ?? []).map(j => j.id === cronId ? { ...j, ...job } : j) } }));
+}
+export async function deleteCron(sessionId, cronId) {
+  await api('cron.delete', { id: sessionId, cron_id: cronId });
+  set(s => ({ crons: { ...s.crons, [sessionId]: (s.crons[sessionId] ?? []).filter(j => j.id !== cronId) } }));
+}
+export async function runCronNow(sessionId, cronId) {
+  await api('cron.run', { id: sessionId, cron_id: cronId });
+  notify('Scheduled task triggered');
+}
+
 /** Takes back the newest message the model has not received, for editing. */
 export async function takeBack(id) {
   const { text, images } = await api('session.takeBack', { id });
@@ -361,6 +384,18 @@ export async function bootstrap() {
   const shell = await api('shell.info');
   showFullscreen(shell.fullscreen);
   await readEverything();
+  // After an update swap, the new daemon resumes the sessions that were running.
+  try {
+    const resume = await api('update.resumeStatus', {});
+    if (resume?.sessions?.length) {
+      const count = resume.sessions.length;
+      notify(
+        `Iris ${resume.version || 'updated'} restarted and resumed ${count} ${count === 1 ? 'session' : 'sessions'}.`,
+        'info',
+        { label: 'Open', run: () => openSession(resume.sessions[0]) },
+      );
+    }
+  } catch { /* older daemon or no resume marker */ }
   set({ ready: true });
 }
 
@@ -384,6 +419,8 @@ function receive({ channel, payload }) {
         if (state.view === 'map') set({ activeId: null });
         else newSession();
       }
+    } else if (payload.event === 'crons') {
+      set(s => ({ crons: { ...s.crons, [payload.session]: payload.data } }));
     } else if (payload.event === 'settings') set({ providers: payload.data });
     else if (payload.event === 'hosts') hostsChanged(payload.data);
   } else if (channel === 'connection') {

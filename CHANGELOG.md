@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.2.1
+
+Agent-owned scheduled tasks (Cron), automatic session resume after updates, and Agent-facing session renaming:
+
+- **Cron schedules for the Agent**: the Agent can now create recurring or one-style scheduled wake-ups for its own session with `cron_create` (standard 5-field local cron expressions such as `0 */4 * * *`, or intervals like `30m` / `4h` / `1d`), inspect them with `cron_list`, and remove them with `cron_delete`. At each fire the session receives a structured `<cron_event>` prompt and runs the task with its full tool set — for example "every 4 hours call the notify CLI and send a message" works as a natural-language request. Schedules persist in `~/.iris/crons.json`, are evaluated by the local `irisd` scheduler (second granularity), and show as quiet collapsible timeline rows (`Scheduled` + name + task preview, expand for the full prompt).
+- **Schedules panel in the right sidebar**: the Conversation details panel gains a *Schedules* card listing each session's tasks with human-readable schedule, next run, run count and last status, plus pause/resume switch, *Run now*, and delete (with confirmation).
+- **SSH-host schedules keep running**: cron jobs belong to sessions and are driven by that host's own `irisd`; schedules on SSH hosts continue on the remote machine after the Mac app quits. A normal Cmd+Q stops the local daemon and therefore local schedules, as intended.
+- **Automatic session resume after an update**: installing an update now writes a resume marker for the sessions whose turns were running at quit time. The swapped-in app starts a new daemon; on startup it consumes the marker and injects an `<update_restart>` prompt into each interrupted session so the Agent reviews the persisted conversation and continues from where it stopped (pending tool calls are closed and recorded by the restart). The conversation shows an `Updated · Iris x.y.z` timeline row, and the app shows a toast with an *Open* action for the first resumed session. Ordinary Cmd+Q never writes the marker and stays idle.
+- Cron parsing is covered by unit tests (aliases, ranges, DST-safe local next-run, leap days, POSIX DOM/DOW semantics) and end-to-end daemon tests cover Agent-created fires, RPC management, session scoping, cascade cleanup, and the update marker/restart cycle.
+
 ## 1.2.0
 
 First-class Session Trees, Session Map, cross-model delegation, and streaming Gemini tool arguments:

@@ -109,6 +109,16 @@
 | 手动停掉的后台任务一律告诉模型 | 完成 | `tests/background.rs::watched_output_wakes_and_a_server_is_left_alone` `tests/background.rs::a_stop_is_told_even_when_the_model_was_reading_the_command` |
 | 右侧栏：上下文占用（重开应用后仍在）和输出速度 | 完成 | `test/ui/stage2.ui.mjs::model services, the Keychain, switching models, context and compaction` `tests/daemon_sessions.rs::a_conversation_opened_again_still_says_how_full_it_is` |
 
+## v1.2.1：Agent 定时唤醒（Cron）
+
+| 功能 | 状态 | 自动测试 |
+|---|---|---|
+| Agent 用 `cron_create` 给自己的 Session 建定时任务：5 位本地 cron（`0 */4 * * *`）或间隔（`30m`/`4h`/`1d`），到点把任务提示作为新一轮注入同一 Session，可直接调用外部 CLI 或脚本等任意工具 | 完成 | `tests/cron.rs::an_agent_created_cron_wakes_the_session_and_rpc_manages_it` `src/cron.rs::parses_standard_and_alias_cron_expressions` `src/cron.rs::computes_next_every_four_hours_in_local_time` `src/cron.rs::parses_intervals_and_describes_them` |
+| 调度持久化在 `~/.iris/crons.json`，由本机 `irisd` 每秒检查；⌘Q 退出 Iris 后本机调度随守护进程停止，SSH 主机上的调度在远端继续 | 完成 | `src/daemon/cron.rs::store_persists_lists_toggles_and_claims_due_jobs` `tests/cron.rs::cron_list_is_scoped_to_the_session` |
+| `cron_list` / `cron_delete` 管理；右侧栏 *Schedules* 卡片可暂停/恢复、Run now、删除；对话里定时触发显示为无框折叠时间线 | 完成 | `tests/cron.rs::an_agent_created_cron_wakes_the_session_and_rpc_manages_it` `src/daemon/cron.rs::fire_message_wraps_the_prompt_in_a_structured_block` `test/cron-transcript.test.mjs::parseCronEvent extracts attributes and the task body` |
+| 版本更新重启后自动续跑：安装更新前标记正在运行的 Session，新 daemon 启动后注入 `<update_restart>` 提示让 Agent 从中断处继续；普通 ⌘Q 不写标记、不自动续跑 | 完成 | `tests/update_resume.rs::update_marker_resumes_the_interrupted_session_after_daemon_restart` `src/daemon/update_resume.rs::marker_roundtrips_and_is_consumed_once` `src/daemon/update_resume.rs::resume_prompt_names_the_version_and_the_interruption` |
+| Agent 可用 `update_session_meta` 改自己或树内后代 Session 的标题/简介（运行中也可改、不打断），越权改无关 Session 被拒绝 | 完成 | `tests/session_meta.rs::agent_can_rename_itself_and_descendant_sessions` `src/prompt.rs::the_model_is_told_what_background_tasks_are_and_how_to_use_them` |
+
 ## v1.1.3：热修与 Gemini 协议修复
 
 | 功能 | 状态 | 自动测试 |

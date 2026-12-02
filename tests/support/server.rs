@@ -26,6 +26,8 @@ struct State {
     /// Scripts of their own for requests whose body contains some text, such
     /// as a subagent's, which arrive in no fixed order among the others.
     lanes: Vec<(String, VecDeque<Step>)>,
+    /// Generic replies for timing-induced extra requests in tests that opt in.
+    fallback: VecDeque<Step>,
     requests: Vec<Seen>,
     violations: Vec<String>,
     ledger: Ledger,
@@ -103,6 +105,12 @@ impl FakeServer {
             Some((_, lane)) => lane.push_back(step),
             None => state.lanes.push((needle.into(), VecDeque::from([step]))),
         }
+    }
+
+    /// A step for requests that match no scripted lane or queue: used to absorb
+    /// timing-induced extra turns in a specific test without recording a violation.
+    pub fn push_fallback(&self, step: impl Into<Step>) {
+        self.shared.state().fallback.push_back(step.into());
     }
 
     /// The bodies of the requests that contain `needle`.
@@ -222,10 +230,15 @@ fn next_step(state: &mut State, body: &str) -> Option<Step> {
             }
         }
     }
-    if matched {
-        return None;
+    if let Some(step) = state.script.pop_front() {
+        return Some(step);
     }
-    state.script.pop_front()
+    // A lane matched but was empty means this request belongs to a lane whose
+    // script is exhausted; do not let it consume the global queue or fallback.
+    if !matched && let Some(step) = state.fallback.pop_front() {
+        return Some(step);
+    }
+    None
 }
 
 async fn serve(mut socket: TcpStream, shared: Arc<Shared>) {

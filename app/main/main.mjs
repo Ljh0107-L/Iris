@@ -212,6 +212,7 @@ async function installUpdate() {
   try { await updater.install(); }
   catch (error) { quitting = false; throw error; }
   window?.hide();
+  await prepareUpdateResume();
   await daemon.shutdown();
   app.exit(0);
   return true;
@@ -239,6 +240,22 @@ async function confirmQuit({ message = 'Quit Iris?', action = 'Quit Anyway' } = 
     type: 'warning', message, detail, buttons: [action, 'Cancel'], defaultId: 0, cancelId: 1,
   });
   return response === 0;
+}
+
+// Before an update swap quits the daemon, ask it to mark the sessions that are
+// running so the new daemon resumes them with an update-restart prompt. A plain
+// Cmd+Q never calls this, so ordinary quits stay idle.
+async function prepareUpdateResume() {
+  try {
+    const version = updater?.status?.version ?? '';
+    await Promise.race([
+      daemon.request('update.prepareRestart', { version }),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('prepare restart timeout')), 2500)),
+    ]);
+  } catch (error) {
+    // An older daemon or no running sessions: the swap and quit proceed anyway.
+    console.warn('update resume marker was not written:', error?.message ?? error);
+  }
 }
 
 app.on('before-quit', event => {

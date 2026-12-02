@@ -561,15 +561,15 @@ impl Host {
         )?;
         let config = self.hub.config()?;
         let agent = agent.with_mcp(config.mcp_servers.clone(), config.secret_env_names());
-        agent
-            .toolbox()
-            .set_session_tree(Arc::new(HubTree(self.hub.clone())));
+        let toolbox = agent.toolbox();
+        toolbox.set_session_tree(Arc::new(HubTree(self.hub.clone())));
+        toolbox.set_cron_service(Arc::new(super::cron::HubCron(self.hub.clone())));
         // Opening the record may have closed calls a crash left pending.
         let known = lock(&self.state).live.entries.len();
         if entries.len() != known {
             let _ = self.events.send(Event::History { entries });
         }
-        *lock(&self.toolbox) = Some(agent.toolbox());
+        *lock(&self.toolbox) = Some(toolbox);
         *slot = Some(agent);
         Ok(())
     }

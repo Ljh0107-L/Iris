@@ -100,10 +100,11 @@ function Elapsed({ since }) {
 const NOW = { read: 'Reading', write: 'Writing', edit: 'Editing', web_search: 'Searching the web for', web_fetch: 'Fetching' };
 export function runningLabel(call) {
   if (call.summary && !Object.keys(call.arguments ?? {}).length) {
-    const key = { exec_command: 'command', bash: 'command', web_fetch: 'url', web_search: 'query', skill: 'name', spawn_session: 'title', spawn_agent: 'description' }[call.name] ?? 'path';
+    const key = { exec_command: 'command', bash: 'command', web_fetch: 'url', web_search: 'query', skill: 'name', spawn_session: 'title', spawn_agent: 'description', cron_create: 'name' }[call.name] ?? 'path';
     call = { ...call, arguments: { [key]: call.summary } };
   }
   if (call.name === 'spawn_session' || call.name === 'spawn_agent') return 'Starting child session';
+  if (call.name === 'cron_create') return 'Scheduling a task';
   if (call.name === 'update_plan') return 'Updating the task list';
   if (call.name === 'grep_files') return `Searching ${call.arguments?.pattern ?? ''}`.trim();
   if (call.name === 'glob_files') return `Finding files ${call.arguments?.pattern ?? ''}`.trim();
@@ -141,6 +142,10 @@ export function describeCall(call) {
     case 'send_session': return { verb: 'Messaged session', subject: `${a.id ?? ''}`, title: a.message };
     case 'stop_session': return { verb: 'Stopped session', subject: `${a.id ?? ''}` };
     case 'list_sessions': return { verb: 'Checked', subject: 'session tree' };
+    case 'update_session_meta': return { verb: 'Updated', subject: firstWords(a.title || a.description || a.id) || 'session details' };
+    case 'cron_create': return { verb: 'Scheduled', subject: firstWords(a.name || a.schedule) };
+    case 'cron_list': return { verb: 'Checked', subject: 'schedules' };
+    case 'cron_delete': return { verb: 'Deleted', subject: `schedule ${a.id ?? ''}` };
     case 'spawn_agent': return { verb: 'Spawned', subject: firstWords(a.description) };
     case 'update_plan': return { verb: 'Updated', subject: 'the task list' };
     case 'skill': return { verb: 'Used skill', subject: a.name ?? 'skill' };
@@ -704,6 +709,58 @@ function SessionEventRow({ news, blockKey }) {
   );
 }
 
+// An update restart resumed an interrupted session: a quiet timeline row.
+function UpdateRestartRow({ block }) {
+  const [open, setOpen] = useDisclosure(block.key);
+  const { sessionId } = useContext(DisclosureContext) ?? {};
+  const restart = block.restart;
+  return (
+    <div className={`tl-item update-restart ${open ? 'open' : ''}`}>
+      <div className="tl-row">
+        <button type="button" className="tl-row-main" aria-expanded={open} onClick={() => setOpen(o => !o)}>
+          <Icon name="refresh" size={14} className="tl-clock" />
+          <span className="tl-verb">Updated</span>
+          <span className="tl-name">Iris {restart.version || 'new version'}</span>
+          <span className="tl-preview">Restarted and resumed the interrupted session</span>
+          <Caret open={open} />
+        </button>
+      </div>
+      {open && (
+        <div className="tl-body">
+          <Markdown text={restart.text} sessionId={sessionId} documentPath="" />
+        </div>
+      )}
+    </div>
+  );
+}
+
+// A cron schedule firing into this session: a quiet timeline row that expands to the task.
+function CronFireRow({ block }) {
+  const [open, setOpen] = useDisclosure(block.key);
+  const { sessionId } = useContext(DisclosureContext) ?? {};
+  const cron = block.cron;
+  const preview = firstLine(cron.task);
+  return (
+    <div className={`tl-item cron-fire ${open ? 'open' : ''}`}>
+      <div className="tl-row">
+        <button type="button" className="tl-row-main" aria-expanded={open} onClick={() => setOpen(o => !o)}>
+          <Icon name="clock" size={14} className="tl-clock" />
+          <span className="tl-verb">Scheduled</span>
+          <span className="tl-name" title={cron.name}>{cron.name}</span>
+          {preview && <FadeText className="tl-preview" title={preview}>{preview}</FadeText>}
+          <Caret open={open} />
+        </button>
+      </div>
+      {open && (
+        <div className="tl-body">
+          {cron.schedule && <div className="tl-subhead">{cron.schedule}{cron.firedAt ? ` · fired ${cron.firedAt}` : ''}</div>}
+          <Markdown text={cron.task} sessionId={sessionId} documentPath="" />
+        </div>
+      )}
+    </div>
+  );
+}
+
 // News of a background task or child session event.
 function NewsRow({ news, blockKey }) {
   if (news.kind === 'session_event') return <SessionEventRow news={news} blockKey={blockKey} />;
@@ -969,6 +1026,8 @@ export function Transcript({ session, transcript, readOnly = false, onOpenFile }
         <VirtualHistory items={blocks} scroller={scroller} onMeasure={retainPosition} renderItem={block => {
           switch (block.kind) {
             case 'user': return <UserMessage key={block.key} block={block} sessionId={session?.id} editable={!readOnly && !!session && !transcript.running && !block.steer && !block.text.startsWith('/')} />;
+            case 'cron_fire': return <CronFireRow key={block.key} block={block} />;
+            case 'update_restart': return <UpdateRestartRow key={block.key} block={block} />;
             case 'goal': return <GoalMarker key={block.key} block={block} />;
             case 'shell': return <ShellBlock key={block.key} block={block} />;
             case 'text': return <Markdown key={block.key} text={block.text} streaming={block.streaming} sessionId={session?.id} documentPath="" />;

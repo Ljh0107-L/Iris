@@ -248,6 +248,48 @@ async fn dispatch(
         }
         "sessions.create" => create(hub, params).await?,
         "sessions.spawn" => spawn(hub, params).await?,
+        "cron.list" => hub.crons.list_json(text(params, "id")?),
+        "cron.toggle" => {
+            let cron_id = text(params, "cron_id")?;
+            let enabled = params["enabled"].as_bool().unwrap_or(true);
+            let job = hub
+                .crons
+                .set_enabled(cron_id, enabled)
+                .ok_or_else(|| format!("there is no schedule with id `{cron_id}`"))?;
+            hub.broadcast_crons(&job.session_id);
+            json!(job.view())
+        }
+        "cron.delete" => {
+            let cron_id = text(params, "cron_id")?;
+            let job = hub
+                .crons
+                .remove(cron_id)
+                .ok_or_else(|| format!("there is no schedule with id `{cron_id}`"))?;
+            hub.broadcast_crons(&job.session_id);
+            Value::Null
+        }
+        "cron.run" => {
+            let cron_id = text(params, "cron_id")?;
+            let job = hub
+                .crons
+                .get(cron_id)
+                .ok_or_else(|| format!("there is no schedule with id `{cron_id}`"))?;
+            let hub = hub.clone();
+            tokio::spawn(async move { super::cron::fire_job(&hub, job).await });
+            Value::Null
+        }
+        "update.prepareRestart" => {
+            let version = params["version"].as_str().unwrap_or("").to_string();
+            // Only sessions with a turn actually running are interrupted and resumed.
+            let sessions: Vec<String> = super::host::lock(&hub.hosts)
+                .values()
+                .filter(|host| host.is_running())
+                .map(|host| host.id.clone())
+                .collect();
+            let marker = super::update_resume::write_marker(&hub.home, &version, sessions)?;
+            json!({"version": marker.to_version, "sessions": marker.sessions})
+        }
+        "update.resumeStatus" => hub.last_resume_json(),
         // The user's answer to a question.
         "session.reply" => {
             let reply: Reply = serde_json::from_value(params["reply"].clone())
@@ -479,6 +521,8 @@ async fn delete(hub: &Arc<Hub>, id: &str) -> Result<(), String> {
     } else {
         order
     };
+    // Cron schedules owned by any removed session go with the tree.
+    hub.crons.remove_for_sessions(&targets);
     let mut removed_root = None;
     for target_id in targets {
         let info = delete_one(hub, &target_id).await?;

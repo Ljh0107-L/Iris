@@ -45,7 +45,16 @@ Iris 将委派任务统一为一等持久化的 **Session** 从属树（没有�
 - 侧栏列表只列根 Session，带子树节点计数和聚合运行/失败状态点；点击 Map 中的任意节点可直接进入该 Session 对话，顶栏显示 `Root › Parent › Current` 面包屑，并提供 **Edit**（修改标题与简介）和 **Map** 返回画布。
 - 支持多层嵌套（最多 4 层，单树并发最多 12 个运行中子会话）以及同树跨 Provider / 跨模型派生；Agent 可通过 `spawn_session`、`send_session`、`stop_session`、`list_sessions` 主动管理整棵树。
 - 悬停 Map 节点可手动 **+ Spawn**、**Fork**、**Edit**、**Stop** 或 **Remove**（级联移除整棵子树）；在对话中也可随时直接介入子 Session 发消息。所有手动操作与人工介入都会自动同步给直接父 Session（人工插话先发被动状态，待子 Session 本轮结束后合并回复一次性唤醒父 Session）。
+- Agent 派生会话后也可以用 `update_session_meta` 把自己或子 Session 的标题/简介改成卡片上一眼能看全的极简长度（运行中改名不打断任务）；你在顶栏 **Edit** 或 Map 节点的 **Edit** 里同样可以随时改。
 - 对话里的派生与汇报以无框单行折叠时间线展示（`Spawned` / `From` + `Open ↗`），点开可查看完整消息内容。
+
+## 定时任务（Cron）
+
+直接对 Iris 说“每 4 小时调用通知 CLI 发一条消息”“每个工作日 9 点汇总日志”即可：Agent 会用 `cron_create` 给**当前 Session** 建一个定时唤醒，到点后这个 Session 自动开新一轮执行任务（可以调用任何 CLI 或工具），你在对话里会看到一条 *Scheduled* 折叠时间线，展开是当时交给它的任务。
+
+- 调度支持标准 5 位本地 cron（如 `0 */4 * * *` 每 4 小时、`30 9 * * 1-5` 工作日 9:30）和简单间隔（`30s`、`30m`、`4h`、`1d`）。
+- 打开右侧对话详情面板，底部的 **Schedules** 卡片列出本 Session 的定时任务、下次运行时间和运行次数，可以暂停/恢复、*Run now* 或删除；也可以直接让 Agent 用 `cron_list` / `cron_delete` 管理。
+- 任务保存在数据目录的 `crons.json`，重启 Iris 不丢。本机 ⌘Q 退出后调度随 `irisd` 一起停止；SSH 主机上的 Session 由远端 `irisd` 调度，关掉本机 Iris 后仍会在主机上按时运行。
 
 ## 权限
 
@@ -114,6 +123,8 @@ Settings → **Usage**：总量、今天、请求数、缓存命中率，最近 
 ## 更新
 
 Iris 打开 15 秒后查一次有没有新版本，之后每 6 小时一次；有就在后台下载，右下角会出现带百分比的进度条，下好后提示 *Restart to Update*。也可以在菜单 Iris → *Check for Updates…* 手动查。
+
+点 *Restart to Update* 后，Iris 会先记录当时正在运行的 Session；新版本启动后，这些 Session 会自动收到一条“已更新到新版本并重启、上一轮被中断”的提示，Agent 会读取持久化对话并从中断处继续（对话里显示为 *Updated* 折叠时间线），启动后还会弹一个可打开首个续跑 Session 的提示。普通的 ⌘Q 退出不会触发自动续跑。
 
 重启更新和 ⌘Q 一样，会停掉这台 Mac 上正在跑的对话和命令；有的话会先问一次。SSH 主机上的对话继续运行。Iris 要在一个你能写入的文件夹里（比如“应用程序”）才能替换自己。
 

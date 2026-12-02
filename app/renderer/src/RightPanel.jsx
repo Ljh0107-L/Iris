@@ -5,6 +5,7 @@ import { useStore } from './store.js';
 import { formatTokens } from './transcript.js';
 import { requestsOf, share, speedSummary, waitLabel } from './metrics.js';
 import { BackgroundTasks } from './TasksUI.jsx';
+import { CronSchedules } from './CronsPanel.jsx';
 
 function Card({ title, children, aside }) {
   const [open, setOpen] = useState(true);
@@ -71,6 +72,7 @@ export function RightPanel({ session }) {
       {context && <div className={`context-bar ${context.percent > 100 ? 'over' : context.percent >= 80 ? 'high' : ''}`} role="meter" aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent} aria-label="Context window used"><span style={{ width: `${Math.max(1, percent)}%` }} /></div>}
       {timed && <Card title="TPS"><Speed entries={transcript.entries} spent={transcript.spent} /></Card>}
       <BackgroundTasks key={session.id} session={session} />
+      <CronSchedules key={`cron-${session.id}`} session={session} />
     </aside>
   );
 }

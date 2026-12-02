@@ -23,6 +23,7 @@ use crate::tools::subagent::{
 };
 use crate::tools::{self, NOT_FOR_SUBAGENTS, Toolset};
 
+use super::cron::CronStore;
 use super::host::{Host, lock};
 use super::info::{self, Info};
 use super::remote::Remotes;
@@ -93,6 +94,10 @@ pub struct Hub {
     /// Model services given by an app connected from another computer. Kept
     /// in memory only: their keys never touch this disk.
     pub pushed: Mutex<Option<Pushed>>,
+    /// Persistent Agent-created cron schedules.
+    pub crons: Arc<CronStore>,
+    /// The update-resume marker consumed by this daemon at startup (for the UI toast).
+    last_resume: Mutex<Option<super::update_resume::ResumeMarker>>,
     /// The checksum of the program this daemon started from.
     pub build: String,
     /// Cancelled when the daemon should exit.
@@ -101,6 +106,7 @@ pub struct Hub {
 
 impl Hub {
     pub fn new(home: Home) -> Arc<Hub> {
+        let crons = CronStore::load(&home);
         Arc::new(Hub {
             secrets: secrets::open(home.root()),
             terminals: terminal::Terminals::default(),
@@ -109,6 +115,8 @@ impl Hub {
             hosts: Mutex::default(),
             remotes: Remotes::default(),
             pushed: Mutex::default(),
+            crons,
+            last_resume: Mutex::default(),
             build: std::env::current_exe()
                 .and_then(std::fs::read)
                 .map(|bytes| super::remote::checksum(&bytes))
@@ -655,6 +663,47 @@ impl Hub {
         Ok(format!("Stopped child session {id}."))
     }
 
+    /// Updates a session's title/description from an Agent tool call. The caller
+    /// may rename itself or any strict descendant; running sessions are not
+    /// interrupted.
+    pub async fn update_session_meta(
+        self: &Arc<Self>,
+        caller_id: &str,
+        id: &str,
+        title: Option<String>,
+        description: Option<String>,
+    ) -> Result<String, String> {
+        let infos = self.all_infos();
+        if !infos.contains_key(id) {
+            return Err(format!("there is no session with id `{id}`"));
+        }
+        if id != caller_id && !Self::is_descendant(&infos, caller_id, id) {
+            return Err(format!(
+                "session `{id}` is not this session or a descendant of it"
+            ));
+        }
+        let host = self.host(id)?;
+        let updated = host
+            .update_info(|info| {
+                if let Some(title) = &title {
+                    info.title = title.chars().take(120).collect();
+                    info.renamed = true;
+                }
+                if let Some(description) = &description {
+                    info.description = description.chars().take(240).collect();
+                }
+            })
+            .map(|_| host.info())?;
+        Ok(format!(
+            "Updated session `{id}`: title \"{}\"{}",
+            updated.title,
+            description
+                .as_ref()
+                .map(|d| format!(", description \"{}\"", d))
+                .unwrap_or_default()
+        ))
+    }
+
     /// Human-readable tree listing for `list_sessions`.
     pub fn describe_tree(&self, session_id: &str) -> String {
         let infos = self.all_infos();
@@ -724,6 +773,23 @@ impl Hub {
     pub fn sessions_changed(&self) {
         // Listing takes the hosts lock, so it must not already be held.
         self.broadcast(&json!({"event": "sessions", "data": self.session_list()}));
+    }
+
+    /// Remembers the update-resume marker this daemon consumed at startup.
+    pub fn set_last_resume(&self, marker: super::update_resume::ResumeMarker) {
+        *lock(&self.last_resume) = Some(marker);
+    }
+
+    /// The resume summary for the interface's post-update toast.
+    pub fn last_resume_json(&self) -> Value {
+        match lock(&self.last_resume).clone() {
+            Some(marker) => json!({
+                "version": marker.to_version,
+                "from_version": marker.from_version,
+                "sessions": marker.sessions,
+            }),
+            None => json!({"version": null, "sessions": []}),
+        }
     }
 
     pub fn config(&self) -> Result<Config, String> {
@@ -865,6 +931,22 @@ impl SessionTree for HubTree {
 
     fn list(&self, session_id: &str) -> String {
         self.0.describe_tree(session_id)
+    }
+
+    fn update_meta(
+        &self,
+        caller_id: &str,
+        id: &str,
+        title: Option<String>,
+        description: Option<String>,
+    ) -> BoxFuture<'_, Result<String, String>> {
+        let hub = self.0.clone();
+        let caller_id = caller_id.to_string();
+        let id = id.to_string();
+        Box::pin(async move {
+            hub.update_session_meta(&caller_id, &id, title, description)
+                .await
+        })
     }
 }
 

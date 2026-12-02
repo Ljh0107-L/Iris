@@ -286,6 +286,38 @@ fn common() -> Vec<ToolSpec> {
             &[],
         ),
         spec(
+            "update_session_meta",
+            "Rename a session and/or set its one-line description. With no `id` it updates THIS session; with an `id` it updates that session, which must be this session or a descendant in your tree. Safe to call on a session that is currently running: it only changes the title/description shown in the sidebar and Map and never interrupts the turn. Keep titles short (a few words, readable on a Map card) and put scope/goal in the description. Use it when a spawned session's work becomes clear, including the running children you delegated.",
+            json!({
+                "id": {"type": "string", "description": "Session id to update; omit for the current session."},
+                "title": {"type": "string", "description": "New short title (at most 120 characters)."},
+                "description": {"type": "string", "description": "One-line summary of the session's purpose (at most 240 characters)."},
+            }),
+            &[],
+        ),
+        spec(
+            "cron_create",
+            "Create a scheduled wake-up for THIS session (a self-scheduled cron). At each fire the session receives the prompt as a new turn and carries out the task (you may call any CLI or tool, e.g. send a status webhook every 4 hours). The schedule persists in the daemon and fires while Iris's daemon runs (on SSH hosts it keeps running there). `schedule` is a 5-field local cron expression (`minute hour day-of-month month day-of-week`, e.g. `0 */4 * * *` for every 4 hours, `30 9 * * 1-5` for weekdays 9:30) or an interval (`30s`, `30m`, `4h`, `1d`; a leading `every ` is accepted). Returns the schedule id and next local run time.",
+            json!({
+                "name": {"type": "string", "description": "Short label for the schedule, in the user's language (e.g. \"Morning status report\")."},
+                "schedule": {"type": "string", "description": "5-field cron expression or interval such as `0 */4 * * *`, `30m`, `4h`, `1d`."},
+                "prompt": {"type": "string", "description": "The self-contained task to run at every fire: objective, commands/CLIs to call, and what to do with the result."},
+            }),
+            &["name", "schedule", "prompt"],
+        ),
+        spec(
+            "cron_list",
+            "List this session's scheduled wake-ups (ids, name, schedule, next run, run count and last status).",
+            json!({}),
+            &[],
+        ),
+        spec(
+            "cron_delete",
+            "Delete one of this session's scheduled wake-ups by its id from cron_list.",
+            json!({"id": {"type": "string", "description": "The schedule id."}}),
+            &["id"],
+        ),
+        spec(
             "skill",
             "Load the instructions of one of the skills listed in the system prompt.",
             json!({"name": {"type": "string"}}),

@@ -80,6 +80,15 @@ pub trait SessionTree: Send + Sync {
     ) -> BoxFuture<'_, Result<String, String>>;
     fn stop(&self, parent_id: &str, id: &str) -> BoxFuture<'_, Result<String, String>>;
     fn list(&self, session_id: &str) -> String;
+    /// Updates a session's title and/or description. `caller_id` is the session
+    /// making the call; `id` may be the caller itself or a descendant.
+    fn update_meta(
+        &self,
+        caller_id: &str,
+        id: &str,
+        title: Option<String>,
+        description: Option<String>,
+    ) -> BoxFuture<'_, Result<String, String>>;
 }
 
 /// What a standalone child session inherits from its parent.
@@ -370,6 +379,40 @@ pub fn list(context: &CallContext) -> String {
         return tree.list(session_id);
     }
     toolbox.tasks.describe()
+}
+
+/// `update_session_meta`: rename or describe the current session or a descendant.
+pub async fn update_meta(arguments: &Value, context: &CallContext) -> Result<String, String> {
+    let toolbox = &context.toolbox;
+    let caller_id = toolbox
+        .parent
+        .as_ref()
+        .map(|p| p.session_id.clone())
+        .ok_or("this session cannot update session metadata")?;
+    let target_id = arguments["id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| caller_id.clone());
+    let title = arguments["title"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(120).collect::<String>());
+    let description = arguments["description"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(240).collect::<String>());
+    if title.is_none() && description.is_none() {
+        return Err("provide `title` and/or `description` to update".into());
+    }
+    let Some(tree) = toolbox.session_tree() else {
+        return Err("session metadata is managed by the Iris daemon".into());
+    };
+    tree.update_meta(&caller_id, &target_id, title, description)
+        .await
 }
 
 fn passed_on(tasks: &Tasks, id: &str, event: Event) -> Event {

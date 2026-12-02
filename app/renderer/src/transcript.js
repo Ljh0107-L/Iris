@@ -113,9 +113,38 @@ const COMMAND = /^<command>(.*)<\/command>\n[\s\S]*$/;
 
 // Messages carry attached files as a trailing list of paths.
 const ATTACHED = /(?:^|\n\n)Attached files:\n((?:- .+(?:\n|$))+)$/;
+
+// A cron fire injected by src/daemon/cron.rs: a structured block the timeline renders.
+const CRON_EVENT = /^<cron_event\s+([^>]*)>\n([\s\S]*?)\n<\/cron_event>$/;
+export function parseCronEvent(text) {
+  const match = CRON_EVENT.exec(text);
+  if (!match) return null;
+  const attrs = {};
+  for (const attr of match[1].matchAll(/(\w+)="([^"]*)"/g)) attrs[attr[1]] = attr[2];
+  const task = /<task>\n([\s\S]*?)\n<\/task>/.exec(match[2])?.[1] ?? match[2];
+  return { id: attrs.id ?? '', name: attrs.name ?? 'Scheduled task', schedule: attrs.schedule ?? '', firedAt: attrs.fired_at ?? '', task: task.trim() };
+}
+
+// An update-restart resume prompt injected by src/daemon/update_resume.rs.
+const UPDATE_RESTART = /^<update_restart\s+version="([^"]*)">\n([\s\S]*?)\n<\/update_restart>$/;
+function parseUpdateRestart(text) {
+  const match = UPDATE_RESTART.exec(text);
+  return match ? { version: match[1], text: match[2].trim() } : null;
+}
+
 function userBlock(id, at, entry) {
   let text = COMMAND.exec(entry.text)?.[1] ?? entry.text;
   let files = [];
+  // An update restart resumes an interrupted session: its own quiet timeline row.
+  const restart = parseUpdateRestart(text);
+  if (restart) {
+    return { kind: 'update_restart', key: `update:${id}`, restart, entryId: id, at };
+  }
+  // A cron fire is a scheduled wake-up, shown as its own quiet timeline row.
+  const cron = parseCronEvent(text);
+  if (cron) {
+    return { kind: 'cron_fire', key: `cron:${id}`, cron, entryId: id, at };
+  }
   // A fork's first message is its task in a wrapper meant for the model.
   const forked = /^\[You are now a fork[\s\S]*?<task>\n([\s\S]*)\n<\/task>$/.exec(text);
   if (forked) text = forked[1];
@@ -298,6 +327,8 @@ const callText = (call, tools) => [call.name, ...Object.values(call.arguments ??
 export function blockSearchText(block, tools = {}) {
   switch (block.kind) {
     case 'user': return [block.text, ...(block.files ?? [])].join('\n');
+    case 'cron_fire': return `${block.cron.name} ${block.cron.schedule}\n${block.cron.task}`;
+    case 'update_restart': return `Iris updated to ${block.restart.version}\n${block.restart.text}`;
     case 'text': case 'thinking': case 'notice': case 'error': return block.text ?? '';
     case 'news': return [newsLabel(block.news), block.news.title, block.news.userMessage, block.news.message, block.news.summary].filter(Boolean).join('\n');
     case 'goal': return block.objective ?? '';

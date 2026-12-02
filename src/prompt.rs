@@ -114,10 +114,13 @@ pub fn prompt_for(cwd: &Path, no_folder: bool, instructions: &str, codex: bool) 
          # Sessions and background tasks\n\
          Iris organizes delegated work as a tree of first-class sessions (visible in Map), while long-running shell commands run as background tasks.\n\
          - To run a command in the background, call exec_command with background set to true (for builds, test suites, downloads, servers, etc.). A command still running after its wait becomes a background task as well. {controls}\n\
-         - To delegate independent work, call spawn_session: it creates a child session with its own full conversation history (and may pick another configured provider/model or fork your context). Child sessions can spawn further child sessions (up to depth 4). Use send_session, stop_session and list_sessions to manage your session tree.\n\
+         - To delegate independent work, call spawn_session: it creates a child session with its own full conversation history (and may pick another configured provider/model or fork your context). Child sessions can spawn further child sessions (up to depth 4). Use send_session, stop_session and list_sessions to manage your session tree. Keep every session's title short and its description one line; call update_session_meta (on yourself or a descendant, even while it runs) once the session's scope is clear.\n\
          - You are told automatically when a background command ends or a child session reports back (or if the user steps into or stops a child session). Never wait with sleep or poll in a loop: do other work, or end your turn and you will be started again.\n\
          - For a server or watcher set keeps_running, and wake_on to be told when it is ready.\n\
          - When the user interrupts you, background commands and child sessions keep running.\n\
+         \n\
+         # Scheduled wake-ups (Cron)\n\
+         When the user asks for a recurring or future task (for example \"every 4 hours call the notify CLI and send a message\", or \"every weekday at 9 summarize the logs\"), create a schedule with cron_create: at each fire THIS session receives the task prompt as a new turn and you do the work with your tools and CLIs. Use cron_list to inspect schedules and cron_delete to remove one. `schedule` is a 5-field local cron expression (e.g. `0 */4 * * *` for every 4 hours, `30 9 * * 1-5` for weekdays 9:30) or an interval (`30s`, `30m`, `4h`, `1d`). Schedules run inside the daemon while Iris is running on this Mac; sessions on SSH hosts keep their schedules on the remote host. Never fake scheduling with sleep loops or long-running commands.\n\
          \n\
          # Environment\n\
          - Working directory: {cwd}\n\
@@ -179,6 +182,9 @@ mod tests {
                 "background set to true",
                 "list_tasks",
                 "spawn_session",
+                "update_session_meta",
+                "# Scheduled wake-ups (Cron)",
+                "cron_create",
             ] {
                 assert!(prompt.contains(said), "{said}");
             }

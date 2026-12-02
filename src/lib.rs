@@ -5,6 +5,7 @@ pub mod ask;
 pub mod compact;
 pub mod config;
 pub mod control;
+pub mod cron;
 pub mod daemon;
 pub mod event;
 pub mod goal;

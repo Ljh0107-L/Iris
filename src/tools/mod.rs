@@ -1,5 +1,6 @@
 //! The tools the model can call.
 
+pub mod cron;
 mod dialog;
 pub mod files;
 pub mod patch;
@@ -90,6 +91,8 @@ pub struct Toolbox {
     pub parent: Option<subagent::Parent>,
     /// Daemon-backed session tree operations (first-class persistent sessions).
     sessions: Mutex<Option<Arc<dyn subagent::SessionTree>>>,
+    /// Daemon-backed cron schedule operations (Agent self-wake-ups).
+    crons: Mutex<Option<Arc<dyn cron::CronService>>>,
     /// What runs in the background.
     pub tasks: Arc<Tasks>,
     /// The history and instructions of the request under way, which a fork
@@ -126,6 +129,7 @@ impl Toolbox {
             skills: Vec::new(),
             parent: None,
             sessions: Mutex::default(),
+            crons: Mutex::default(),
             tasks: Arc::default(),
             sent: Mutex::default(),
             model: Mutex::new((provider, None)),
@@ -142,6 +146,20 @@ impl Toolbox {
 
     pub fn session_tree(&self) -> Option<Arc<dyn subagent::SessionTree>> {
         self.sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    pub fn set_cron_service(&self, service: Arc<dyn cron::CronService>) {
+        *self
+            .crons
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(service);
+    }
+
+    pub fn cron_service(&self) -> Option<Arc<dyn cron::CronService>> {
+        self.crons
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
@@ -361,6 +379,10 @@ async fn dispatch(
         "send_session" => subagent::send(arguments, context).await.into(),
         "stop_session" => subagent::stop(arguments, context).await.into(),
         "list_sessions" => ToolOutput::ok(subagent::list(context)),
+        "update_session_meta" => subagent::update_meta(arguments, context).await.into(),
+        "cron_create" => cron::create(arguments, context).await.into(),
+        "cron_list" => ToolOutput::ok(cron::list(context)),
+        "cron_delete" => cron::delete(arguments, context).await.into(),
         "skill" => crate::skills::load(&toolbox.skills, required(arguments, "name")?).into(),
         name if name.starts_with("mcp__") => {
             tokio::select! {

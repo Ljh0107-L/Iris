@@ -2,6 +2,7 @@
 //! in JSON lines. See docs/ipc.md.
 
 mod commands;
+mod cron;
 mod discover;
 pub mod files;
 mod forward;
@@ -15,6 +16,7 @@ mod providers;
 mod remote;
 mod ssh;
 mod terminal;
+mod update_resume;
 mod workspace;
 
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -120,6 +122,8 @@ pub async fn serve(home: Home) -> io::Result<()> {
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
     let hub = Hub::new(home);
     remote::Remotes::restore(&hub);
+    cron::start_scheduler(hub.clone(), hub.shutdown.clone());
+    update_resume::spawn_resume(hub.clone());
     let next = AtomicU64::new(1);
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
