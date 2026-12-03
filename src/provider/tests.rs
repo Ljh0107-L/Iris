@@ -363,6 +363,44 @@ fn urls_take_a_base_with_or_without_the_version() {
 }
 
 #[test]
+fn url_of_appends_path_verbatim_without_injecting_version() {
+    let make = |protocol, base_url: &str| crate::config::Provider {
+        protocol,
+        base_url: base_url.into(),
+        exact_url: false,
+        model: "m".into(),
+        models: Vec::new(),
+        api_key_env: None,
+        api_key: None,
+        max_output_tokens: 1024,
+        context_window: 100_000,
+        headers: Default::default(),
+        extra_body: Default::default(),
+        toolset: None,
+    };
+    let bare_gemini = make(Protocol::Gemini, "https://gw.test/proxy/gemini-gw/google");
+    assert_eq!(
+        url_of(&bare_gemini, "models/m:streamGenerateContent?alt=sse"),
+        "https://gw.test/proxy/gemini-gw/google/models/m:streamGenerateContent?alt=sse"
+    );
+    let versioned_gemini = make(Protocol::Gemini, "https://gw.test/v1beta/");
+    assert_eq!(
+        url_of(&versioned_gemini, "models/m:streamGenerateContent?alt=sse"),
+        "https://gw.test/v1beta/models/m:streamGenerateContent?alt=sse"
+    );
+    let anthropic = make(Protocol::Anthropic, "https://gw.test/v1/");
+    assert_eq!(
+        url_of(&anthropic, "messages"),
+        "https://gw.test/v1/messages"
+    );
+    let bare_chat = make(Protocol::OpenaiChat, "https://gw.test/custom");
+    assert_eq!(
+        url_of(&bare_chat, "chat/completions"),
+        "https://gw.test/custom/chat/completions"
+    );
+}
+
+#[test]
 fn a_cut_reply_never_keeps_empty_or_blank_text() {
     let start = |i: u64, block: Value| json!({"type": "content_block_start", "index": i, "content_block": block});
     for written in ["", "\n\n"] {

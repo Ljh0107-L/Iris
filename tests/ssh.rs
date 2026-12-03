@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use iris::message::Protocol;
 use serde_json::{Value, json};
 use support::daemon::{Client, World};
-use support::script::{call, reply, text};
+use support::script::{Point, call, reply, text};
 
 /// A temporary SSH server and the data folder `irisd` uses behind it.
 struct Host {
@@ -488,6 +488,129 @@ async fn an_older_irisd_is_replaced_and_a_bad_host_is_reported() {
         .request("hosts.add", json!({"name": "-oProxyCommand=touch /tmp/x"}))
         .await;
     assert!(bad.is_err());
+    // A busy older remote irisd is also replaced on connect and its running
+    // session is automatically resumed with an `<update_restart>` prompt once
+    // `remote.configure` delivers credentials to the new daemon.
+    let busy_host = Host::start();
+    let busy_world = busy_host.world(Protocol::Anthropic).await;
+    let busy_bin = busy_host.path("remote-data/bin");
+    std::fs::create_dir_all(&busy_bin).unwrap();
+    std::fs::copy(env!("CARGO_BIN_EXE_irisd"), busy_bin.join("irisd")).unwrap();
+    let signed = Command::new("codesign")
+        .args(["-f", "-s", "-", "-i", "older.busy.irisd"])
+        .arg(busy_bin.join("irisd"))
+        .output()
+        .unwrap();
+    assert!(signed.status.success(), "{signed:?}");
+    let mut busy_old = Command::new(busy_bin.join("irisd"))
+        .arg("serve")
+        .env("IRIS_HOME", busy_host.data())
+        .env("HOME", busy_host.path("project"))
+        .stdin(Stdio::null())
+        .spawn()
+        .unwrap();
+    let busy_sock = busy_host.path("remote-data/run/irisd.sock");
+    for _ in 0..100 {
+        if busy_sock.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Talk directly to the older remote daemon to start a running turn paused mid-stream.
+    let mut direct = Client::connect(&busy_sock).await;
+    let base_url = format!("{}/v1", busy_world.server.url);
+    direct
+        .call(
+            "remote.configure",
+            json!({
+                "default": "fake",
+                "providers": {
+                    "fake": {
+                        "protocol": "anthropic",
+                        "base_url": base_url,
+                        "model": "fake-model",
+                        "max_output_tokens": 4000,
+                        "context_window": 100000
+                    }
+                },
+                "keys": {"fake": "test-key"},
+                "limits": {"retry_base_ms": 5}
+            }),
+        )
+        .await;
+    let raw_id = direct
+        .call(
+            "sessions.create",
+            json!({"cwd": busy_host.path("project").display().to_string()}),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    busy_world
+        .server
+        .push(reply(vec![text("Working before upgrade…")]).pause_at(Point::Text));
+    busy_world
+        .server
+        .push(reply(vec![text("Resumed on upgraded remote irisd.")]));
+    direct
+        .call(
+            "session.send",
+            json!({"id": raw_id, "text": "keep working"}),
+        )
+        .await;
+    busy_world.server.wait_paused(1).await;
+    drop(direct);
+
+    // Connect the newer local daemon: it deploys the new binary, writes
+    // update-resume.json on the host, shuts down the busy older daemon, starts
+    // the new one, configures it, and the new remote daemon resumes the session.
+    let mut busy_client = busy_world.client().await;
+    let busy_state = add(&mut busy_client, &busy_host, "auto").await;
+    assert_eq!(busy_state["message"], "");
+    let began = Instant::now();
+    while busy_old.try_wait().unwrap().is_none() {
+        assert!(
+            began.elapsed() < Duration::from_secs(12),
+            "the busy older daemon was not replaced"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    let prefixed_id = format!("testbox~{raw_id}");
+    let began = Instant::now();
+    loop {
+        if busy_world
+            .server
+            .bodies()
+            .iter()
+            .any(|b| b.to_string().contains("<update_restart"))
+        {
+            break;
+        }
+        assert!(
+            began.elapsed() < Duration::from_secs(20),
+            "upgraded remote daemon did not resume busy session; bodies={}",
+            busy_world.server.bodies().len()
+        );
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    let began = Instant::now();
+    loop {
+        let snap = busy_client
+            .call("session.open", json!({"id": prefixed_id}))
+            .await;
+        if snap
+            .to_string()
+            .contains("Resumed on upgraded remote irisd.")
+        {
+            break;
+        }
+        assert!(began.elapsed() < Duration::from_secs(20), "{snap}");
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    assert_eq!(busy_world.server.violations(), Vec::<String>::new());
 }
 
 /// A host added by hand, with its own port and key file, which the SSH

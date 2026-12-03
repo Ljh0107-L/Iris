@@ -30,7 +30,7 @@ pub fn request(
         })
         .collect();
     HttpRequest {
-        url: url_of(provider, "v1", "responses"),
+        url: url_of(provider, "responses"),
         headers,
         body: json!({
             "model": provider.model,

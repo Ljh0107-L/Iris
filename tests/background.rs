@@ -595,7 +595,7 @@ async fn cross_provider_spawn_and_model_list_in_prompt() {
     let world = World::new(Protocol::Anthropic).await;
     let mut client = world.client().await;
     // Add a second provider pointing to the same mock server with a distinct model id.
-    let url = world.server.url.clone();
+    let url = format!("{}/v1", world.server.url);
     client
         .call(
             "providers.save",

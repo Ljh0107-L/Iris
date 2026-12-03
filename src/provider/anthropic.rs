@@ -28,7 +28,7 @@ pub fn request(
         })
         .collect();
     HttpRequest {
-        url: url_of(provider, "v1", "messages"),
+        url: url_of(provider, "messages"),
         headers,
         body: json!({
             "model": provider.model,

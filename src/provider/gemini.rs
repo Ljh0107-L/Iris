@@ -60,7 +60,6 @@ pub fn request(
     HttpRequest {
         url: url_of(
             provider,
-            "v1beta",
             &format!("models/{model}:streamGenerateContent?alt=sse"),
         ),
         headers,

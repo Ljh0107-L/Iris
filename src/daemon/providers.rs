@@ -161,7 +161,7 @@ fn model_table(model: &Model) -> Table {
 }
 
 /// Adds or changes a provider. `api_key`, when given, goes to the Keychain.
-pub async fn save(hub: &Hub, params: &Value) -> Result<(), String> {
+pub fn save(hub: &Hub, params: &Value) -> Result<(), String> {
     let name = params["name"]
         .as_str()
         .unwrap_or_default()
@@ -173,13 +173,7 @@ pub async fn save(hub: &Hub, params: &Value) -> Result<(), String> {
     let previous = params["previous_name"].as_str().filter(|p| *p != name);
     let (protocol, typed) = address(params)?;
     let models = wanted_models(params)?;
-    let (key, headers) = key_for(hub, params);
-    let access = Access {
-        protocol,
-        key: key.as_deref(),
-        headers: &headers,
-    };
-    let (base_url, exact) = discover::resolve(&access, &typed).await;
+    let base_url = discover::base_of(protocol, &typed);
 
     let mut document = read(hub)?;
     let table = providers(&mut document)?;
@@ -197,18 +191,8 @@ pub async fn save(hub: &Hub, params: &Value) -> Result<(), String> {
             .cloned()
             .unwrap_or_default(),
     };
-    let kept_exact = entry
-        .get("exact_url")
-        .and_then(Item::as_bool)
-        .unwrap_or(false)
-        && entry.get("base_url").and_then(Item::as_str) == Some(base_url.as_str());
     entry["protocol"] = value(protocol.name());
     entry["base_url"] = value(base_url);
-    if exact || kept_exact {
-        entry["exact_url"] = value(true);
-    } else {
-        entry.remove("exact_url");
-    }
     // The model new conversations use stays if it is still listed.
     let current = entry
         .get("model")

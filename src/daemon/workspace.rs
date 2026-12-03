@@ -236,6 +236,7 @@ pub async fn call(hub: &Arc<Hub>, method: &str, params: &Value) -> Result<Value,
             let pushed: Pushed = serde_json::from_value(params.clone())
                 .map_err(|error| format!("invalid settings: {error}"))?;
             *lock(&hub.pushed) = Some(pushed);
+            hub.mark_configured();
             hub.settings_changed();
             // Conversations at work take the new address from the next request.
             let loaded: Vec<_> = lock(&hub.hosts).values().cloned().collect();

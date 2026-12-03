@@ -234,7 +234,8 @@ pub fn parse_interval(text: &str) -> Option<Duration> {
     if let Ok(secs) = text.parse::<u64>() {
         return (secs > 0).then_some(Duration::from_secs(secs));
     }
-    let (number, unit) = text.split_at(text.chars().count().saturating_sub(1));
+    let (last_idx, _) = text.char_indices().next_back()?;
+    let (number, unit) = text.split_at(last_idx);
     let value: u64 = number.parse().ok()?;
     if value == 0 {
         return None;
@@ -491,6 +492,10 @@ mod tests {
             "cron at 09:00"
         );
         assert_eq!(Schedule::parse("@hourly").unwrap().human(), "every hour");
+        // Non-ASCII inputs must return Err cleanly without panicking on UTF-8 boundaries.
+        for bad in ["", "每4h", "30分", "小时", "0h"] {
+            assert!(Schedule::parse(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

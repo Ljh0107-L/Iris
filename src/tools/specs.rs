@@ -296,6 +296,14 @@ fn common() -> Vec<ToolSpec> {
             &[],
         ),
         spec(
+            "delete_session",
+            "Stop and permanently delete a child or descendant session (and any descendants under it) from your session tree, removing its history and any cron schedules it owned. Cannot delete this session itself or sessions outside your tree. Use this to clean up finished or obsolete child sessions from the Map.",
+            json!({
+                "id": {"type": "string", "description": "Descendant session id to delete (from list_sessions or spawn_session)."},
+            }),
+            &["id"],
+        ),
+        spec(
             "cron_create",
             "Create a scheduled wake-up for THIS session (a self-scheduled cron). At each fire the session receives the prompt as a new turn and carries out the task (you may call any CLI or tool, e.g. send a status webhook every 4 hours). The schedule persists in the daemon and fires while Iris's daemon runs (on SSH hosts it keeps running there). `schedule` is a 5-field local cron expression (`minute hour day-of-month month day-of-week`, e.g. `0 */4 * * *` for every 4 hours, `30 9 * * 1-5` for weekdays 9:30) or an interval (`30s`, `30m`, `4h`, `1d`; a leading `every ` is accepted). Returns the schedule id and next local run time.",
             json!({

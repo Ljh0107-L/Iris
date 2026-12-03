@@ -98,6 +98,8 @@ pub struct Hub {
     pub crons: Arc<CronStore>,
     /// The update-resume marker consumed by this daemon at startup (for the UI toast).
     last_resume: Mutex<Option<super::update_resume::ResumeMarker>>,
+    /// Flips to true once `remote.configure` has delivered pushed settings.
+    configured: tokio::sync::watch::Sender<bool>,
     /// The checksum of the program this daemon started from.
     pub build: String,
     /// Cancelled when the daemon should exit.
@@ -107,6 +109,7 @@ pub struct Hub {
 impl Hub {
     pub fn new(home: Home) -> Arc<Hub> {
         let crons = CronStore::load(&home);
+        let (configured, _) = tokio::sync::watch::channel(false);
         Arc::new(Hub {
             secrets: secrets::open(home.root()),
             terminals: terminal::Terminals::default(),
@@ -117,12 +120,25 @@ impl Hub {
             pushed: Mutex::default(),
             crons,
             last_resume: Mutex::default(),
+            configured,
             build: std::env::current_exe()
                 .and_then(std::fs::read)
                 .map(|bytes| super::remote::checksum(&bytes))
                 .unwrap_or_default(),
             shutdown: CancellationToken::new(),
         })
+    }
+
+    /// Marks that `remote.configure` has delivered provider settings from the
+    /// connecting app.
+    pub fn mark_configured(&self) {
+        self.configured.send_replace(true);
+    }
+
+    /// Waits until `remote.configure` has run (immediately returns if it already did).
+    pub async fn wait_configured(&self) {
+        let mut rx = self.configured.subscribe();
+        let _ = rx.wait_for(|done| *done).await;
     }
 
     pub fn connect(&self, client: u64, out: UnboundedSender<String>) {
@@ -704,6 +720,136 @@ impl Hub {
         ))
     }
 
+    /// Stops and removes a single session's files without broadcasting.
+    async fn delete_one(self: &Arc<Self>, id: &str) -> Result<Info, String> {
+        let host = self.host(id)?;
+        let info = host.info();
+        host.suppress_next_idle();
+        host.shut_down();
+        self.terminals.close_session(id);
+        for _ in 0..200 {
+            if !host.control.is_running() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        host.unload().await?;
+        lock(&self.hosts).remove(id);
+        let sessions = self.home.sessions();
+        for file in [format!("{id}.jsonl"), format!("{id}.info.json")] {
+            match std::fs::remove_file(sessions.join(file)) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(error.to_string());
+                }
+                _ => {}
+            }
+        }
+        match std::fs::remove_dir_all(sessions.join(id)) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(error.to_string());
+            }
+            _ => {}
+        }
+        if info.no_folder
+            && info.parent_id.is_none()
+            && info.cwd.starts_with(
+                std::fs::canonicalize(self.home.workspaces())
+                    .unwrap_or_else(|_| self.home.workspaces()),
+            )
+        {
+            // Fails, and rightly, if anything is in it.
+            let _ = std::fs::remove_dir(&info.cwd);
+        }
+        Ok(info)
+    }
+
+    /// Stops a session and its entire descendant subtree and deletes their
+    /// records and cron schedules. When `by_user` is true and the deleted root
+    /// has a parent session, notifies that direct parent immediately.
+    pub async fn delete_tree(
+        self: &Arc<Self>,
+        id: &str,
+        by_user: bool,
+    ) -> Result<(Option<Info>, usize), String> {
+        let order = self.subtree_postorder(id);
+        let targets = if order.is_empty() {
+            vec![id.to_string()]
+        } else {
+            order
+        };
+        let count = targets.len();
+        self.crons.remove_for_sessions(&targets);
+        let mut removed_root = None;
+        for target_id in targets {
+            let info = self.delete_one(&target_id).await?;
+            if target_id == id {
+                removed_root = Some(info);
+            }
+        }
+        if by_user
+            && let Some(info) = &removed_root
+            && let Some(parent_id) = info.parent_id.as_deref()
+        {
+            let title = if info.title.is_empty() {
+                "Untitled"
+            } else {
+                &info.title
+            };
+            let summary = format!(
+                "The user deleted child session \"{title}\" ({}) from the session tree.",
+                info.id
+            );
+            let text = format_session_event(info, "removed", "user", &summary, None, None);
+            self.notify_parent(
+                parent_id,
+                TaskNotice {
+                    task: format!("session:{}", info.id),
+                    text,
+                    wake: true,
+                },
+            );
+        }
+        self.sessions_changed();
+        Ok((removed_root, count))
+    }
+
+    /// Deletes a strict descendant session on behalf of an Agent tool call.
+    pub async fn delete_descendant(
+        self: &Arc<Self>,
+        caller_id: &str,
+        id: &str,
+    ) -> Result<String, String> {
+        if id == caller_id {
+            return Err("cannot delete the current session itself".into());
+        }
+        let infos = self.all_infos();
+        if !infos.contains_key(id) {
+            return Err(format!("there is no session with id `{id}`"));
+        }
+        if !Self::is_descendant(&infos, caller_id, id) {
+            return Err(format!(
+                "session `{id}` is not a child or descendant of this session"
+            ));
+        }
+        if let Some(caller) = self.loaded(caller_id) {
+            caller.control.drop_notice(&format!("session:{id}"));
+        }
+        let (removed, count) = self.delete_tree(id, false).await?;
+        let title = removed
+            .as_ref()
+            .map(|info| info.title.as_str())
+            .filter(|t| !t.is_empty())
+            .unwrap_or("Untitled");
+        if count > 1 {
+            Ok(format!(
+                "Deleted session `{id}` (\"{title}\") and {} descendant(s).",
+                count - 1
+            ))
+        } else {
+            Ok(format!("Deleted session `{id}` (\"{title}\")."))
+        }
+    }
+
     /// Human-readable tree listing for `list_sessions`.
     pub fn describe_tree(&self, session_id: &str) -> String {
         let infos = self.all_infos();
@@ -947,6 +1093,13 @@ impl SessionTree for HubTree {
             hub.update_session_meta(&caller_id, &id, title, description)
                 .await
         })
+    }
+
+    fn delete(&self, caller_id: &str, id: &str) -> BoxFuture<'_, Result<String, String>> {
+        let hub = self.0.clone();
+        let caller_id = caller_id.to_string();
+        let id = id.to_string();
+        Box::pin(async move { hub.delete_descendant(&caller_id, &id).await })
     }
 }
 

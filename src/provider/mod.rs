@@ -157,14 +157,10 @@ pub fn has_substance(blocks: &[Block]) -> bool {
         .any(|block| !block.is_thinking() && !is_blank(block))
 }
 
-/// Where a request goes: `base` with the version segment added when it has
-/// none, unless the service is said to have none.
-pub(crate) fn url_of(provider: &Provider, version: &str, path: &str) -> String {
-    if provider.exact_url {
-        format!("{}/{path}", provider.base_url.trim_end_matches('/'))
-    } else {
-        endpoint(&provider.base_url, version, path)
-    }
+/// Where a request goes: `path` appended directly to `provider.base_url`.
+/// Any version segment (`/v1`, `/v1beta`, etc.) belongs in `base_url` itself.
+pub(crate) fn url_of(provider: &Provider, path: &str) -> String {
+    format!("{}/{path}", provider.base_url.trim_end_matches('/'))
 }
 
 /// `base` with the version segment added when it has none.

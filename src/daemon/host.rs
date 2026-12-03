@@ -136,6 +136,20 @@ impl Host {
                     && let Some(host) = host.upgrade()
                 {
                     host.schedule_wake();
+                } else if control.take_exhausted_alert()
+                    && let Some(host) = host.upgrade()
+                {
+                    let msg = format!(
+                        "Iris paused automatic wake-ups after {} turns within {}s to prevent a runaway loop. Send a message to continue.",
+                        crate::control::MAX_WAKES,
+                        crate::control::WAKE_WINDOW.as_secs()
+                    );
+                    let _ = events.send(Event::Notice { text: msg.clone() });
+                    host.hub.broadcast(&json!({
+                        "event": "attention",
+                        "session": host.id,
+                        "text": msg,
+                    }));
                 }
                 let (steers, followups) = control.pending();
                 if events.send(Event::Queue { steers, followups }).is_err() {
@@ -545,8 +559,33 @@ impl Host {
         let target = self
             .hub
             .target(&info.provider, &info.model, &info.thinking, &info.speed)?;
-        let session = Session::open(&self.hub.home, &self.id)
+        let mut session = Session::open(&self.hub.home, &self.id)
             .map_err(|e| format!("cannot resume this conversation: {e}"))?;
+        // Upgrade older sessions with any built-in tools introduced by newer
+        // Iris versions while leaving same-version sessions untouched.
+        let toolset = if session
+            .meta
+            .tools
+            .iter()
+            .any(|tool| tool.name == "write_stdin" || tool.name == "apply_patch")
+        {
+            crate::tools::Toolset::Codex
+        } else {
+            crate::tools::Toolset::Standard
+        };
+        let mut expected = crate::tools::specs_for(toolset);
+        if info.parent_id.is_some()
+            && !session
+                .meta
+                .tools
+                .iter()
+                .any(|tool| tool.name == "ask_user")
+        {
+            expected.retain(|tool| !crate::tools::NOT_FOR_SUBAGENTS.contains(&tool.name.as_str()));
+        }
+        if let Err(error) = session.sync_builtin_tools(&expected) {
+            eprintln!("irisd: cannot sync built-in tools for {}: {error}", self.id);
+        }
         let entries = session.stamped();
         let agent = Agent::new(
             session,

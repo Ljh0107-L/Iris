@@ -32,10 +32,30 @@ pub struct ResumeMarker {
     pub at_ms: u64,
     /// Session ids whose turns were running when the update was installed.
     pub sessions: Vec<String>,
+    /// True for SSH-host update restarts where the new daemon must wait for
+    /// `remote.configure` to push provider credentials before resuming turns.
+    #[serde(default)]
+    pub wait_for_configure: bool,
 }
 
 fn marker_path(home: &Home) -> std::path::PathBuf {
     home.root().join(MARKER_FILE)
+}
+
+/// Builds a `ResumeMarker` payload ready to persist locally or on an SSH host.
+pub fn build_marker(
+    from_version: &str,
+    to_version: &str,
+    sessions: Vec<String>,
+    wait_for_configure: bool,
+) -> ResumeMarker {
+    ResumeMarker {
+        from_version: from_version.trim().to_string(),
+        to_version: to_version.trim().to_string(),
+        at_ms: util::unix_millis(),
+        sessions,
+        wait_for_configure,
+    }
 }
 
 /// Writes the resume marker atomically.
@@ -43,13 +63,14 @@ pub fn write_marker(
     home: &Home,
     to_version: &str,
     sessions: Vec<String>,
+    wait_for_configure: bool,
 ) -> Result<ResumeMarker, String> {
-    let marker = ResumeMarker {
-        from_version: crate::daemon::VERSION.to_string(),
-        to_version: to_version.trim().to_string(),
-        at_ms: util::unix_millis(),
+    let marker = build_marker(
+        crate::daemon::VERSION,
+        to_version,
         sessions,
-    };
+        wait_for_configure,
+    );
     let bytes = serde_json::to_vec_pretty(&marker).map_err(|e| e.to_string())?;
     let path = marker_path(home);
     let draft = path.with_extension("json.tmp");
@@ -71,7 +92,7 @@ pub fn take_marker(home: &Home) -> Option<ResumeMarker> {
 pub fn resume_prompt(version: &str) -> String {
     format!(
         "<update_restart version=\"{version}\">\n\
-         [Iris was updated to version {version} and its daemon restarted. The previous turn in this session was interrupted by the restart.]\n\
+         [Iris was updated to version {version} and its daemon restarted. The previous turn in this session was interrupted by the restart. Your built-in tool declarations are up to date with version {version}.]\n\
          Review the persisted conversation and continue the user's task from where it stopped. Any tool call left pending was closed by the restart and its result recorded; check that result before retrying the call. Do not repeat completed work. Do not explain this restart to the user unless the continuation needs their attention.\n\
          </update_restart>"
     )
@@ -84,8 +105,16 @@ pub fn spawn_resume(hub: Arc<Hub>) {
     };
     hub.set_last_resume(marker.clone());
     tokio::spawn(async move {
-        // Let the new daemon's listeners and the connecting interface settle.
-        sleep(Duration::from_millis(1200)).await;
+        if marker.wait_for_configure {
+            // Remote daemons may rely on in-memory credentials pushed via
+            // `remote.configure`. Wait for that push (with a fallback timeout
+            // in case the host has its own config.toml and the client drops).
+            let _ = tokio::time::timeout(Duration::from_secs(15), hub.wait_configured()).await;
+            sleep(Duration::from_millis(300)).await;
+        } else {
+            // Let the new daemon's listeners and the connecting interface settle.
+            sleep(Duration::from_millis(1200)).await;
+        }
         for session_id in &marker.sessions {
             let host = match hub.loaded(session_id) {
                 Some(host) => host,
@@ -118,7 +147,7 @@ mod tests {
     fn marker_roundtrips_and_is_consumed_once() {
         let dir = tempfile::tempdir().unwrap();
         let home = Home::new(dir.path().to_path_buf());
-        let marker = write_marker(&home, "9.9.9", vec!["s1".into(), "s2".into()]).unwrap();
+        let marker = write_marker(&home, "9.9.9", vec!["s1".into(), "s2".into()], false).unwrap();
         assert_eq!(marker.to_version, "9.9.9");
         let taken = take_marker(&home).expect("marker present");
         assert_eq!(taken.sessions, vec!["s1", "s2"]);

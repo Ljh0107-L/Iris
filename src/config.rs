@@ -47,10 +47,11 @@ fn yes() -> bool {
 #[serde(deny_unknown_fields)]
 pub struct Provider {
     pub protocol: Protocol,
-    /// With or without the version segment, unless `exact_url` is set.
+    /// Full API prefix including any version segment (`/v1`, `/v1beta`, etc.).
+    /// Request paths are appended directly without inserting a version segment.
     pub base_url: String,
-    /// Add paths to `base_url` as it is, for a service that has no version
-    /// segment at all.
+    /// Legacy compatibility flag kept so older `config.toml` files still parse;
+    /// request URLs are always constructed directly from `base_url`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub exact_url: bool,
     /// The model new conversations use; the first of `models` if unset.

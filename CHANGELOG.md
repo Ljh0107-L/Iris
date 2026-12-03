@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.2.2
+
+Verbatim provider URLs, autonomous long-running session reliability, Cron fixes, upgraded tool declarations, and automatic remote daemon restarts:
+
+- **Verbatim provider `base_url` & compatible `GET /models`**: request URLs now append each protocol's endpoint path directly to `base_url` without injecting `/v1` or `/v1beta`, fixing custom gateways mounted at bare paths (such as Gemini proxies without `/v1beta`). Saving a model service keeps the typed base prefix (stripping only pasted request paths/queries) without mutating it via probe heuristics; `GET /models` discovery tries `{base_url}/models` first and falls back to versioned/unversioned forms; Anthropic's preset placeholder now shows `https://example.com/v1`. Existing configs with `exact_url` continue to parse cleanly.
+- **Sliding-window wake circuit breaker & preserved child reports**: replaced the 20-turn lifetime automatic wake cap (which could silently stall long-running autonomous session trees overnight) with a sliding 60-second window (20 wakes within 60s). Slow autonomous workflows run indefinitely without stalling; if a runaway loop trips the breaker, Iris immediately emits both a conversation notice and an attention alert instead of stalling silently. Unread waking `<session_event>` reports from a child session are merged rather than overwritten when a follow-up notice arrives for the same child.
+- **Cron fixes**: fixed a UTF-8 byte-boundary panic in `parse_interval` on non-ASCII inputs; forwarded `crons` live events and host-prefixed `session_id` fields across SSH remote hosts so the right-hand *Schedules* panel updates live for remote sessions; enforced per-session ownership in `cron_delete`; and queued cron fires (`queue = true`) so scheduled runs do not interrupt mid-tool steps when a session is busy.
+- **Automatic built-in tool upgrades for older sessions & `delete_session` tool**: opening an existing session created by an older Iris version now appends any newly added built-in tools (such as `update_session_meta`, `delete_session`, and `cron_*`) via an append-only `Tools` record while leaving same-version sessions untouched to preserve prompt caches. Added `delete_session` so an Agent can stop and cascade-delete obsolete descendant sessions (and their cron schedules) within its own tree, rejecting self or out-of-tree ids.
+- **Automatic SSH remote daemon update restart & resume**: when connecting to an SSH host whose running `irisd` differs from the newly deployed binary, Iris now replaces it immediately even while sessions are running — atomically writing a remote `update-resume.json` marker with `wait_for_configure: true`, shutting down the older daemon, launching the new one, pushing credentials via `remote.configure`, and then resuming every interrupted remote session with an `<update_restart>` prompt (with updated tool declarations) and a toast notification.
+
 ## 1.2.1
 
 Agent-owned scheduled tasks (Cron), automatic session resume after updates, and Agent-facing session renaming:

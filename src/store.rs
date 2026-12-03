@@ -55,6 +55,10 @@ enum Record {
     Instructions {
         text: String,
     },
+    /// Appended when a newer Iris version adds built-in tools to an existing session.
+    Tools {
+        tools: Vec<ToolSpec>,
+    },
     Usage {
         protocol: Protocol,
         model: String,
@@ -224,6 +228,11 @@ impl Replay {
                     }
                 }
                 Record::Instructions { text } => instructions = text,
+                Record::Tools { tools } => {
+                    if let Some(found) = meta.as_mut() {
+                        found.tools = tools;
+                    }
+                }
                 Record::Usage {
                     input,
                     cached,
@@ -715,6 +724,30 @@ impl Session {
         Ok(())
     }
 
+    /// Appends any built-in tools from `expected` that are missing from this
+    /// session's recorded tool declarations (for example after upgrading Iris).
+    ///
+    /// When every expected tool is already present, does nothing and writes no
+    /// record so prompt caches stay untouched across ordinary restarts.
+    pub fn sync_builtin_tools(&mut self, expected: &[ToolSpec]) -> io::Result<Vec<String>> {
+        if self.meta.tools.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut added = Vec::new();
+        for tool in expected {
+            if self.meta.tools.iter().all(|known| known.name != tool.name) {
+                added.push(tool.name.clone());
+                self.meta.tools.push(tool.clone());
+            }
+        }
+        if !added.is_empty() {
+            self.write(&Record::Tools {
+                tools: self.meta.tools.clone(),
+            })?;
+        }
+        Ok(added)
+    }
+
     pub fn record_usage(
         &mut self,
         protocol: Protocol,
@@ -800,4 +833,83 @@ impl Session {
 
 fn record_path(home: &Home, id: &str) -> PathBuf {
     home.sessions().join(format!("{id}.jsonl"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn dummy_tool(name: &str) -> ToolSpec {
+        ToolSpec {
+            name: name.into(),
+            description: format!("tool {name}"),
+            parameters: json!({"type": "object"}),
+        }
+    }
+
+    #[test]
+    fn sync_builtin_tools_appends_missing_tools_and_is_noop_when_current() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::new(dir.path().to_path_buf());
+        let project = dir.path().join("project");
+        fs::create_dir(&project).unwrap();
+
+        let initial = vec![dummy_tool("read_file"), dummy_tool("spawn_session")];
+        let mut session = Session::create(
+            &home,
+            NewSession {
+                cwd: Some(project),
+                tools: initial.clone(),
+            },
+        )
+        .unwrap();
+        let id = session.id().to_string();
+
+        // Same version: no-op, file size does not grow.
+        let size_before = fs::metadata(record_path(&home, &id)).unwrap().len();
+        assert!(session.sync_builtin_tools(&initial).unwrap().is_empty());
+        assert_eq!(
+            fs::metadata(record_path(&home, &id)).unwrap().len(),
+            size_before
+        );
+
+        // Newer version adds tools: appended in order, persisted, and inherited by reopen/fork.
+        let upgraded = vec![
+            dummy_tool("read_file"),
+            dummy_tool("spawn_session"),
+            dummy_tool("update_session_meta"),
+            dummy_tool("delete_session"),
+            dummy_tool("cron_create"),
+        ];
+        let added = session.sync_builtin_tools(&upgraded).unwrap();
+        assert_eq!(
+            added,
+            vec!["update_session_meta", "delete_session", "cron_create"]
+        );
+        drop(session);
+
+        let reopened = Session::open(&home, &id).unwrap();
+        let names: Vec<&str> = reopened
+            .meta
+            .tools
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "read_file",
+                "spawn_session",
+                "update_session_meta",
+                "delete_session",
+                "cron_create",
+            ]
+        );
+        drop(reopened);
+
+        let forked_id = Session::fork(&home, &id, None).unwrap();
+        let forked = Session::open(&home, &forked_id).unwrap();
+        assert!(forked.meta.tools.iter().any(|t| t.name == "delete_session"));
+    }
 }

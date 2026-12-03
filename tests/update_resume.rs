@@ -108,3 +108,79 @@ async fn update_marker_resumes_the_interrupted_session_after_daemon_restart() {
 
     assert_eq!(world.server.violations(), Vec::<String>::new());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn remote_update_marker_waits_for_configure_before_resuming() {
+    let mut world = World::new(Protocol::Anthropic).await;
+    let mut client = world.client().await;
+    let info = client
+        .call("sessions.create", json!({"cwd": world.project()}))
+        .await;
+    let id = info["id"].as_str().unwrap().to_string();
+    drop(client);
+    world.stop().await;
+
+    // Remove the on-disk config.toml so the daemon can only reach the provider
+    // after `remote.configure` pushes credentials into memory (like an SSH host).
+    std::fs::remove_file(world.path("data/config.toml")).unwrap();
+
+    // Write a remote-style update-resume marker with `wait_for_configure: true`.
+    let marker = json!({
+        "from_version": "1.2.1",
+        "to_version": "9.9.9",
+        "at_ms": 1,
+        "sessions": [id],
+        "wait_for_configure": true,
+    });
+    std::fs::write(
+        world.path("data/update-resume.json"),
+        serde_json::to_vec_pretty(&marker).unwrap(),
+    )
+    .unwrap();
+
+    world
+        .server
+        .push(reply(vec![text("Resumed after remote configure.")]));
+    world.start().await;
+    let mut client = world.client().await;
+
+    // Without remote.configure yet, no request has fired (even past the local 1.2s delay).
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(world.server.requests().len(), 0);
+
+    // Push credentials via remote.configure; the waiting resume task now fires.
+    let base_url = format!("{}/v1", world.server.url);
+    client
+        .call(
+            "remote.configure",
+            json!({
+                "default": "fake",
+                "providers": {
+                    "fake": {
+                        "protocol": "anthropic",
+                        "base_url": base_url,
+                        "model": "fake-model",
+                        "max_output_tokens": 4000,
+                        "context_window": 100000
+                    }
+                },
+                "keys": {"fake": "test-key"},
+                "limits": {"retry_base_ms": 5}
+            }),
+        )
+        .await;
+
+    let mut resumed = false;
+    for _ in 0..100 {
+        if world.server.bodies().iter().any(|b| {
+            let s = b.to_string();
+            s.contains("<update_restart") && s.contains("9.9.9")
+        }) {
+            resumed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(resumed, "remote resume did not run after remote.configure");
+    assert_eq!(world.server.violations(), Vec::<String>::new());
+}

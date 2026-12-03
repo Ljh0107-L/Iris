@@ -11,7 +11,7 @@ const SPEED_HINT = 'Offers it in the model menu. The service must sell it for th
 const PROTOCOLS = [
   { id: 'openai-chat', label: 'OpenAI Chat Completions compatible', baseUrl: 'https://example.com/v1' },
   { id: 'openai-responses', label: 'OpenAI Responses compatible', baseUrl: 'https://example.com/v1' },
-  { id: 'anthropic', label: 'Anthropic Messages compatible', baseUrl: 'https://example.com' },
+  { id: 'anthropic', label: 'Anthropic Messages compatible', baseUrl: 'https://example.com/v1' },
   { id: 'gemini', label: 'Google Gemini API compatible', baseUrl: 'https://example.com/v1beta', key: 'AIza…' },
 ];
 const isLocal = url => /^https?:\/\/(localhost|127\.|\[::1\])/i.test(url.trim());

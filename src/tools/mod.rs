@@ -380,6 +380,7 @@ async fn dispatch(
         "stop_session" => subagent::stop(arguments, context).await.into(),
         "list_sessions" => ToolOutput::ok(subagent::list(context)),
         "update_session_meta" => subagent::update_meta(arguments, context).await.into(),
+        "delete_session" => subagent::delete(arguments, context).await.into(),
         "cron_create" => cron::create(arguments, context).await.into(),
         "cron_list" => ToolOutput::ok(cron::list(context)),
         "cron_delete" => cron::delete(arguments, context).await.into(),

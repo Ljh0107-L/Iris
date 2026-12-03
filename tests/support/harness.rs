@@ -19,12 +19,18 @@ use tokio::task::JoinHandle;
 use super::server::FakeServer;
 
 pub fn provider(protocol: Protocol, base_url: &str) -> Provider {
+    let version = if protocol == Protocol::Gemini {
+        "v1beta"
+    } else {
+        "v1"
+    };
+    let versioned = format!("{}/{version}", base_url.trim_end_matches('/'));
     Provider {
         toolset: None,
         exact_url: false,
         models: Vec::new(),
         protocol,
-        base_url: base_url.into(),
+        base_url: versioned,
         model: "fake-model".into(),
         api_key_env: None,
         api_key: Some("test-key".into()),

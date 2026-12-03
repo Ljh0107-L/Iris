@@ -175,6 +175,12 @@ fn rename_term(host: &str, value: &mut Value) {
     }
 }
 
+fn rename_cron(host: &str, value: &mut Value) {
+    if let Some(session_id) = value["session_id"].as_str() {
+        value["session_id"] = json!(prefixed(host, session_id));
+    }
+}
+
 /// Renames whatever in a result names a conversation or a terminal.
 fn rename_result(host: &str, method: &str, result: &mut Value) {
     match method {
@@ -187,6 +193,12 @@ fn rename_result(host: &str, method: &str, result: &mut Value) {
             .into_iter()
             .flatten()
             .for_each(|item| rename_term(host, item)),
+        "cron.list" => result
+            .as_array_mut()
+            .into_iter()
+            .flatten()
+            .for_each(|item| rename_cron(host, item)),
+        "cron.toggle" => rename_cron(host, result),
         _ => {}
     }
 }
@@ -873,6 +885,27 @@ impl Reading {
                 }
             }
             "finished" | "attention" => hub.broadcast(&message),
+            "crons" => {
+                if let Some(list) = message["data"].as_array_mut() {
+                    for item in list {
+                        rename_cron(host, item);
+                    }
+                }
+                hub.broadcast(&message);
+            }
+            "update-resume" => {
+                if let Some(data) = message["data"].as_object_mut() {
+                    data.insert("host".into(), json!(host));
+                    if let Some(list) = data.get_mut("sessions").and_then(Value::as_array_mut) {
+                        for item in list {
+                            if let Some(id) = item.as_str() {
+                                *item = json!(prefixed(host, id));
+                            }
+                        }
+                    }
+                }
+                hub.broadcast(&message);
+            }
             "sessions" => {
                 let mut list = message["data"].as_array().cloned().unwrap_or_default();
                 list.iter_mut().for_each(|info| rename_info(host, info));
@@ -902,6 +935,22 @@ impl Reading {
             }
         }
     }
+}
+
+/// Atomically writes `update-resume.json` into the remote host's Iris data
+/// folder so any older remote daemon (even one without `update.prepareRestart`)
+/// can be replaced cleanly and have its running sessions resumed by the new binary.
+async fn write_remote_resume_marker(
+    host: &ssh::Destination,
+    directory: &str,
+    marker: &super::update_resume::ResumeMarker,
+) -> Result<(), String> {
+    let bytes = serde_json::to_vec_pretty(marker).map_err(|e| e.to_string())?;
+    let script = format!(
+        "set -e; umask 077; d={directory}; mkdir -p \"$d\"; cat > \"$d/update-resume.json.tmp\"; mv -f \"$d/update-resume.json.tmp\" \"$d/update-resume.json\""
+    );
+    ssh::run(host, &script, Some(&bytes)).await?;
+    Ok(())
 }
 
 /// Installs, attaches and sets up. The receiver fires when the line drops.
@@ -956,12 +1005,37 @@ async fn connect(
             format!("the irisd already running on the host cannot be used: {error}")
         })?;
         // The program was just installed, but a daemon started earlier may
-        // still be the old one.
+        // still be the old one. Replace it immediately — even when sessions are
+        // running — by writing a remote update-resume marker first so the new
+        // daemon resumes every interrupted turn once `remote.configure` runs.
         if hello["build"] != wanted.as_str() && !replaced {
             let status = link.call("daemon.status", json!({})).await?;
-            let idle =
-                status["working"].as_array().is_some_and(Vec::is_empty) && status["commands"] == 0;
-            if idle {
+            let working: Vec<String> = status["working"]
+                .as_array()
+                .map(|list| {
+                    list.iter()
+                        .filter_map(|id| id.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let can_replace = if working.is_empty() {
+                true
+            } else {
+                step("Restarting irisd and resuming running sessions…");
+                let from_version = hello["version"].as_str().unwrap_or("");
+                let marker =
+                    super::update_resume::build_marker(from_version, super::VERSION, working, true);
+                match write_remote_resume_marker(&host, &directory, &marker).await {
+                    Ok(()) => true,
+                    Err(error) => {
+                        note = format!(
+                            "An older irisd on this host is still running because the resume marker could not be written: {error}"
+                        );
+                        false
+                    }
+                }
+            };
+            if can_replace {
                 let _ = link.call("shutdown", json!({})).await;
                 drop(link);
                 let _ = tokio::time::timeout(Duration::from_secs(10), lost).await;
@@ -969,7 +1043,6 @@ async fn connect(
                 replaced = true;
                 continue;
             }
-            note = "An older irisd on this host is finishing its work. It is replaced when Iris connects while it is idle.".into();
         }
         *lock(&remote.link) = Some(link.clone());
         configure(hub, remote, &link).await?;
@@ -1117,5 +1190,58 @@ mod tests {
             Some(62447)
         );
         assert_eq!(allocated_port("Warning: something"), None);
+    }
+
+    #[test]
+    fn cron_results_and_events_get_host_prefixed_session_ids() {
+        let mut list = json!([
+            {"id": "cron-1", "session_id": "s1", "name": "patrol"},
+            {"id": "cron-2", "session_id": "s1", "name": "report"}
+        ]);
+        rename_result("worker", "cron.list", &mut list);
+        assert_eq!(list[0]["session_id"], "worker~s1");
+        assert_eq!(list[1]["session_id"], "worker~s1");
+
+        let mut toggled = json!({"id": "cron-1", "session_id": "s1", "enabled": false});
+        rename_result("worker", "cron.toggle", &mut toggled);
+        assert_eq!(toggled["session_id"], "worker~s1");
+
+        // Verify Reading::event forwards `crons` and `update-resume` with host prefixes.
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::new(crate::home::Home::new(dir.path().to_path_buf()));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        hub.connect(1, tx);
+        let remote = new_remote(HostConfig {
+            name: "worker".into(),
+            address: None,
+            port: None,
+            identity_file: None,
+            route: Route::Auto,
+            directory: None,
+            connect: false,
+        });
+        let reading = Reading {
+            hub: Arc::downgrade(&hub),
+            remote,
+            waiting: Arc::default(),
+        };
+        reading.take(json!({
+            "event": "crons",
+            "session": "s1",
+            "data": [{"id": "cron-1", "session_id": "s1", "name": "patrol"}],
+        }));
+        let msg: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        assert_eq!(msg["event"], "crons");
+        assert_eq!(msg["session"], "worker~s1");
+        assert_eq!(msg["data"][0]["session_id"], "worker~s1");
+
+        reading.take(json!({
+            "event": "update-resume",
+            "data": {"version": "1.2.2", "sessions": ["s1", "s2"]},
+        }));
+        let msg: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        assert_eq!(msg["event"], "update-resume");
+        assert_eq!(msg["data"]["host"], "worker");
+        assert_eq!(msg["data"]["sessions"], json!(["worker~s1", "worker~s2"]));
     }
 }

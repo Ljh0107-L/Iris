@@ -45,7 +45,7 @@ pub struct CronJobInfo {
 pub trait CronService: Send + Sync {
     fn create(&self, req: CronCreateRequest) -> BoxFuture<'_, Result<CronJobInfo, String>>;
     fn list(&self, session_id: &str) -> Vec<CronJobInfo>;
-    fn delete(&self, id: &str) -> Result<(), String>;
+    fn delete(&self, session_id: &str, id: &str) -> Result<(), String>;
 }
 
 fn text<'a>(arguments: &'a Value, key: &str) -> Option<&'a str> {
@@ -136,10 +136,10 @@ pub fn list(context: &CallContext) -> String {
 pub async fn delete(arguments: &Value, context: &CallContext) -> Result<String, String> {
     let id = needed(arguments, "id")?;
     let toolbox = &context.toolbox;
-    let _session_id = own_session(toolbox)?;
+    let session_id = own_session(toolbox)?;
     let service = toolbox
         .cron_service()
         .ok_or("scheduled tasks are available in the running Iris app")?;
-    service.delete(id)?;
+    service.delete(&session_id, id)?;
     Ok(format!("Deleted scheduled task `{id}`."))
 }

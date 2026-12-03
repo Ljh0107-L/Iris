@@ -2,6 +2,7 @@
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -11,9 +12,13 @@ use crate::config::Provider;
 use crate::goal::{self, Goal};
 use crate::message::Outgoing;
 
-/// Turns Iris starts on its own, to deliver news of background tasks, before
-/// it waits for the user.
+/// Maximum automatic background wake-ups permitted within `WAKE_WINDOW`
+/// before the circuit breaker pauses further wakes until the user steps in.
 pub const MAX_WAKES: u32 = 20;
+/// Sliding window for the automatic wake-up circuit breaker. Long-running
+/// autonomous sessions that wake every few minutes never exhaust it; only a
+/// tight runaway loop inside one minute trips the breaker.
+pub const WAKE_WINDOW: Duration = Duration::from_secs(60);
 
 /// News of a background task, for the model.
 #[derive(Debug, Clone)]
@@ -36,8 +41,12 @@ struct State {
     /// The user stopped a turn: nothing starts on its own until they send
     /// something.
     held: bool,
-    /// Turns started on their own since the user last sent something.
-    wakes: u32,
+    /// Timestamps of turns started on their own within `WAKE_WINDOW`.
+    wake_times: VecDeque<Instant>,
+    /// True once too many automatic wakes happened inside `WAKE_WINDOW`.
+    wakes_tripped: bool,
+    /// True once the UI/user has already been told about the current trip.
+    exhausted_reported: bool,
     goal: Option<Goal>,
     /// Present while a turn is running.
     turn: Option<CancellationToken>,
@@ -238,8 +247,19 @@ impl Control {
     /// Leaves news for the model.
     pub fn notify(&self, notice: TaskNotice) {
         let mut state = self.state();
-        state.notices.retain(|old| old.task != notice.task);
-        state.notices.push(notice);
+        if notice.task.starts_with("session:")
+            && let Some(existing) = state.notices.iter_mut().find(|old| old.task == notice.task)
+            && existing.wake
+        {
+            // Keep an unread waking report instead of overwriting it with a
+            // follow-up notice from the same child session.
+            existing.text.push_str("\n\n");
+            existing.text.push_str(&notice.text);
+            existing.wake |= notice.wake;
+        } else {
+            state.notices.retain(|old| old.task != notice.task);
+            state.notices.push(notice);
+        }
         self.publish(&state);
     }
 
@@ -272,13 +292,34 @@ impl Control {
 
     /// Whether a turn should start by itself to deliver news.
     pub fn wake_due(&self) -> bool {
-        due(&self.state())
+        let now = Instant::now();
+        let mut state = self.state();
+        prune_wakes(&mut state, now);
+        due(&state)
     }
 
-    /// News is waiting only because too many turns started on their own.
+    /// News is waiting only because too many turns started on their own in a
+    /// short window.
     pub fn wakes_exhausted(&self) -> bool {
-        let state = self.state();
-        !state.held && state.wakes >= MAX_WAKES && state.notices.iter().any(|n| n.wake)
+        let now = Instant::now();
+        let mut state = self.state();
+        prune_wakes(&mut state, now);
+        exhausted(&state)
+    }
+
+    /// Returns true once per circuit-breaker trip when waking news is blocked,
+    /// so callers can surface a notice immediately instead of stalling silently.
+    pub fn take_exhausted_alert(&self) -> bool {
+        let now = Instant::now();
+        let mut state = self.state();
+        prune_wakes(&mut state, now);
+        if exhausted(&state) && !state.exhausted_reported {
+            state.wakes_tripped = true;
+            state.exhausted_reported = true;
+            true
+        } else {
+            false
+        }
     }
 
     /// The user stopped Iris and has sent nothing since.
@@ -288,12 +329,24 @@ impl Control {
 
     /// Counts a turn that starts by itself, if one is due.
     pub(crate) fn begin_wake(&self) -> bool {
+        self.begin_wake_at(Instant::now())
+    }
+
+    fn begin_wake_at(&self, now: Instant) -> bool {
         let mut state = self.state();
-        let due = due(&state);
-        if due {
-            state.wakes += 1;
+        prune_wakes(&mut state, now);
+        let ready = due(&state);
+        if ready {
+            state.wake_times.push_back(now);
+        } else if !state.held
+            && state.turn.is_none()
+            && state.followups.is_empty()
+            && state.notices.iter().any(|n| n.wake)
+            && state.wake_times.len() >= MAX_WAKES as usize
+        {
+            state.wakes_tripped = true;
         }
-        due
+        ready
     }
 
     /// Enter: reaches the model as soon as possible. When nothing is running
@@ -430,17 +483,36 @@ impl Control {
     }
 }
 
+fn prune_wakes(state: &mut State, now: Instant) {
+    while let Some(oldest) = state.wake_times.front() {
+        if now.saturating_duration_since(*oldest) >= WAKE_WINDOW {
+            state.wake_times.pop_front();
+        } else {
+            break;
+        }
+    }
+}
+
 fn due(state: &State) -> bool {
     state.turn.is_none()
         && state.followups.is_empty()
         && !state.held
-        && state.wakes < MAX_WAKES
+        && !state.wakes_tripped
+        && state.wake_times.len() < MAX_WAKES as usize
         && state.notices.iter().any(|notice| notice.wake)
+}
+
+fn exhausted(state: &State) -> bool {
+    !state.held
+        && (state.wakes_tripped || state.wake_times.len() >= MAX_WAKES as usize)
+        && state.notices.iter().any(|n| n.wake)
 }
 
 fn heard_from_user(state: &mut State) {
     state.held = false;
-    state.wakes = 0;
+    state.wake_times.clear();
+    state.wakes_tripped = false;
+    state.exhausted_reported = false;
 }
 
 #[cfg(test)]
@@ -466,10 +538,34 @@ mod tests {
         control.notify(news());
         assert!(!control.begin_wake());
         assert!(control.wakes_exhausted());
+        assert!(control.take_exhausted_alert());
+        // Reported once until the user steps in.
+        assert!(!control.take_exhausted_alert());
         // Something from the user starts the count again.
         control.steer("go on");
         control.next_followup();
         assert!(control.begin_wake());
+    }
+
+    #[test]
+    fn slow_autonomous_wakes_outside_window_never_exhaust() {
+        let control = Control::default();
+        let start = Instant::now();
+        // Simulate 50 child-session wakes spread 5 seconds apart (> 4 minutes total):
+        // never more than 12 inside any 60-second window, so it must never stall.
+        for i in 0..50u64 {
+            control.notify(TaskNotice {
+                task: format!("session:child-{i}"),
+                text: format!("report {i}"),
+                wake: true,
+            });
+            assert!(
+                control.begin_wake_at(start + Duration::from_secs(i * 5)),
+                "wake {i} should not have tripped circuit breaker"
+            );
+            control.take_notices();
+        }
+        assert!(!control.wakes_exhausted());
     }
 
     #[test]
@@ -478,5 +574,25 @@ mod tests {
         control.notify(news());
         control.notify(news());
         assert_eq!(control.take_notices().len(), 1);
+    }
+
+    #[test]
+    fn unread_session_report_is_preserved_when_followup_arrives() {
+        let control = Control::default();
+        control.notify(TaskNotice {
+            task: "session:child-1".into(),
+            text: "first report".into(),
+            wake: true,
+        });
+        control.notify(TaskNotice {
+            task: "session:child-1".into(),
+            text: "user intervened".into(),
+            wake: false,
+        });
+        let notices = control.take_notices();
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].wake);
+        assert!(notices[0].text.contains("first report"));
+        assert!(notices[0].text.contains("user intervened"));
     }
 }

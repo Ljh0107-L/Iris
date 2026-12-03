@@ -351,10 +351,11 @@ impl Agent {
                 break;
             }
         }
-        if self.control.wakes_exhausted() {
+        if self.control.take_exhausted_alert() {
             self.notice(format!(
-                "Iris has started {} turns on its own for background tasks. Send a message to let it go on.",
-                crate::control::MAX_WAKES
+                "Iris paused automatic wake-ups after {} turns within {}s to prevent a runaway loop. Send a message to continue.",
+                crate::control::MAX_WAKES,
+                crate::control::WAKE_WINDOW.as_secs()
             ));
         }
         self.emit(Event::Idle);

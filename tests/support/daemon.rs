@@ -48,8 +48,13 @@ impl World {
         for dir in ["user-home", "project", "data", "bin"] {
             std::fs::create_dir(temp.path().join(dir)).unwrap();
         }
+        let version = if protocol == Protocol::Gemini {
+            "v1beta"
+        } else {
+            "v1"
+        };
         let config = format!(
-            "default = \"fake\"\n[providers.fake]\nprotocol = \"{}\"\nbase_url = \"{}\"\nmodel = \"fake-model\"\napi_key = \"test-key\"\n{extra}\n[limits]\nretry_base_ms = 5\n{limits}\n",
+            "default = \"fake\"\n[providers.fake]\nprotocol = \"{}\"\nbase_url = \"{}/{version}\"\nmodel = \"fake-model\"\napi_key = \"test-key\"\n{extra}\n[limits]\nretry_base_ms = 5\n{limits}\n",
             protocol.name(),
             server.url
         );
@@ -128,17 +133,7 @@ impl World {
     }
 
     pub async fn client(&self) -> Client {
-        let stream = UnixStream::connect(self.socket()).await.expect("connect");
-        let (reader, writer) = stream.into_split();
-        let mut client = Client {
-            lines: BufReader::new(reader).lines(),
-            writer,
-            next: 0,
-            events: VecDeque::new(),
-            log: Vec::new(),
-        };
-        client.call("hello", json!({"protocol": 1})).await;
-        client
+        Client::connect(&self.socket()).await
     }
 }
 
@@ -153,6 +148,19 @@ pub struct Client {
 }
 
 impl Client {
+    pub async fn connect(socket: &Path) -> Client {
+        let stream = UnixStream::connect(socket).await.expect("connect");
+        let (reader, writer) = stream.into_split();
+        let mut client = Client {
+            lines: BufReader::new(reader).lines(),
+            writer,
+            next: 0,
+            events: VecDeque::new(),
+            log: Vec::new(),
+        };
+        client.call("hello", json!({"protocol": 1})).await;
+        client
+    }
     async fn read(&mut self) -> Value {
         let line = tokio::time::timeout(Duration::from_secs(20), self.lines.next_line())
             .await

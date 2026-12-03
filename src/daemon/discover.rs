@@ -10,7 +10,6 @@ use crate::message::Protocol;
 use crate::provider::endpoint;
 
 const TIMEOUT: Duration = Duration::from_secs(15);
-const PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_PAGES: usize = 20;
 
 /// What a request to a service needs besides its path.
@@ -199,7 +198,8 @@ fn described(entry: &Value) -> Option<Value> {
     }))
 }
 
-/// Where the list of models may be, the likeliest first.
+/// Where the list of models may be: the user's exact prefix first, then
+/// versioned / unversioned fallbacks for `GET /models` compatibility.
 fn list_urls(protocol: Protocol, base: &str) -> Vec<String> {
     let version = if protocol == Protocol::Gemini {
         "v1beta"
@@ -207,8 +207,8 @@ fn list_urls(protocol: Protocol, base: &str) -> Vec<String> {
         "v1"
     };
     let mut urls = vec![
-        endpoint(base, version, "models"),
         format!("{base}/models"),
+        endpoint(base, version, "models"),
         format!("{}/models", other_form(base, version)),
     ];
     let mut seen = Vec::new();
@@ -257,53 +257,6 @@ pub async fn models(access: &Access<'_>, typed: &str) -> Result<Vec<Value>, Stri
     Err(told.map_or_else(|| "no answer".into(), |(_, message)| message))
 }
 
-/// The status an empty request gets, or 0 if the service cannot be reached.
-/// An empty request generates nothing.
-async fn probe(access: &Access<'_>, url: &str) -> u16 {
-    let Ok(builder) = request(access, reqwest::Method::POST, url) else {
-        return 0;
-    };
-    builder
-        .header("content-type", "application/json")
-        .body("{}")
-        .timeout(PROBE_TIMEOUT)
-        .send()
-        .await
-        .map_or(0, |response| response.status().as_u16())
-}
-
-/// The address to save for what the user typed, and whether requests add their
-/// paths to it as it is. Only when the usual place has no such path and the
-/// other one does is the other one used: a service this computer cannot reach
-/// keeps what was typed.
-pub async fn resolve(access: &Access<'_>, typed: &str) -> (String, bool) {
-    let base = base_of(access.protocol, typed);
-    let path = match access.protocol {
-        Protocol::OpenaiChat => "chat/completions",
-        Protocol::OpenaiResponses => "responses",
-        Protocol::Anthropic => return (base, false),
-        Protocol::Gemini => {
-            let usual = all_pages(access, &endpoint(&base, "v1beta", "models")).await;
-            if usual.is_ok() || all_pages(access, &format!("{base}/models")).await.is_err() {
-                return (base, false);
-            }
-            return (base, true);
-        }
-    };
-    if probe(access, &endpoint(&base, "v1", path)).await != 404 {
-        return (base, false);
-    }
-    // Served at the address itself, or one version segment up or down.
-    for candidate in [base.clone(), other_form(&base, "v1")] {
-        let status = probe(access, &format!("{candidate}/{path}")).await;
-        if status != 0 && status != 404 {
-            let exact = !is_version(last_segment(&candidate));
-            return (candidate, exact);
-        }
-    }
-    (base, false)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -339,6 +292,25 @@ mod tests {
         assert_eq!(
             other_form("https://x.test/api", "v1"),
             "https://x.test/api/v1"
+        );
+    }
+
+    #[test]
+    fn list_urls_tries_exact_prefix_first_then_version_fallbacks() {
+        assert_eq!(
+            list_urls(Protocol::Gemini, "https://gw.test/proxy/gemini-gw/google"),
+            vec![
+                "https://gw.test/proxy/gemini-gw/google/models",
+                "https://gw.test/proxy/gemini-gw/google/v1beta/models",
+            ]
+        );
+        assert_eq!(
+            list_urls(Protocol::Gemini, "https://gw.test/v1beta"),
+            vec!["https://gw.test/v1beta/models", "https://gw.test/models"]
+        );
+        assert_eq!(
+            list_urls(Protocol::Anthropic, "https://gw.test"),
+            vec!["https://gw.test/models", "https://gw.test/v1/models"]
         );
     }
 }

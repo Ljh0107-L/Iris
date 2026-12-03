@@ -48,7 +48,7 @@ pub fn request(
         body.remove("max_completion_tokens");
     }
     HttpRequest {
-        url: url_of(provider, "v1", "chat/completions"),
+        url: url_of(provider, "chat/completions"),
         headers,
         body,
     }

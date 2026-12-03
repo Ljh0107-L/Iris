@@ -114,7 +114,7 @@ pub fn prompt_for(cwd: &Path, no_folder: bool, instructions: &str, codex: bool) 
          # Sessions and background tasks\n\
          Iris organizes delegated work as a tree of first-class sessions (visible in Map), while long-running shell commands run as background tasks.\n\
          - To run a command in the background, call exec_command with background set to true (for builds, test suites, downloads, servers, etc.). A command still running after its wait becomes a background task as well. {controls}\n\
-         - To delegate independent work, call spawn_session: it creates a child session with its own full conversation history (and may pick another configured provider/model or fork your context). Child sessions can spawn further child sessions (up to depth 4). Use send_session, stop_session and list_sessions to manage your session tree. Keep every session's title short and its description one line; call update_session_meta (on yourself or a descendant, even while it runs) once the session's scope is clear.\n\
+         - To delegate independent work, call spawn_session: it creates a child session with its own full conversation history (and may pick another configured provider/model or fork your context). Child sessions can spawn further child sessions (up to depth 4). Use send_session, stop_session, list_sessions, update_session_meta and delete_session to manage your session tree. Keep every session's title short and its description one line; call update_session_meta (on yourself or a descendant, even while it runs) once the session's scope is clear, and delete_session to remove obsolete descendant sessions.\n\
          - You are told automatically when a background command ends or a child session reports back (or if the user steps into or stops a child session). Never wait with sleep or poll in a loop: do other work, or end your turn and you will be started again.\n\
          - For a server or watcher set keeps_running, and wake_on to be told when it is ready.\n\
          - When the user interrupts you, background commands and child sessions keep running.\n\
@@ -183,6 +183,7 @@ mod tests {
                 "list_tasks",
                 "spawn_session",
                 "update_session_meta",
+                "delete_session",
                 "# Scheduled wake-ups (Cron)",
                 "cron_create",
             ] {

@@ -51,7 +51,7 @@ Data lives in $IRIS_HOME, or ~/.iris. Configure providers in config.toml:
 
   [providers.claude]
   protocol = \"anthropic\"   # anthropic, openai-responses, openai-chat, gemini
-  base_url = \"https://api.anthropic.com\"
+  base_url = \"https://api.anthropic.com/v1\"
   model = \"<model id>\"
   api_key_env = \"ANTHROPIC_API_KEY\"
 ";

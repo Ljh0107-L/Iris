@@ -39,7 +39,7 @@ export async function world({ config, env = {}, setup } = {}) {
   const settings = config ? config(provider) : `default = "fake"
 [providers.fake]
 protocol = "anthropic"
-base_url = "${provider.url}"
+base_url = "${provider.url}/v1"
 model = "fake-model"
 api_key = "test-key"
 

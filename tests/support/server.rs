@@ -251,6 +251,11 @@ async fn serve(mut socket: TcpStream, shared: Arc<Shared>) {
         let body = r#"{"data":[{"id":"fake-model"},{"id":"fake-large"}]}"#;
         return respond(&mut socket, 200, &[], body).await;
     }
+    // `discover::models` tries `{base}/models` before versioned fallbacks; a
+    // versioned server answers 404 there without treating it as a chat request.
+    if path == "/models" {
+        return respond(&mut socket, 404, &[], "").await;
+    }
     let body: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
     let protocol = shared.protocol;
     // Decide everything under the lock, then stream without it.

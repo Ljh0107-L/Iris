@@ -34,8 +34,13 @@ impl World {
         for dir in ["user-home", "project", "data"] {
             std::fs::create_dir(temp.path().join(dir)).unwrap();
         }
+        let version = if protocol == Protocol::Gemini {
+            "v1beta"
+        } else {
+            "v1"
+        };
         let config = format!(
-            "default = \"fake\"\n[providers.fake]\nprotocol = \"{}\"\nbase_url = \"{}\"\nmodel = \"fake-model\"\napi_key = \"test-key\"\n[limits]\nretry_base_ms = 5\n",
+            "default = \"fake\"\n[providers.fake]\nprotocol = \"{}\"\nbase_url = \"{}/{version}\"\nmodel = \"fake-model\"\napi_key = \"test-key\"\n[limits]\nretry_base_ms = 5\n",
             protocol.name(),
             server.url
         );

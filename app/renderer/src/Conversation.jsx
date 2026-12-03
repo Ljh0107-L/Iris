@@ -143,6 +143,7 @@ export function describeCall(call) {
     case 'stop_session': return { verb: 'Stopped session', subject: `${a.id ?? ''}` };
     case 'list_sessions': return { verb: 'Checked', subject: 'session tree' };
     case 'update_session_meta': return { verb: 'Updated', subject: firstWords(a.title || a.description || a.id) || 'session details' };
+    case 'delete_session': return { verb: 'Deleted session', subject: `${a.id ?? ''}` };
     case 'cron_create': return { verb: 'Scheduled', subject: firstWords(a.name || a.schedule) };
     case 'cron_list': return { verb: 'Checked', subject: 'schedules' };
     case 'cron_delete': return { verb: 'Deleted', subject: `schedule ${a.id ?? ''}` };

@@ -167,6 +167,20 @@ impl CronStore {
         Some(job)
     }
 
+    /// Removes a schedule only if it belongs to `session_id`.
+    pub fn remove_owned(&self, session_id: &str, id: &str) -> Result<CronJob, String> {
+        let mut inner = lock(&self.inner);
+        let Some(pos) = inner.jobs.iter().position(|j| j.id == id) else {
+            return Err(format!("there is no schedule with id `{id}`"));
+        };
+        if inner.jobs[pos].session_id != session_id {
+            return Err(format!("schedule `{id}` belongs to another session"));
+        }
+        let job = inner.jobs.remove(pos);
+        let _ = self.save_locked(&inner);
+        Ok(job)
+    }
+
     /// Removes every schedule owned by one of the given sessions (session deletion).
     pub fn remove_for_sessions(&self, session_ids: &[String]) {
         let mut inner = lock(&self.inner);
@@ -256,7 +270,9 @@ pub async fn fire_job(hub: &Arc<Hub>, job: CronJob) {
         }
     };
     let text = fire_message(&job);
-    if let Err(error) = host.send_internal(Outgoing::from(text), false).await {
+    // Queue rather than steer so an active turn finishes its current step
+    // cleanly; an idle session starts immediately either way.
+    if let Err(error) = host.send_internal(Outgoing::from(text), true).await {
         hub.crons.mark_result(&job.id, Some(error.clone()));
         eprintln!(
             "irisd: cron {} failed to wake {}: {error}",
@@ -340,14 +356,10 @@ impl crate::tools::cron::CronService for HubCron {
             .collect()
     }
 
-    fn delete(&self, id: &str) -> Result<(), String> {
-        let removed = self.0.crons.remove(id);
-        if let Some(job) = removed {
-            self.0.broadcast_crons(&job.session_id);
-            Ok(())
-        } else {
-            Err(format!("there is no schedule with id `{id}`"))
-        }
+    fn delete(&self, session_id: &str, id: &str) -> Result<(), String> {
+        let job = self.0.crons.remove_owned(session_id, id)?;
+        self.0.broadcast_crons(&job.session_id);
+        Ok(())
     }
 }
 
@@ -420,7 +432,11 @@ mod tests {
         assert!(reloaded.claim_due(now + 10_000).is_empty());
         assert!(reloaded.set_enabled("cron-1", true).is_some());
 
-        assert!(reloaded.remove("cron-1").is_some());
+        assert!(
+            reloaded.remove_owned("other", "cron-1").is_err(),
+            "another session must not delete cron-1"
+        );
+        assert!(reloaded.remove_owned("s1", "cron-1").is_ok());
         assert_eq!(reloaded.list_for("s1").len(), 0);
         assert!(reloaded.remove("cron-1").is_none());
     }

@@ -453,25 +453,37 @@ async fn compaction_context_and_retries_reach_the_interface() {
     assert_eq!(world.server.violations(), Vec::<String>::new());
 }
 
-/// A service that serves its API at the address itself, with no version.
+/// A service that serves its API at the address itself, with no version segment,
+/// is saved verbatim and receives requests at `{base_url}/chat/completions`.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_service_without_a_version_segment_is_found_and_used_there() {
+    use std::sync::{Arc, Mutex};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
+    let seen_paths: Arc<Mutex<Vec<String>>> = Arc::default();
+    let recorded = seen_paths.clone();
     tokio::spawn(async move {
         while let Ok((mut socket, _)) = listener.accept().await {
-            let mut buffer = [0u8; 4096];
+            let mut buffer = [0u8; 8192];
             let length = socket.read(&mut buffer).await.unwrap_or(0);
             let head = String::from_utf8_lossy(&buffer[..length]).into_owned();
-            // Only the root has the path; an empty request is refused there.
-            let status = if head.starts_with("POST /chat/completions ") {
-                "400 Bad Request"
+            let first_line = head.lines().next().unwrap_or_default().to_string();
+            recorded.lock().unwrap().push(first_line.clone());
+            let answer = if first_line.starts_with("POST /chat/completions ") {
+                let body = concat!(
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"bare ok\"},\"finish_reason\":null}]}\n\n",
+                    "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2}}\n\n",
+                    "data: [DONE]\n\n"
+                );
+                format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                )
             } else {
-                "404 Not Found"
+                "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".into()
             };
-            let answer =
-                format!("HTTP/1.1 {status}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
             let _ = socket.write_all(answer.as_bytes()).await;
         }
     });
@@ -484,9 +496,35 @@ async fn a_service_without_a_version_segment_is_found_and_used_there() {
                    "models": [{"id": "m"}]}),
         )
         .await;
-    assert!(saved.to_string().contains(&url));
+    let entry = saved["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "root")
+        .unwrap();
+    assert_eq!(entry["base_url"], url);
     let written = std::fs::read_to_string(world.path("data/config.toml")).unwrap();
-    assert!(written.contains("exact_url = true"), "{written}");
+    assert!(
+        written.contains(&format!("base_url = \"{url}\"")),
+        "{written}"
+    );
+
+    let session = id(&create(&mut client, json!(world.project())).await);
+    open(&mut client, &session).await;
+    client
+        .call(
+            "session.update",
+            json!({"id": session, "provider": "root", "model": "m"}),
+        )
+        .await;
+    say(&mut client, &session, "ping").await;
+    let paths = seen_paths.lock().unwrap().clone();
+    assert!(
+        paths
+            .iter()
+            .any(|line| line.starts_with("POST /chat/completions ")),
+        "expected bare POST /chat/completions without /v1, got: {paths:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

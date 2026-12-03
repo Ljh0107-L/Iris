@@ -89,6 +89,8 @@ pub trait SessionTree: Send + Sync {
         title: Option<String>,
         description: Option<String>,
     ) -> BoxFuture<'_, Result<String, String>>;
+    /// Stops and deletes a descendant session and its subtree.
+    fn delete(&self, caller_id: &str, id: &str) -> BoxFuture<'_, Result<String, String>>;
 }
 
 /// What a standalone child session inherits from its parent.
@@ -413,6 +415,21 @@ pub async fn update_meta(arguments: &Value, context: &CallContext) -> Result<Str
     };
     tree.update_meta(&caller_id, &target_id, title, description)
         .await
+}
+
+/// `delete_session`: stop and delete a descendant session and its subtree.
+pub async fn delete(arguments: &Value, context: &CallContext) -> Result<String, String> {
+    let id = needed(arguments, "id")?;
+    let toolbox = &context.toolbox;
+    let caller_id = toolbox
+        .parent
+        .as_ref()
+        .map(|p| p.session_id.clone())
+        .ok_or("this session cannot delete child sessions")?;
+    let Some(tree) = toolbox.session_tree() else {
+        return Err("sessions are managed by the Iris daemon".into());
+    };
+    tree.delete(&caller_id, id).await
 }
 
 fn passed_on(tasks: &Tasks, id: &str, event: Event) -> Event {

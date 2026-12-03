@@ -421,6 +421,14 @@ function receive({ channel, payload }) {
       }
     } else if (payload.event === 'crons') {
       set(s => ({ crons: { ...s.crons, [payload.session]: payload.data } }));
+    } else if (payload.event === 'update-resume' && payload.data?.host && payload.data?.sessions?.length) {
+      const { host, version, sessions } = payload.data;
+      const count = sessions.length;
+      notify(
+        `${host} updated to ${version || 'new version'} and resumed ${count} ${count === 1 ? 'session' : 'sessions'}.`,
+        'info',
+        { label: 'Open', run: () => openSession(sessions[0]) },
+      );
     } else if (payload.event === 'settings') set({ providers: payload.data });
     else if (payload.event === 'hosts') hostsChanged(payload.data);
   } else if (channel === 'connection') {

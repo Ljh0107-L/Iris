@@ -28,7 +28,7 @@
 | 改名、归档（侧栏末尾的 Archived 分组）、删除 | 完成 | `tests/daemon_sessions.rs::rename_archive_and_delete` `test/ui/stage2.ui.mjs::rename, fork, edit, archive and delete` |
 | 分叉、编辑重发 | 完成 | `tests/daemon_sessions.rs::forking_and_editing_an_earlier_message` `test/ui/stage2.ui.mjs::rename, fork, edit, archive and delete` |
 | No Folder | 完成 | `tests/daemon_sessions.rs::no_folder_workspaces_keep_the_files_made_in_them` `tests/cli.rs::no_folder_works_inside_the_data_directory` |
-| 模型服务设置（一个服务多个模型、拉取列表勾选、自动判断地址），密钥存钥匙串 | 完成 | `tests/daemon_sessions.rs::model_services_are_edited_and_keys_kept_in_the_keychain` `tests/daemon_sessions.rs::a_service_without_a_version_segment_is_found_and_used_there` `src/daemon/discover.rs::a_pasted_request_address_becomes_its_base` `test/ui/stage2.ui.mjs::model services, the Keychain, switching models, context and compaction`（用临时钥匙串文件，走真实的钥匙串接口） |
+| 模型服务设置（一个服务多个模型、拉取列表勾选、原样 URL 拼接），密钥存钥匙串 | 完成 | `tests/daemon_sessions.rs::model_services_are_edited_and_keys_kept_in_the_keychain` `tests/daemon_sessions.rs::a_service_without_a_version_segment_is_found_and_used_there` `src/provider/tests.rs::url_of_appends_path_verbatim_without_injecting_version` `src/daemon/discover.rs::a_pasted_request_address_becomes_its_base` `src/daemon/discover.rs::list_urls_tries_exact_prefix_first_then_version_fallbacks` `test/ui/stage2.ui.mjs::model services, the Keychain, switching models, context and compaction`（用临时钥匙串文件，走真实的钥匙串接口） |
 | 换模型和 Effort（Low 到 Max，模型设置里可去掉档位） | 完成 | `test/ui/stage2.ui.mjs::model services, the Keychain, switching models, context and compaction` `src/thinking.rs::each_model_has_its_own_levels` `tests/daemon_sessions.rs::model_services_are_edited_and_keys_kept_in_the_keychain` `tests/replay.rs::switching_protocols_keeps_the_conversation` |
 | 上下文占用、压缩 | 完成 | `tests/daemon_sessions.rs::compaction_context_and_retries_reach_the_interface` `tests/replay.rs::manual_compaction_and_its_failures` `tests/replay.rs::a_full_context_is_compacted_in_the_middle_of_a_task` |
 | 重试提示 | 完成 | `tests/daemon_sessions.rs::compaction_context_and_retries_reach_the_interface` `test/ui/stage1.ui.mjs::tools show as they run, and stopping leaves a command in the background` `test/transcript.test.mjs::a retry drops what was streamed, history replaces everything` |
@@ -108,6 +108,16 @@
 | TTFT、缓存命中、总 token（含子 agent，重开后仍在） | 完成 | `tests/daemon_sessions.rs::a_conversation_keeps_count_of_every_token_and_asks_for_its_speed` `test/ui/stage2.ui.mjs::model services, the Keychain, switching models, context and compaction` |
 | 手动停掉的后台任务一律告诉模型 | 完成 | `tests/background.rs::watched_output_wakes_and_a_server_is_left_alone` `tests/background.rs::a_stop_is_told_even_when_the_model_was_reading_the_command` |
 | 右侧栏：上下文占用（重开应用后仍在）和输出速度 | 完成 | `test/ui/stage2.ui.mjs::model services, the Keychain, switching models, context and compaction` `tests/daemon_sessions.rs::a_conversation_opened_again_still_says_how_full_it_is` |
+
+## v1.2.2：原样 URL、长程自动唤醒修复、Cron 远端与健壮性、工具同步与远端更新续跑
+
+| 功能 | 状态 | 自动测试 |
+|---|---|---|
+| 各协议 `base_url` 原样拼接路径（不再强插 `/v1`/`/v1beta`），保存不探测改写，`GET /models` 原样前缀优先并回落兼容 | 完成 | `src/provider/tests.rs::url_of_appends_path_verbatim_without_injecting_version` `src/daemon/discover.rs::list_urls_tries_exact_prefix_first_then_version_fallbacks` `tests/daemon_sessions.rs::a_service_without_a_version_segment_is_found_and_used_there` |
+| 自动唤醒改为 60 秒滑动窗口高频熔断（长程自治永不卡死、熔断瞬间即时提示不静默），未读子会话报告合并保留不覆盖 | 完成 | `src/control.rs::only_so_many_turns_start_without_the_user` `src/control.rs::slow_autonomous_wakes_outside_window_never_exhaust` `src/control.rs::unread_session_report_is_preserved_when_followup_arrives` |
+| Cron 修复：非 ASCII 间隔不再 UTF-8 panic、SSH 远端 `crons` 事件转发与 `session_id` 前缀补全、`cron_delete` 会话归属校验、定时触发排队不打断进行中工具 | 完成 | `src/cron.rs::parses_intervals_and_describes_them` `src/daemon/cron.rs::store_persists_lists_toggles_and_claims_due_jobs` `src/daemon/remote.rs::cron_results_and_events_get_host_prefixed_session_ids` `tests/cron.rs::an_agent_created_cron_wakes_the_session_and_rpc_manages_it` |
+| 老 Session 升级后自动同步当前版本新增内置工具（同版本零改动保缓存）；新增 `delete_session` 给 Agent 级联删除树内后代会话 | 完成 | `src/store.rs::sync_builtin_tools_appends_missing_tools_and_is_noop_when_current` `tests/session_meta.rs::older_session_receives_newly_added_builtin_tools_after_reopen` `tests/session_meta.rs::agent_can_delete_descendant_sessions_and_not_self_or_outsiders` |
+| SSH 远端版本更新自动打断并替换运行中的旧 `irisd`，等待 `remote.configure` 推完配置后自动用 `<update_restart>` 续跑被打断的远端 Session | 完成 | `tests/update_resume.rs::remote_update_marker_waits_for_configure_before_resuming` `tests/ssh.rs::an_older_irisd_is_replaced_and_a_bad_host_is_reported` |
 
 ## v1.2.1：Agent 定时唤醒（Cron）
 
