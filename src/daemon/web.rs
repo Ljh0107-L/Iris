@@ -429,10 +429,7 @@ async fn handle_conn<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         let resp = format!(
             "HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: {accept}\r\n\r\n"
         );
-        if stream.write_all(resp.as_bytes()).await.is_err() {
-            return;
-        }
-        serve_ws(stream, hub, visitor, stop).await;
+        serve_ws(stream, &resp, hub, visitor, stop).await;
         return;
     }
 
@@ -700,7 +697,8 @@ async fn read_ws_frame<S: AsyncRead + Unpin>(reader: &mut S) -> std::io::Result<
 }
 
 async fn serve_ws<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
-    stream: S,
+    mut stream: S,
+    handshake_resp: &str,
     hub: Arc<Hub>,
     visitor: super::share::WebVisitor,
     server_stop: CancellationToken,
@@ -708,9 +706,15 @@ async fn serve_ws<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     let client_id = NEXT_WEB_CLIENT.fetch_add(1, Ordering::Relaxed);
     let kick = CancellationToken::new();
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+    // Register before sending 101 so the visitor is visible to revoke/presence immediately on handshake.
     hub.connect_visitor(client_id, tx, visitor.clone(), kick.clone());
     hub.share
         .register_visitor_presence(&hub, client_id, &visitor);
+    if stream.write_all(handshake_resp.as_bytes()).await.is_err() || stream.flush().await.is_err() {
+        hub.disconnect(client_id);
+        hub.share.remove_presence(&hub, client_id);
+        return;
+    }
 
     let (mut reader, mut writer) = tokio::io::split(stream);
     let (pong_tx, mut pong_rx) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -722,12 +726,15 @@ async fn serve_ws<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         ping.tick().await;
         loop {
             tokio::select! {
-                _ = writer_stop.cancelled() => {
-                    let _ = write_ws_frame(&mut writer, 0x8, &[]).await;
-                    break;
-                }
+                biased;
                 _ = writer_kick.cancelled() => {
                     let _ = write_ws_frame(&mut writer, 0x8, &1008u16.to_be_bytes()).await;
+                    let _ = writer.shutdown().await;
+                    break;
+                }
+                _ = writer_stop.cancelled() => {
+                    let _ = write_ws_frame(&mut writer, 0x8, &[]).await;
+                    let _ = writer.shutdown().await;
                     break;
                 }
                 Some(data) = pong_rx.recv() => {
@@ -752,8 +759,9 @@ async fn serve_ws<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
 
     loop {
         let frame = tokio::select! {
-            _ = server_stop.cancelled() => break,
+            biased;
             _ = kick.cancelled() => break,
+            _ = server_stop.cancelled() => break,
             res = read_ws_frame(&mut reader) => match res {
                 Ok(Some(f)) => f,
                 _ => break,
@@ -781,10 +789,16 @@ async fn serve_ws<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         }
     }
 
-    hub.disconnect(client_id);
-    hub.share.remove_presence(&hub, client_id);
-    kick.cancel();
-    let _ = write_task.await;
+    if kick.is_cancelled() || server_stop.is_cancelled() {
+        let _ = write_task.await;
+        hub.disconnect(client_id);
+        hub.share.remove_presence(&hub, client_id);
+    } else {
+        hub.disconnect(client_id);
+        hub.share.remove_presence(&hub, client_id);
+        drop(pong_tx);
+        let _ = write_task.await;
+    }
 }
 
 fn escape_html(s: &str) -> String {
