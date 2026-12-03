@@ -603,6 +603,7 @@ impl Host {
         let toolbox = agent.toolbox();
         toolbox.set_session_tree(Arc::new(HubTree(self.hub.clone())));
         toolbox.set_cron_service(Arc::new(super::cron::HubCron(self.hub.clone())));
+        toolbox.set_share_service(Arc::new(super::share::HubShare(self.hub.clone())));
         // Opening the record may have closed calls a crash left pending.
         let known = lock(&self.state).live.entries.len();
         if entries.len() != known {
@@ -672,9 +673,9 @@ impl Host {
         Ok(())
     }
 
-    /// Replaces the message `entry`, and all that followed, with `text`.
-    pub async fn edit(self: &Arc<Self>, entry: u64, text: String) -> Result<(), String> {
-        if text.trim().is_empty() {
+    /// Replaces the message `entry`, and all that followed, with `message`.
+    pub async fn edit(self: &Arc<Self>, entry: u64, message: Outgoing) -> Result<(), String> {
+        if message.text.trim().is_empty() {
             return Err("the message is empty".into());
         }
         if self.control.is_running() {
@@ -692,8 +693,8 @@ impl Host {
                 },
             )?;
         }
-        self.record_user_intervention(&text);
-        self.control.steer(text);
+        self.record_user_intervention(&message.text);
+        self.control.steer(message);
         self.run();
         Ok(())
     }

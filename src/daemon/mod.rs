@@ -14,9 +14,11 @@ pub mod live;
 mod methods;
 mod providers;
 mod remote;
+pub mod share;
 mod ssh;
 mod terminal;
 mod update_resume;
+pub mod web;
 mod workspace;
 
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -106,6 +108,7 @@ async fn serve_client(hub: Arc<Hub>, stream: UnixStream, client: u64) {
         methods::handle(&hub, client, request).await;
     }
     hub.disconnect(client);
+    hub.share.remove_presence(&hub, client);
     let _ = writing.await;
 }
 
@@ -124,6 +127,7 @@ pub async fn serve(home: Home) -> io::Result<()> {
     remote::Remotes::restore(&hub);
     cron::start_scheduler(hub.clone(), hub.shutdown.clone());
     update_resume::spawn_resume(hub.clone());
+    hub.share.auto_restore(hub.clone());
     let next = AtomicU64::new(1);
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
@@ -144,6 +148,7 @@ pub async fn serve(home: Home) -> io::Result<()> {
         host.shut_down();
     }
     hub.terminals.close_all();
+    hub.share.shut_down();
     // Closing a connection leaves what runs on the host alone.
     hub.remotes.close_all();
     // Lets the last replies and records go out.

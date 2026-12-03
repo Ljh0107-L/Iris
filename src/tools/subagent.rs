@@ -404,9 +404,7 @@ pub async fn update_meta(arguments: &Value, context: &CallContext) -> Result<Str
         .map(|s| s.chars().take(120).collect::<String>());
     let description = arguments["description"]
         .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.chars().take(240).collect::<String>());
+        .map(|s| s.trim().chars().take(240).collect::<String>());
     if title.is_none() && description.is_none() {
         return Err("provide `title` and/or `description` to update".into());
     }

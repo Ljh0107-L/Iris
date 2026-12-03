@@ -175,6 +175,7 @@ async fn a_record_cut_short_by_a_crash_still_opens() {
             kind: iris::message::UserKind::Input,
             batch,
             images: Vec::new(),
+            sender: None,
         })
         .unwrap();
     session

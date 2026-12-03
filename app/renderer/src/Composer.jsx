@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Icon } from './Icons.jsx';
 import { MenuItem, MenuSection, Popover, Trigger, baseName, shortPath } from './ui.jsx';
-import { api, notify, openSettings, setAttachments, setDraft, setDraftText, stopSession, takeBack, useDraftText, useStore, getState } from './store.js';
+import { api, notify, openSettings, reportTyping, setAttachments, setDraft, setDraftText, stopSession, takeBack, useDraftText, useStore, getState } from './store.js';
 import { SPEED_NAMES, chosenModel, effectiveLevel, levelName, modelName } from './model-settings.js';
 import { autoIndent, continueList, nestItem } from './composer-lists.js';
 import { attachment } from './composer-attach.js';
@@ -139,6 +139,7 @@ export function Composer({ sessionId = null, cwd = null, host = null, draftKey, 
       if (model && !model.images) { notify(`${modelName(model, model.id)} does not take images. Remove them or switch models.`, 'error'); return; }
     }
     setText('');
+    if (sessionId) reportTyping(sessionId, false);
     if (draftKey && sentAttachments.length) setAttachments(draftKey, []);
     busy.current = true;
     const release = () => { busy.current = false; };
@@ -236,7 +237,9 @@ export function Composer({ sessionId = null, cwd = null, host = null, draftKey, 
               if (dismissed === 'command' && !nextValue.startsWith('/')) setDismissed(null);
               const indented = autoIndent(text, nextValue, e.target.selectionStart);
               if (indented) { setText(indented.text); placeCaret(indented.caret); } else setText(nextValue);
+              if (sessionId && !onCancel) reportTyping(sessionId, Boolean(nextValue.trim()));
             }}
+            onBlur={() => { if (sessionId && !onCancel) reportTyping(sessionId, false); }}
             onKeyDown={onKeyDown} />
           {onCancel && <button type="button" className="button ghost small" onClick={onCancel}>Cancel</button>}
           <div className="composer-actions">{sendButton}{stopButton}</div>
@@ -313,6 +316,7 @@ function SpeedItem({ speeds, value, onPick }) {
 }
 
 export function ModelMenu({ providers, value, onPick, close, effort, speed }) {
+  const webMode = useStore(s => s.webMode);
   const [query, setQuery] = useState('');
   const q = query.trim().toLowerCase();
   const groups = providers.map(p => [p, p.models.filter(m => !q || `${p.name} ${m.id} ${m.name ?? ''}`.toLowerCase().includes(q))]).filter(([, models]) => models.length);
@@ -334,8 +338,10 @@ export function ModelMenu({ providers, value, onPick, close, effort, speed }) {
         {effort.levels.length > 0 && <EffortItem {...effort} />}
         {speed.speeds.length > 0 && <SpeedItem {...speed} />}
       </>}
-      <div className="menu-rule" />
-      <MenuItem label="Manage models…" onClick={() => { close(); openSettings(true, 'providers'); }} />
+      {!webMode && <>
+        <div className="menu-rule" />
+        <MenuItem label="Manage models…" onClick={() => { close(); openSettings(true, 'providers'); }} />
+      </>}
     </div>
   );
 }
@@ -364,7 +370,7 @@ export function ComposerBar({ session }) {
   // The settings file cannot be read: the notice above says so.
   if (configError) return <div className="composer-bar" />;
   if (!settings.providers.length) {
-    return <div className="composer-bar"><button type="button" className="bar-status error" onClick={() => openSettings(true, 'providers')}><Icon name="alert" size={13} /><span>Add a model to start</span></button></div>;
+    return <div className="composer-bar">{getState().webMode ? <span className="bar-status error"><Icon name="alert" size={13} /><span>No models configured</span></span> : <button type="button" className="bar-status error" onClick={() => openSettings(true, 'providers')}><Icon name="alert" size={13} /><span>Add a model to start</span></button>}</div>;
   }
   return (
     <div className="composer-bar model-bar">
@@ -386,20 +392,22 @@ export function NewSessionTrayHead() {
   const home = useStore(s => s.userHome);
   const sessions = useStore(s => s.sessions);
   const hosts = useStore(s => s.ssh.hosts);
+  const webMode = useStore(s => s.webMode);
+  const webHost = useStore(s => s.webHost);
   const [browsing, setBrowsing] = useState(false);
   const here = sessions.filter(s => !s.no_folder && (s.host ?? null) === draft.host);
   const recent = [...new Set(here.map(s => s.cwd))].slice(0, 8);
   const choose = async close => {
     close();
-    if (draft.host) { setBrowsing(true); return; }
+    if (draft.host || webMode) { setBrowsing(true); return; }
     const folder = await api('shell.pickFolder');
     if (folder) setDraft({ cwd: folder });
   };
-  const shown = path => draft.host ? path : shortPath(path, home);
+  const shown = path => (draft.host || webMode) ? path : shortPath(path, home);
   return (
     <div className="composer-tray-head">
       <div className="composer-tray-left">
-        {hosts.length > 0 && <Trigger className="folder-trigger host-trigger" width={260} placement="top-start" label="Machine"
+        {!webMode && hosts.length > 0 && <Trigger className="folder-trigger host-trigger" width={260} placement="top-start" label="Machine"
           menu={close => <MenuSection title="Run on">
             <MenuItem icon="laptop" label="This Mac" checked={!draft.host} onClick={() => { setDraft({ host: null, cwd: null }); close(); }} />
             {hosts.map(h => <MenuItem key={h.name} icon="server" label={h.name} disabled={h.status !== 'connected'} trailing={h.status === 'connected' ? null : <span className="menu-note">not connected</span>}
@@ -419,7 +427,7 @@ export function NewSessionTrayHead() {
           <Icon name={draft.cwd ? 'folder' : 'chat'} size={13.5} /><span>{draft.cwd ? baseName(draft.cwd) : 'No folder'}</span><Icon name="chevronDown" size={11} className="tray-caret" />
         </Trigger>
       </div>
-      {browsing && draft.host && <RemoteFolderDialog host={draft.host} onClose={() => setBrowsing(false)} onPick={path => { setDraft({ cwd: path }); setBrowsing(false); }} />}
+      {browsing && (draft.host || webMode) && <RemoteFolderDialog host={draft.host} label={draft.host || webHost} onClose={() => setBrowsing(false)} onPick={path => { setDraft({ cwd: path }); setBrowsing(false); }} />}
     </div>
   );
 }

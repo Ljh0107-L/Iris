@@ -4,11 +4,19 @@ import { applyAppearance, chosenAppearance, readAppearance } from './appearance.
 import { applyEvent, emptyTranscript, fromSnapshot } from './live.js';
 import { relativeSessionPath } from './file-paths.js';
 import { buildTreeIndex } from './session-tree.js';
+import { isWebMode } from './web-bridge.js';
 
 const listeners = new Set();
 let state = {
   appearance: readAppearance(),
   ready: false,
+  webMode: isWebMode(),
+  webHost: '',
+  webVisitor: null,             // { id, name } in Web Share browser mode
+  watchOnly: false,             // read-only safety lock in Web mode
+  shareOpen: false,
+  shares: {},                   // host name -> ShareStatus
+  presence: {},                 // host name (or '__local__' in Web mode) -> { active, host_label, online }
   connection: { connected: true, message: '' },
   daemon: null,                 // what irisd said hello with
   userHome: '',
@@ -190,7 +198,10 @@ export const closeSessionSheet = () => set({ sessionSheet: null });
 export const sidebarShown = s => s.sidebarAuto ? s.sidebarPeek : s.sidebar;
 export const toggleSidebar = () => set(s => s.sidebarAuto ? { sidebarPeek: !s.sidebarPeek } : { sidebar: !s.sidebar });
 export const setSidebarAuto = narrow => { if (narrow !== state.sidebarAuto) set({ sidebarAuto: narrow, sidebarPeek: false }); };
-export const openSettings = (open = true, tab) => set({ settingsOpen: open, ...(tab ? { settingsTab: tab } : {}) });
+export const openSettings = (open = true, tab) => { if (state.webMode && open) return; set({ settingsOpen: open, ...(tab ? { settingsTab: tab } : {}) }); };
+export const openShare = (open = true) => { if (state.webMode && open) return; set({ shareOpen: open }); };
+export const setWatchOnly = on => set({ watchOnly: Boolean(on) });
+export const logoutWeb = () => api('shell.logout').catch(report);
 
 // ---------------------------------------------------------------- drafts
 const DRAFTS_KEY = 'iris.drafts.v2';
@@ -351,6 +362,138 @@ export async function takeBack(id) {
 
 export const compactSession = id => api('session.compact', { id }).catch(report);
 
+// ---------------------------------------------------------------- Web Share & Presence
+export async function loadShare(host) {
+  if (!host || state.webMode) return null;
+  const data = await api('share.status', { host });
+  set(s => ({ shares: { ...s.shares, [host]: data } }));
+  return data;
+}
+export async function startShare(host, config = {}) {
+  const data = await api('share.start', { host, ...config });
+  set(s => ({ shares: { ...s.shares, [host]: data } }));
+  return data;
+}
+export async function stopShare(host) {
+  const data = await api('share.stop', { host });
+  set(s => ({ shares: { ...s.shares, [host]: data } }));
+  return data;
+}
+export async function saveShareConfig(host, config) {
+  const data = await api('share.config', { host, ...config });
+  set(s => ({ shares: { ...s.shares, [host]: data } }));
+  return data;
+}
+export async function lockShare(host, locked) {
+  const data = await api('share.lock', { host, locked });
+  set(s => ({ shares: { ...s.shares, [host]: data } }));
+  return data;
+}
+export async function rotateShare(host) {
+  const data = await api('share.rotate', { host });
+  set(s => ({ shares: { ...s.shares, [host]: data } }));
+  return data;
+}
+export async function revokeVisitor(host, visitorId) {
+  const data = await api('share.revoke', { host, visitor_id: visitorId });
+  set(s => ({ shares: { ...s.shares, [host]: data } }));
+  return data;
+}
+
+export function isSelfPresence(entry, s = state) {
+  if (!entry) return false;
+  return s.webMode ? Boolean(entry.visitor_id && entry.visitor_id === s.webVisitor?.id) : entry.role === 'owner';
+}
+export function presenceHostKey(s, session) {
+  if (s.webMode) return '__local__';
+  return session?.host ?? null;
+}
+export function presenceEntriesForHost(s, hostKey) {
+  if (!hostKey) return [];
+  const data = s.presence[hostKey];
+  if (!data?.active) return [];
+  return (data.online ?? []).filter(e => e.view !== 'away');
+}
+export function allPresenceEntries(s) {
+  const out = [];
+  for (const data of Object.values(s.presence)) {
+    if (!data?.active) continue;
+    for (const e of data.online ?? []) {
+      if (e.view !== 'away') out.push(e);
+    }
+  }
+  return out;
+}
+
+const lastPresenceSent = new Map(); // hostKey -> JSON signature
+const typingTimers = new Map();     // hostKey -> timeout id
+const lastTypingAt = new Map();     // hostKey -> ms timestamp
+
+function sharingRemoteHosts(s = state) {
+  if (s.webMode) return [];
+  return s.ssh.hosts
+    .filter(h => h.status === 'connected' && (h.share_active || s.shares[h.name]?.active || s.presence[h.name]?.active))
+    .map(h => h.name);
+}
+
+function sendPresence(hostKey, payload, force = false) {
+  const sig = JSON.stringify(payload);
+  if (!force && lastPresenceSent.get(hostKey) === sig) return;
+  lastPresenceSent.set(hostKey, sig);
+  const params = hostKey === '__local__' ? payload : { host: hostKey, ...payload };
+  api('presence.update', params).catch(() => {});
+}
+
+/** Reports the current view / active session to any active Web Share host(s). */
+export function syncPresence(force = false) {
+  if (!state.ready) return;
+  if (state.webMode) {
+    const session_id = state.view === 'session' ? state.activeId : null;
+    sendPresence('__local__', { session_id, view: state.view }, force);
+    return;
+  }
+  const activeHosts = sharingRemoteHosts(state);
+  const desired = new Map();
+  if (state.view === 'session' && state.activeId?.includes('~')) {
+    const host = state.activeId.slice(0, state.activeId.indexOf('~'));
+    if (activeHosts.includes(host)) desired.set(host, { session_id: state.activeId, view: 'session' });
+  } else if (state.view === 'map') {
+    for (const host of activeHosts) desired.set(host, { session_id: null, view: 'map' });
+  }
+  for (const [host, payload] of desired) sendPresence(host, payload, force);
+  for (const host of [...lastPresenceSent.keys()]) {
+    if (host === '__local__' || desired.has(host)) continue;
+    if (activeHosts.includes(host)) sendPresence(host, { session_id: null, view: 'away', typing: false }, force);
+    else lastPresenceSent.delete(host);
+  }
+}
+
+/** Throttled typing indicator for collaborative awareness on shared hosts. */
+export function reportTyping(sessionId, typing) {
+  if (!state.ready || !sessionId) return;
+  const hostKey = state.webMode
+    ? '__local__'
+    : (sessionId.includes('~') ? sessionId.slice(0, sessionId.indexOf('~')) : null);
+  if (!hostKey) return;
+  if (hostKey !== '__local__' && !sharingRemoteHosts(state).includes(hostKey)) return;
+  clearTimeout(typingTimers.get(hostKey));
+  if (!typing) {
+    lastTypingAt.delete(hostKey);
+    sendPresence(hostKey, { session_id: sessionId, view: 'session', typing: false }, true);
+    return;
+  }
+  const now = Date.now();
+  const prev = lastTypingAt.get(hostKey) ?? 0;
+  if (now - prev >= 1200) {
+    lastTypingAt.set(hostKey, now);
+    sendPresence(hostKey, { session_id: sessionId, view: 'session', typing: true }, true);
+  }
+  typingTimers.set(hostKey, setTimeout(() => {
+    lastTypingAt.delete(hostKey);
+    sendPresence(hostKey, { session_id: sessionId, view: 'session', typing: false }, true);
+  }, 3500));
+}
+
 // ---------------------------------------------------------------- commands
 let lastCommand = { name: null, at: 0 };
 export function runCommand(name, { menu = false } = {}) {
@@ -360,7 +503,7 @@ export function runCommand(name, { menu = false } = {}) {
   lastCommand = { name, at: now };
   if (name === 'new') newSession();
   else if (name === 'sidebar') toggleSidebar();
-  else if (name === 'settings') openSettings(menu ? true : !state.settingsOpen);
+  else if (name === 'settings') { if (!state.webMode) openSettings(menu ? true : !state.settingsOpen); }
   else if (name === 'find' && state.view === 'session' && state.activeId) set({ findRequest: { id: state.activeId } });
 }
 
@@ -370,33 +513,63 @@ export async function loadProviders() {
   catch (error) { set({ configError: error.message }); }
 }
 // config.toml may be edited by hand while the app is open.
-globalThis.window?.addEventListener('focus', () => { if (state.ready) void loadProviders(); });
+globalThis.window?.addEventListener('focus', () => { if (state.ready && !state.webMode) void loadProviders(); });
+
+async function hydrateRemoteShares() {
+  const hosts = state.ssh.hosts.filter(h => h.status === 'connected' && h.share_active);
+  await Promise.all(hosts.map(async h => {
+    try {
+      const [share, presence] = await Promise.all([
+        api('share.status', { host: h.name }).catch(() => null),
+        api('presence.get', { host: h.name }).catch(() => null),
+      ]);
+      set(s => ({
+        shares: share ? { ...s.shares, [h.name]: share } : s.shares,
+        presence: presence ? { ...s.presence, [h.name]: presence } : s.presence,
+      }));
+    } catch { /* ignore transient disconnect */ }
+  }));
+}
 
 async function readEverything() {
   const daemon = await api('hello', { protocol: 1 });
   const sessions = await api('sessions.list');
   set({ daemon, userHome: daemon.user_home, sessions, connection: { connected: true, message: '' } });
   await loadProviders();
-  await loadHosts();
+  if (state.webMode) {
+    try {
+      const presence = await api('presence.get', {});
+      set(s => ({ presence: { ...s.presence, __local__: presence } }));
+    } catch { /* ignore */ }
+  } else {
+    await loadHosts();
+    void hydrateRemoteShares();
+  }
 }
 
 export async function bootstrap() {
   const shell = await api('shell.info');
   showFullscreen(shell.fullscreen);
+  if (shell.web) {
+    set({ webMode: true, webHost: shell.hostLabel || '', webVisitor: shell.visitor || null });
+  }
   await readEverything();
   // After an update swap, the new daemon resumes the sessions that were running.
-  try {
-    const resume = await api('update.resumeStatus', {});
-    if (resume?.sessions?.length) {
-      const count = resume.sessions.length;
-      notify(
-        `Iris ${resume.version || 'updated'} restarted and resumed ${count} ${count === 1 ? 'session' : 'sessions'}.`,
-        'info',
-        { label: 'Open', run: () => openSession(resume.sessions[0]) },
-      );
-    }
-  } catch { /* older daemon or no resume marker */ }
+  if (!shell.web) {
+    try {
+      const resume = await api('update.resumeStatus', {});
+      if (resume?.sessions?.length) {
+        const count = resume.sessions.length;
+        notify(
+          `Iris ${resume.version || 'updated'} restarted and resumed ${count} ${count === 1 ? 'session' : 'sessions'}.`,
+          'info',
+          { label: 'Open', run: () => openSession(resume.sessions[0]) },
+        );
+      }
+    } catch { /* older daemon or no resume marker */ }
+  }
   set({ ready: true });
+  syncPresence(true);
 }
 
 function showFullscreen(on) { if (on) document.documentElement.dataset.fullscreen = 'true'; else delete document.documentElement.dataset.fullscreen; }
@@ -407,6 +580,7 @@ async function reconnected() {
     await readEverything();
     const open = Object.keys(state.transcripts);
     await Promise.all(open.map(id => loadSession(id)));
+    syncPresence(true);
   } catch (error) { report(error); }
 }
 
@@ -421,6 +595,13 @@ function receive({ channel, payload }) {
       }
     } else if (payload.event === 'crons') {
       set(s => ({ crons: { ...s.crons, [payload.session]: payload.data } }));
+    } else if (payload.event === 'share' && payload.data) {
+      const key = payload.data.host || '__local__';
+      set(s => ({ shares: { ...s.shares, [key]: payload.data } }));
+      if (!payload.data.active) lastPresenceSent.delete(key);
+    } else if (payload.event === 'presence' && payload.data) {
+      const key = payload.data.host || '__local__';
+      set(s => ({ presence: { ...s.presence, [key]: payload.data } }));
     } else if (payload.event === 'update-resume' && payload.data?.host && payload.data?.sessions?.length) {
       const { host, version, sessions } = payload.data;
       const count = sessions.length;
@@ -524,7 +705,10 @@ export async function downloadFile(id, path) {
   try {
     const file = await api('files.bytes', { id, path });
     const saved = await api('shell.saveFile', { name: file.name ?? name, data: file.data });
-    if (saved) notify(`Downloaded ${saved.split('/').pop()}`, 'info', { label: 'Show in Finder', run: () => api('shell.showInFolder', { path: saved }) });
+    if (saved) {
+      if (state.webMode) notify(`Downloaded ${saved}`);
+      else notify(`Downloaded ${saved.split('/').pop()}`, 'info', { label: 'Show in Finder', run: () => api('shell.showInFolder', { path: saved }) });
+    }
     return saved;
   } catch (error) {
     notify(`Couldn't download ${name}: ${error.message}`, 'error');

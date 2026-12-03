@@ -89,6 +89,8 @@ struct State {
     platform: String,
     /// The conversations there, as last heard, already renamed.
     sessions: Vec<Value>,
+    share_active: bool,
+    share_online: usize,
 }
 
 /// Where a reply from the host goes.
@@ -181,6 +183,34 @@ fn rename_cron(host: &str, value: &mut Value) {
     }
 }
 
+fn rename_share(host: &str, value: &mut Value) {
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert("host".into(), json!(host));
+        if let Some(visitors) = obj.get_mut("visitors").and_then(Value::as_array_mut) {
+            for v in visitors {
+                if let Some(sid) = v["session_id"].as_str() {
+                    v["session_id"] = json!(prefixed(host, sid));
+                }
+            }
+        }
+    }
+}
+
+fn rename_presence(host: &str, value: &mut Value) {
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert("host".into(), json!(host));
+        if let Some(list) = obj.get_mut("online").and_then(Value::as_array_mut) {
+            for item in list {
+                for key in ["session_id", "typing_session"] {
+                    if let Some(sid) = item[key].as_str() {
+                        item[key] = json!(prefixed(host, sid));
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Renames whatever in a result names a conversation or a terminal.
 fn rename_result(host: &str, method: &str, result: &mut Value) {
     match method {
@@ -199,6 +229,9 @@ fn rename_result(host: &str, method: &str, result: &mut Value) {
             .flatten()
             .for_each(|item| rename_cron(host, item)),
         "cron.toggle" => rename_cron(host, result),
+        "share.status" | "share.start" | "share.stop" | "share.config" | "share.lock"
+        | "share.rotate" | "share.revoke" => rename_share(host, result),
+        "presence.get" => rename_presence(host, result),
         _ => {}
     }
 }
@@ -235,6 +268,8 @@ impl Remote {
             "forwarded": state.forwarded,
             "user_home": state.user_home,
             "platform": state.platform,
+            "share_active": state.share_active,
+            "share_online": state.share_online,
         })
     }
 
@@ -528,6 +563,8 @@ fn new_remote(config: HostConfig) -> Arc<Remote> {
             user_home: String::new(),
             platform: String::new(),
             sessions: Vec::new(),
+            share_active: false,
+            share_online: 0,
         }),
         link: Mutex::new(None),
         stop: Mutex::new(None),
@@ -906,6 +943,20 @@ impl Reading {
                 }
                 hub.broadcast(&message);
             }
+            "share" => {
+                rename_share(host, &mut message["data"]);
+                let active = message["data"]["active"].as_bool().unwrap_or(false);
+                let online = message["data"]["online_visitors"].as_u64().unwrap_or(0) as usize;
+                self.remote.change(hub, |state| {
+                    state.share_active = active;
+                    state.share_online = online;
+                });
+                hub.broadcast_owners(&message);
+            }
+            "presence" => {
+                rename_presence(host, &mut message["data"]);
+                hub.broadcast(&message);
+            }
             "sessions" => {
                 let mut list = message["data"].as_array().cloned().unwrap_or_default();
                 list.iter_mut().for_each(|info| rename_info(host, info));
@@ -953,6 +1004,49 @@ async fn write_remote_resume_marker(
     Ok(())
 }
 
+/// Incrementally mirrors the local built web SPA (`dist/renderer`) onto the
+/// remote host's `~/.iris/web` directory so Web Share works even after the Mac
+/// app closes. Skips transfer when the tar checksum already matches.
+async fn deploy_web(hub: &Hub, host: &ssh::Destination, directory: &str) {
+    let Some(root) = super::web::web_root(hub) else {
+        return;
+    };
+    let Ok(out) = tokio::process::Command::new("tar")
+        .arg("-czf")
+        .arg("-")
+        .arg("--exclude")
+        .arg("*.map")
+        .arg("-C")
+        .arg(&root)
+        .arg(".")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .await
+    else {
+        return;
+    };
+    if !out.status.success() || out.stdout.is_empty() {
+        return;
+    }
+    let digest = super::share::sha256_hex(&out.stdout);
+    let check = format!(
+        "d={directory}; if [ -f \"$d/web/.checksum\" ]; then cat \"$d/web/.checksum\"; else echo none; fi"
+    );
+    if let Ok(existing) = ssh::run(host, &check, None).await
+        && existing.lines().last().map(str::trim) == Some(digest.as_str())
+    {
+        return;
+    }
+    let install = format!(
+        "set -e; umask 077; d={directory}; rm -rf \"$d/web.new\"; mkdir -p \"$d/web.new\"; tar -xzf - -C \"$d/web.new\"; printf '%s\\n' {digest} > \"$d/web.new/.checksum\"; rm -rf \"$d/web\"; mv \"$d/web.new\" \"$d/web\""
+    );
+    if let Err(error) = ssh::run(host, &install, Some(&out.stdout)).await {
+        eprintln!("irisd: could not sync web assets to host: {error}");
+    }
+}
+
 /// Installs, attaches and sets up. The receiver fires when the line drops.
 async fn connect(
     hub: &Arc<Hub>,
@@ -971,6 +1065,7 @@ async fn connect(
     };
     step("Checking the host…");
     let (platform, user_home, wanted) = deploy(&host, &directory, &step).await?;
+    deploy_web(hub, &host, &directory).await;
     step("Starting irisd…");
     let mut forward_to = match config.route {
         Route::Direct => None,
@@ -1056,12 +1151,28 @@ async fn connect(
         sessions
             .iter_mut()
             .for_each(|info| rename_info(&name, info));
+        let (share_active, share_online) = match link.call("share.status", json!({})).await {
+            Ok(mut status) => {
+                rename_share(&name, &mut status);
+                let active = status["active"].as_bool().unwrap_or(false);
+                let online = status["online_visitors"].as_u64().unwrap_or(0) as usize;
+                hub.broadcast_owners(&json!({"event": "share", "data": status}));
+                (active, online)
+            }
+            Err(_) => (false, 0),
+        };
+        if let Ok(mut presence) = link.call("presence.get", json!({})).await {
+            rename_presence(&name, &mut presence);
+            hub.broadcast(&json!({"event": "presence", "data": presence}));
+        }
         remote.change(hub, |state| {
             state.status = Status::Connected;
             state.message = note.clone();
             state.platform = platform.clone();
             state.user_home = user_home.clone();
             state.sessions = sessions;
+            state.share_active = share_active;
+            state.share_online = share_online;
         });
         hub.sessions_changed();
         return Ok(lost);

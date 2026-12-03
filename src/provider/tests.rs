@@ -128,6 +128,7 @@ fn gemini_separates_function_responses_from_user_text_and_handles_edge_cases() {
             kind: UserKind::Input,
             batch: 1,
             images: Vec::new(),
+            sender: None,
         },
         Entry::Assistant(Assistant {
             protocol: Protocol::Gemini,
@@ -157,6 +158,7 @@ fn gemini_separates_function_responses_from_user_text_and_handles_edge_cases() {
             kind: UserKind::Task,
             batch: 2,
             images: Vec::new(),
+            sender: None,
         },
     ];
     let req = build_request(

@@ -102,6 +102,8 @@ pub struct Agent {
     reached_limit: bool,
     /// Tool calls made by the turn under way.
     turn_calls: usize,
+    /// True when the active turn was initiated or steered by a shared web visitor.
+    turn_from_web: bool,
     /// Consecutive failed automatic compactions; the breaker pauses auto-compact.
     compact_failures: u32,
     /// Of the request just made, until its reply is stored.
@@ -228,6 +230,7 @@ impl Agent {
             events,
             from,
             turn_calls: 0,
+            turn_from_web: false,
             compact_failures: 0,
             metrics: None,
         })
@@ -458,6 +461,7 @@ impl Agent {
             stop,
             events: self.events.clone(),
             from: None,
+            from_web: false,
         };
         let output = tools::run_user_command(&command, &id, &context).await;
         self.emit(Event::ToolEnd {
@@ -496,17 +500,21 @@ impl Agent {
     }
 
     fn start_turn(&mut self, message: Option<Outgoing>) -> Result<(), String> {
+        self.turn_from_web = false;
         self.check_instructions()?;
         let Some(message) = message else {
             return Ok(());
         };
+        if message.from_web {
+            self.turn_from_web = true;
+        }
         let text = message.text.clone();
         let kind = if message.goal {
             UserKind::Goal
         } else {
             UserKind::Input
         };
-        self.append_user(message.text, kind, message.images)?;
+        self.append_user_with_sender(message.text, kind, message.images, message.sender)?;
         if kind == UserKind::Input {
             self.push_skill_hint(&text)?;
         }
@@ -568,19 +576,38 @@ impl Agent {
         kind: UserKind,
         images: Vec<Image>,
     ) -> Result<(), String> {
+        self.append_user_with_sender(text, kind, images, None)
+    }
+
+    fn append_user_with_sender(
+        &mut self,
+        text: String,
+        kind: UserKind,
+        images: Vec<Image>,
+        sender: Option<String>,
+    ) -> Result<(), String> {
         let batch = self.session.batch();
         self.append(Entry::User {
             text,
             kind,
             batch,
             images,
+            sender,
         })
     }
 
     fn deliver_steers(&mut self) -> Result<(), String> {
         for message in self.control.take_steers() {
+            if message.from_web {
+                self.turn_from_web = true;
+            }
             let text = message.text.clone();
-            self.append_user(message.text, UserKind::Steer, message.images)?;
+            self.append_user_with_sender(
+                message.text,
+                UserKind::Steer,
+                message.images,
+                message.sender,
+            )?;
             self.emit(Event::UserDelivered {
                 text,
                 kind: UserKind::Steer,
@@ -906,6 +933,7 @@ impl Agent {
             stop: stop.clone(),
             events: self.events.clone(),
             from: self.from.clone(),
+            from_web: self.turn_from_web,
         }
     }
 
@@ -1052,6 +1080,7 @@ impl Agent {
                 kind: UserKind::Notice,
                 batch,
                 images: Vec::new(),
+                sender: None,
             };
             // Normally the request only appends to what was already sent.
             let history = match text_budget {

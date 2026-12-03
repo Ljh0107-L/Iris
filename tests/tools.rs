@@ -38,6 +38,7 @@ fn fixture() -> Fixture {
             stop: CancellationToken::new(),
             events,
             from: None,
+            from_web: false,
         },
     }
 }

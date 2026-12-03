@@ -6,6 +6,7 @@ pub mod files;
 pub mod patch;
 pub mod process;
 mod search;
+pub mod share;
 mod specs;
 pub mod subagent;
 mod web;
@@ -93,6 +94,8 @@ pub struct Toolbox {
     sessions: Mutex<Option<Arc<dyn subagent::SessionTree>>>,
     /// Daemon-backed cron schedule operations (Agent self-wake-ups).
     crons: Mutex<Option<Arc<dyn cron::CronService>>>,
+    /// Daemon-backed whole-host Web Share controls (owner turns only).
+    share: Mutex<Option<Arc<dyn share::ShareService>>>,
     /// What runs in the background.
     pub tasks: Arc<Tasks>,
     /// The history and instructions of the request under way, which a fork
@@ -130,6 +133,7 @@ impl Toolbox {
             parent: None,
             sessions: Mutex::default(),
             crons: Mutex::default(),
+            share: Mutex::default(),
             tasks: Arc::default(),
             sent: Mutex::default(),
             model: Mutex::new((provider, None)),
@@ -160,6 +164,20 @@ impl Toolbox {
 
     pub fn cron_service(&self) -> Option<Arc<dyn cron::CronService>> {
         self.crons
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    pub fn set_share_service(&self, service: Arc<dyn share::ShareService>) {
+        *self
+            .share
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(service);
+    }
+
+    pub fn share_service(&self) -> Option<Arc<dyn share::ShareService>> {
+        self.share
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
@@ -226,6 +244,8 @@ pub struct CallContext {
     pub events: UnboundedSender<Event>,
     /// The subagent making the call, if it is not the conversation's agent.
     pub from: Option<String>,
+    /// True when the active turn was initiated or steered by a shared web visitor.
+    pub from_web: bool,
 }
 
 /// Whether a call may run alongside others like it.
@@ -384,6 +404,9 @@ async fn dispatch(
         "cron_create" => cron::create(arguments, context).await.into(),
         "cron_list" => ToolOutput::ok(cron::list(context)),
         "cron_delete" => cron::delete(arguments, context).await.into(),
+        "share_status" => share::status(context).into(),
+        "share_start" => share::start(arguments, context).await.into(),
+        "share_manage" => share::manage(arguments, context).await.into(),
         "skill" => crate::skills::load(&toolbox.skills, required(arguments, "name")?).into(),
         name if name.starts_with("mcp__") => {
             tokio::select! {

@@ -26,12 +26,53 @@ pub(crate) fn text<'a>(params: &'a Value, key: &str) -> Result<&'a str, String> 
         .ok_or_else(|| format!("missing parameter `{key}`"))
 }
 
+const WEB_FORBIDDEN: [&str; 18] = [
+    "providers.save",
+    "providers.delete",
+    "providers.default",
+    "providers.discover",
+    "hosts.list",
+    "hosts.add",
+    "hosts.remove",
+    "hosts.connect",
+    "hosts.disconnect",
+    "share.status",
+    "share.start",
+    "share.stop",
+    "share.lock",
+    "share.rotate",
+    "share.revoke",
+    "share.config",
+    "remote.configure",
+    "shutdown",
+];
+
+fn sanitize_settings_for_web(mut settings: Value) -> Value {
+    if let Some(list) = settings["providers"].as_array_mut() {
+        for p in list {
+            if let Some(obj) = p.as_object_mut() {
+                obj.remove("base_url");
+                obj.remove("key_source");
+            }
+        }
+    }
+    settings
+}
+
 /// Replies to one request. `session.open` replies itself, so its snapshot and
 /// the events after it stay in order.
 pub async fn handle(hub: &Arc<Hub>, client: u64, request: Value) {
     let id = request["id"].clone();
     let method = request["method"].as_str().unwrap_or_default();
     let params = &request["params"];
+    if hub.web_visitor(client).is_some()
+        && (WEB_FORBIDDEN.contains(&method) || method == "update.prepareRestart")
+    {
+        return hub.send_to(
+            client,
+            &json!({"id": id, "error": {"message": "not allowed from a shared web session"}}),
+        );
+    }
     // What names a host, or something on one, is passed on to it.
     match workspace::route(hub, client, &id, method, params).await {
         Ok(true) => return,
@@ -80,7 +121,14 @@ async fn dispatch(
             })
         }
         "sessions.list" => hub.session_list(),
-        "settings.get" => hub.settings()?,
+        "settings.get" => {
+            let settings = hub.settings()?;
+            if hub.web_visitor(client).is_some() {
+                sanitize_settings_for_web(settings)
+            } else {
+                settings
+            }
+        }
         "providers.save" => {
             providers::save(hub, params)?;
             hub.settings_changed();
@@ -177,9 +225,14 @@ async fn dispatch(
             let entry = params["entry"]
                 .as_u64()
                 .ok_or("missing parameter `entry`")?;
-            host()?
-                .edit(entry, text(params, "text")?.to_string())
-                .await?;
+            let visitor = hub.web_visitor(client);
+            let message = Outgoing {
+                text: text(params, "text")?.to_string(),
+                sender: visitor.as_ref().map(|v| v.name.clone()),
+                from_web: visitor.is_some(),
+                ..Outgoing::default()
+            };
+            host()?.edit(entry, message).await?;
             Value::Null
         }
         "session.fork" => fork(hub, params)?,
@@ -348,13 +401,42 @@ async fn dispatch(
                     .map_err(|e| format!("invalid images: {e}"))?,
             };
             check_images(&images)?;
+            let visitor = hub.web_visitor(client);
             let message = Outgoing {
                 text: text(params, "text")?.to_string(),
                 images,
                 shell: params["shell"].as_bool().unwrap_or(false),
                 goal: false,
+                sender: visitor.as_ref().map(|v| v.name.clone()),
+                from_web: visitor.is_some(),
             };
             host()?.send(message, queue).await?;
+            Value::Null
+        }
+        "share.status" => hub.share.status(),
+        "share.start" => {
+            let has_patch = params.as_object().is_some_and(|o| !o.is_empty());
+            hub.share.start(hub, has_patch.then_some(params)).await?
+        }
+        "share.stop" => hub.share.stop(hub).await?,
+        "share.config" => hub.share.update_config(hub, params)?,
+        "share.lock" => hub
+            .share
+            .set_locked(hub, params["locked"].as_bool().unwrap_or(true))?,
+        "share.rotate" => hub.share.rotate_token(hub)?,
+        "share.revoke" => hub.share.revoke_visitor(hub, text(params, "visitor_id")?)?,
+        "presence.get" => hub.share.presence_json(),
+        "presence.update" => {
+            let visitor = hub.web_visitor(client);
+            let session_id = params["session_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let view = params["view"].as_str().unwrap_or("").to_string();
+            let typing = params["typing"].as_bool();
+            hub.share
+                .update_presence(hub, client, visitor, session_id, view, typing);
             Value::Null
         }
         "session.stop" => {

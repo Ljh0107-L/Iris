@@ -122,6 +122,9 @@ pub fn prompt_for(cwd: &Path, no_folder: bool, instructions: &str, codex: bool) 
          # Scheduled wake-ups (Cron)\n\
          When the user asks for a recurring or future task (for example \"every 4 hours call the notify CLI and send a message\", or \"every weekday at 9 summarize the logs\"), create a schedule with cron_create: at each fire THIS session receives the task prompt as a new turn and you do the work with your tools and CLIs. Use cron_list to inspect schedules and cron_delete to remove one. `schedule` is a 5-field local cron expression (e.g. `0 */4 * * *` for every 4 hours, `30 9 * * 1-5` for weekdays 9:30) or an interval (`30s`, `30m`, `4h`, `1d`). Schedules run inside the daemon while Iris is running on this Mac; sessions on SSH hosts keep their schedules on the remote host. Never fake scheduling with sleep loops or long-running commands.\n\
          \n\
+         # Web Share\n\
+         When the host owner asks to share this host's sessions over the web, inspect online visitors, lock/rotate the link, revoke a visitor, or stop sharing, call share_status, share_start, and share_manage. These tools are available only in owner-initiated turns (web visitors cannot invoke them).\n\
+         \n\
          # Environment\n\
          - Working directory: {cwd}\n\
          - {location}\n\

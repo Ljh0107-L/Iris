@@ -291,7 +291,7 @@ fn common() -> Vec<ToolSpec> {
             json!({
                 "id": {"type": "string", "description": "Session id to update; omit for the current session."},
                 "title": {"type": "string", "description": "New short title (at most 120 characters)."},
-                "description": {"type": "string", "description": "One-line summary of the session's purpose (at most 240 characters)."},
+                "description": {"type": "string", "description": "One-line summary of the session's purpose (at most 240 characters). Pass \"\" to clear."},
             }),
             &[],
         ),
@@ -353,6 +353,7 @@ pub fn specs_for(toolset: Toolset) -> Vec<ToolSpec> {
         Toolset::Codex => codex(),
     };
     specs.extend(common());
+    specs.extend(super::share::specs());
     specs
 }
 

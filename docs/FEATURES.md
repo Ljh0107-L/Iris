@@ -109,6 +109,17 @@
 | 手动停掉的后台任务一律告诉模型 | 完成 | `tests/background.rs::watched_output_wakes_and_a_server_is_left_alone` `tests/background.rs::a_stop_is_told_even_when_the_model_was_reading_the_command` |
 | 右侧栏：上下文占用（重开应用后仍在）和输出速度 | 完成 | `test/ui/stage2.ui.mjs::model services, the Keychain, switching models, context and compaction` `tests/daemon_sessions.rs::a_conversation_opened_again_still_says_how_full_it_is` |
 
+## v1.3.0：SSH 远端整机 Web Share、Schedules V2-A 重构、实时 `+N -M` 行数统计与简介清空
+
+| 功能 | 状态 | 自动测试 |
+|---|---|---|
+| SSH 远端整机 Web Share：未鉴权 Gate 拦截与资产 401 隔离、单链 `#token` 兑换 `HttpOnly; SameSite=Lax` Cookie、IP 限流（429）、WebSocket 同源 `Origin` 校验、高危 RPC 硬拦截与配置脱敏、Lock / Reset link / 单人 Revoke（WS 1008）/ Stop | 完成 | `tests/web_share.rs::web_share_auth_isolation_presence_and_revocation` `src/daemon/share.rs::redeem_rate_limits_and_revokes_individually` `src/daemon/web.rs::origin_check_allows_same_host_and_rejects_cross_origin` |
+| 两种对外方式：Address + Port（支持端口/范围/`$ENV`/`auto` 与自签/自定义 TLS HTTPS）与 URL（静态反代或通用 `publish_command` / `unpublish_command` 本地钩子） | 完成 | `tests/web_share.rs::web_share_publish_command_and_rate_limit` `tests/web_share.rs::web_share_self_signed_https` `src/daemon/share.rs::extract_url_prefers_https_and_strips_decoration` |
+| 桌面端与 Web 端双向 Presence（顶栏在线清单跳转、同 Session 输入提示、Map 节点在线徽标、访客名签与 Watch 观战锁）及 Agent 工具 `share_status` / `share_start` / `share_manage`（内核层对 Web turn 硬拒绝） | 完成 | `tests/web_share.rs::web_share_auth_isolation_presence_and_revocation` `test/ui/stage2.ui.mjs::rename, fork, edit, archive and delete` |
+| 右侧边栏 Schedules V2-A 重构：三列紧凑行（调度主机时刻 + `GMT±H:MM` 时区、纯标题、图标暂停/恢复按钮）与内凹展开抽屉 | 完成 | `src/cron.rs::computes_next_every_four_hours_in_local_time` `tests/cron.rs::an_agent_created_cron_wakes_the_session_and_rpc_manages_it` |
+| `Wrote` / `Edited` / `Patched` 文件行与工作组头行实时流式与完成后精确 `+N -M` 增删行数 | 完成 | `test/transcript.test.mjs::streaming write, edit and patch line counts update dynamically` |
+| `update_session_meta` 传空字符串 `""` 清空 Session `description` | 完成 | `tests/session_meta.rs::agent_can_rename_itself_and_descendant_sessions` |
+
 ## v1.2.2：原样 URL、长程自动唤醒修复、Cron 远端与健壮性、工具同步与远端更新续跑
 
 | 功能 | 状态 | 自动测试 |

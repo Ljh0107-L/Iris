@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use tokio::time::{interval, sleep};
 use tokio_util::sync::CancellationToken;
 
-use crate::cron::{Schedule, format_local};
+use crate::cron::{Schedule, format_local, format_local_time, local_tz_offset};
 use crate::home::Home;
 use crate::message::Outgoing;
 use crate::util;
@@ -67,6 +67,8 @@ impl CronJob {
             "created_at": self.created_at_ms,
             "next_at": self.next_at,
             "next_local": format_local(self.next_at),
+            "next_time": format_local_time(self.next_at),
+            "next_tz": local_tz_offset(self.next_at),
             "last_at": self.last_at_ms,
             "last_status": self.last_status,
             "last_error": self.last_error,

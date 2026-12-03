@@ -145,7 +145,7 @@ export function HostsPage() {
 }
 
 /** Choosing a folder on a host by walking its folders. */
-export function RemoteFolderDialog({ host, onPick, onClose }) {
+export function RemoteFolderDialog({ host, label, onPick, onClose }) {
   const [path, setPath] = useState('');
   const [typed, setTyped] = useState('');
   const [listing, setListing] = useState(null);
@@ -153,11 +153,12 @@ export function RemoteFolderDialog({ host, onPick, onClose }) {
   useEffect(() => {
     let alive = true;
     setError('');
-    api('fs.dirs', { host, path }).then(result => { if (alive) { setListing(result); setTyped(result.path); } }, e => { if (alive) setError(e.message); });
+    api('fs.dirs', { ...(host ? { host } : {}), path }).then(result => { if (alive) { setListing(result); setTyped(result.path); } }, e => { if (alive) setError(e.message); });
     return () => { alive = false; };
   }, [host, path]);
+  const where = label || host;
   return (
-    <Modal title={`Open a folder on ${host}`} width={520} onClose={onClose} footer={<>
+    <Modal title={where ? `Open a folder on ${where}` : 'Open a folder'} width={520} onClose={onClose} footer={<>
       <button className="button" onClick={onClose}>Cancel</button>
       <button className="button primary" disabled={!listing} onClick={() => onPick(listing.path)}>Open this folder</button>
     </>}>

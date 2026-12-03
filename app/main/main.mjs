@@ -278,7 +278,7 @@ else {
   app.whenReady().then(async () => {
     // An app opened from the Dock lacks the PATH the user's shell sets up.
     const environment = testing ? process.env : { ...process.env, ...await resolveShellEnv() };
-    daemon = new Daemon({ command: irisdPath(), env: { ...environment, IRIS_HOME: irisHome } });
+    daemon = new Daemon({ command: irisdPath(), env: { ...environment, IRIS_HOME: irisHome, IRIS_WEB_DIR: join(root, 'dist/renderer') } });
     daemon.on('event', onDaemonEvent);
     daemon.on('disconnected', message => send('connection', { connected: false, message }));
     daemon.on('reconnected', () => send('connection', { connected: true }));

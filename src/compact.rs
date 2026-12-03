@@ -151,6 +151,7 @@ pub fn summary_entry(
         kind: UserKind::Summary,
         batch,
         images: Vec::new(),
+        sender: None,
     }
 }
 

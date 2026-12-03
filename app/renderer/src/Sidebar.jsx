@@ -8,11 +8,13 @@ import {
   askConfirm,
   deleteSession,
   forkSession,
+  logoutWeb,
   newSession,
   notify,
   openEditSheet,
   openSession,
   openSettings,
+  openShare,
   openSpawnSheet,
   renameSession,
   setAppearance,
@@ -101,6 +103,26 @@ export const Sidebar = memo(function Sidebar({ peek = false }) {
   const allSessions = useStore(s => s.sessions);
   const activeId = useStore(s => s.activeId);
   const view = useStore(s => s.view);
+  const webMode = useStore(s => s.webMode);
+  const webHost = useStore(s => s.webHost);
+  const webVisitor = useStore(s => s.webVisitor);
+  const shareOpen = useStore(s => s.shareOpen);
+  const hosts = useStore(s => s.ssh.hosts);
+  const shares = useStore(s => s.shares);
+
+  const { shareActive, shareOnline } = useMemo(() => {
+    if (webMode) return { shareActive: false, shareOnline: 0 };
+    let active = false;
+    let online = 0;
+    for (const h of hosts) {
+      const st = shares[h.name];
+      if (st?.active ?? h.share_active) {
+        active = true;
+        online += st?.online_visitors ?? h.share_online ?? 0;
+      }
+    }
+    return { shareActive: active, shareOnline: online };
+  }, [webMode, hosts, shares]);
 
   const { groups, archived, statsByRoot, activeRootId, runningTotal } = useMemo(() => {
     const active = allSessions.filter(x => !x.archived);
@@ -132,6 +154,13 @@ export const Sidebar = memo(function Sidebar({ peek = false }) {
     <aside className={`sidebar ${peek ? 'peek' : ''}`} style={{ width: sidebarWidth }}>
       {sidebarHandle}
       <div className="sidebar-top drag">
+        {webMode && (
+          <div className="web-identity no-drag" title={webVisitor?.name ? `${webHost} · ${webVisitor.name}` : webHost}>
+            <span className="presence-dot" />
+            <span className="web-identity-host">{webHost || 'Host'}</span>
+            {webVisitor?.name && <span className="web-identity-user">{webVisitor.name}</span>}
+          </div>
+        )}
         <div className="window-tools no-drag">
           <button className="tool-button" onClick={toggleSidebar} aria-label="Hide sidebar" title="Hide sidebar (⌘\)"><Icon name="sidebarToggle" size={18} /></button>
         </div>
@@ -152,13 +181,31 @@ export const Sidebar = memo(function Sidebar({ peek = false }) {
             <span className="nav-shortcut">⌘⇧M</span>
           )}
         </button>
+        {!webMode && (
+          <button className={`nav-item share ${shareOpen ? 'active' : ''}`} onClick={() => openShare(true)} aria-label="Share" aria-pressed={shareOpen} title="Share remote host">
+            <span className="nav-icon"><Icon name="share" size={17} stroke={1.7} /></span>
+            <span>Share</span>
+            {shareActive && (
+              <span className={`nav-pill ${shareOnline > 0 ? 'live' : ''}`} title={shareOnline > 0 ? `${shareOnline} online` : 'Sharing live'}>
+                <span className="presence-dot" />
+                <span>{shareOnline > 0 ? shareOnline : 'Live'}</span>
+              </span>
+            )}
+          </button>
+        )}
       </nav>
       <div className="sidebar-sessions">
         {groups.map(group => <Group key={group.key} group={group} activeRootId={activeRootId} view={view} statsByRoot={statsByRoot} />)}
         {archived.length > 0 && <Group group={{ key: 'archived', project: 'Archived', cwd: 'Archived conversations', items: archived }} activeRootId={activeRootId} view={view} closed />}
       </div>
       <div className="sidebar-foot">
-        <button className="nav-item settings-button" onClick={() => openSettings(true)} aria-label="Settings" title="Settings (⌘,)"><span className="nav-icon"><Icon name="settings" size={20} stroke={1.6} /></span><span>Settings</span></button>
+        {webMode ? (
+          <button className="nav-item settings-button" onClick={logoutWeb} aria-label="Sign out" title="Sign out">
+            <span className="nav-icon"><Icon name="unplug" size={18} stroke={1.6} /></span><span>Sign out</span>
+          </button>
+        ) : (
+          <button className="nav-item settings-button" onClick={() => openSettings(true)} aria-label="Settings" title="Settings (⌘,)"><span className="nav-icon"><Icon name="settings" size={20} stroke={1.6} /></span><span>Settings</span></button>
+        )}
         <button className="tool-button appearance-toggle" onClick={() => setAppearance(appearance === 'dark' ? 'light' : 'dark')} aria-label={`Switch to ${appearance === 'dark' ? 'light' : 'dark'} theme`} title={`${appearance === 'dark' ? 'Light' : 'Dark'} appearance`}><Icon name={appearance === 'dark' ? 'sun' : 'moon'} size={15} /></button>
       </div>
     </aside>

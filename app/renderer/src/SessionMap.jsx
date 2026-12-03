@@ -1,11 +1,13 @@
 // Session Map: clean Perfetto-style damped pan/zoom canvas of first-class session trees.
-import { useCallback, useEffect, useMemo, useRef } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Icon } from './Icons.jsx';
 import { chosenModel, modelName } from './model-settings.js';
-import { computeMapLayout, relativeAge, sessionStateOf } from './session-tree.js';
+import { buildTreeIndex, computeMapLayout, relativeAge, sessionStateOf } from './session-tree.js';
 import {
+  allPresenceEntries,
   askConfirm,
   deleteSession,
+  isSelfPresence,
   newSession,
   notify,
   openEditSheet,
@@ -27,17 +29,61 @@ function modelTone(provider, model) {
   return MODEL_TONES[h % MODEL_TONES.length];
 }
 
+function viewerLabel(viewers, sessionId) {
+  if (!viewers?.length) return '';
+  const typing = viewers.find(v => v.typing_session === sessionId);
+  if (typing) {
+    return viewers.length > 1 ? `${typing.name} +${viewers.length - 1} · typing…` : `${typing.name} · typing…`;
+  }
+  return viewers.length > 1 ? `${viewers[0].name} +${viewers.length - 1}` : viewers[0].name;
+}
+
 export function SessionMap() {
   const sessions = useStore(s => s.sessions.filter(x => !x.archived));
   const activeId = useStore(s => s.activeId);
   const scope = useStore(s => s.mapScope);
   const mapFocus = useStore(s => s.mapFocus);
   const providers = useStore(s => s.providers);
+  const presence = useStore(s => s.presence);
+  const webMode = useStore(s => s.webMode);
+  const webVisitor = useStore(s => s.webVisitor);
+
+  const [mobile, setMobile] = useState(() => window.innerWidth < 768);
+  useEffect(() => {
+    const update = () => setMobile(window.innerWidth < 768);
+    window.addEventListener('resize', update);
+    return () => window.removeEventListener('resize', update);
+  }, []);
+
+  const viewersBySession = useMemo(() => {
+    const map = new Map();
+    const selfCtx = { webMode, webVisitor };
+    for (const entry of allPresenceEntries({ presence })) {
+      if (!entry.session_id || isSelfPresence(entry, selfCtx)) continue;
+      if (!map.has(entry.session_id)) map.set(entry.session_id, []);
+      map.get(entry.session_id).push(entry);
+    }
+    return map;
+  }, [presence, webMode, webVisitor]);
 
   const layout = useMemo(
     () => computeMapLayout(sessions, scope, activeId),
     [sessions, scope, activeId],
   );
+
+  const mobileRows = useMemo(() => {
+    if (!mobile) return [];
+    const index = buildTreeIndex(sessions);
+    const currentRoot = activeId ? index.rootOf(activeId) : index.roots[0] ?? null;
+    const roots = scope === 'current' && currentRoot ? [currentRoot] : index.roots;
+    const rows = [];
+    const walk = (s, depth) => {
+      rows.push({ session: s, depth });
+      for (const child of index.childrenOf.get(s.id) ?? []) walk(child, depth + 1);
+    };
+    for (const root of roots) walk(root, 0);
+    return rows;
+  }, [mobile, sessions, scope, activeId]);
 
   const viewportRef = useRef(null);
   const stageRef = useRef(null);
@@ -280,6 +326,44 @@ export function SessionMap() {
           <div className="map-empty-title">No sessions yet</div>
           <button type="button" className="button primary" onClick={newSession}>New session</button>
         </div>
+      ) : mobile ? (
+        <div className="map-mobile-list" role="list" aria-label="Sessions">
+          {mobileRows.map(({ session: s, depth }) => {
+            const state = sessionStateOf(s);
+            const { model } = chosenModel(providers, s.provider, s.model);
+            const mLabel = s.model ? modelName(model, s.model) : (s.provider || 'Default');
+            const title = s.title || 'New conversation';
+            const viewers = viewersBySession.get(s.id);
+            return (
+              <button
+                key={s.id}
+                type="button"
+                role="listitem"
+                data-session-id={s.id}
+                className={`map-mobile-card ${depth === 0 ? 'is-root' : ''} ${s.id === activeId ? 'active-session' : ''} state-${state}`}
+                style={{ '--depth': Math.min(depth, 4) }}
+                onClick={() => openSession(s.id)}
+              >
+                <div className="map-node-head">
+                  <span className={`tree-dot ${state}`} />
+                  <span className="map-node-title">{title}</span>
+                  {viewers?.length > 0 && (
+                    <span className="map-viewer-inline">
+                      <span className="presence-dot" />
+                      <span>{viewerLabel(viewers, s.id)}</span>
+                    </span>
+                  )}
+                </div>
+                {s.description && <div className="map-node-desc">{s.description}</div>}
+                <div className="map-node-foot">
+                  <span className={`map-model-chip ${modelTone(s.provider, s.model)}`}>{mLabel}</span>
+                  <span className="spacer" />
+                  <span className="map-node-age">{relativeAge(s.updated)}</span>
+                </div>
+              </button>
+            );
+          })}
+        </div>
       ) : (
         <div ref={stageRef} className="map-stage">
           {scope === 'all' && layout.clusters.map(c => (
@@ -306,6 +390,7 @@ export function SessionMap() {
             const { model } = chosenModel(providers, s.provider, s.model);
             const mLabel = s.model ? modelName(model, s.model) : (s.provider || 'Default');
             const title = s.title || 'New conversation';
+            const viewers = viewersBySession.get(s.id);
             return (
               <div
                 key={s.id}
@@ -319,6 +404,12 @@ export function SessionMap() {
                   if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openSession(s.id); }
                 }}
               >
+                {viewers?.length > 0 && (
+                  <div className="map-viewer-pill" title={viewers.map(v => v.name).join(', ')}>
+                    <span className="presence-dot" />
+                    <span>{viewerLabel(viewers, s.id)}</span>
+                  </div>
+                )}
                 <div className="map-node-actions">
                   <button
                     type="button"
@@ -387,11 +478,13 @@ export function SessionMap() {
         </div>
       )}
 
-      <div className="map-zoom" aria-label="Zoom controls">
-        <button type="button" aria-label="Zoom out" onClick={() => zoomStep(1 / 1.3)}>−</button>
-        <button type="button" onClick={() => fitBounds(false)}>Fit</button>
-        <button type="button" aria-label="Zoom in" onClick={() => zoomStep(1.3)}>+</button>
-      </div>
+      {!mobile && (
+        <div className="map-zoom" aria-label="Zoom controls">
+          <button type="button" aria-label="Zoom out" onClick={() => zoomStep(1 / 1.3)}>−</button>
+          <button type="button" onClick={() => fitBounds(false)}>Fit</button>
+          <button type="button" aria-label="Zoom in" onClick={() => zoomStep(1.3)}>+</button>
+        </div>
+      )}
     </section>
   );
 }

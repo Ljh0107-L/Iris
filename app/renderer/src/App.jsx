@@ -10,6 +10,7 @@ import { RunningPill } from './TasksUI.jsx';
 import { SessionMap } from './SessionMap.jsx';
 import { SessionSheets } from './SessionSheets.jsx';
 import { SettingsPage } from './Settings.jsx';
+import { ShareModal } from './ShareModal.jsx';
 import { FilePane } from './FilePane.jsx';
 import { TerminalPanel } from './TerminalPanel.jsx';
 import { Modal, Popover, Spinner, Trigger } from './ui.jsx';
@@ -22,6 +23,7 @@ import {
   closeConfirm,
   dismissNotice,
   getState,
+  isSelfPresence,
   loadProviders,
   notify,
   openEditSheet,
@@ -29,15 +31,19 @@ import {
   openMap,
   openSession,
   openSettings,
+  presenceEntriesForHost,
+  presenceHostKey,
   renameSession,
   runCommand,
   sendMessage,
   set as setStore,
   setFilePaneOpen,
   setSidebarAuto,
+  setWatchOnly,
   sidebarShown,
   startSession,
   stopSession,
+  syncPresence,
   toggleMap,
   toggleSidebar,
   useStore,
@@ -70,6 +76,8 @@ function NewSessionView() {
   const providers = useStore(s => s.providers.providers);
   const configError = useStore(s => s.configError);
   const home = useStore(s => s.daemon?.home);
+  const webMode = useStore(s => s.webMode);
+  const watchOnly = useStore(s => s.watchOnly);
   const ready = providers.length > 0 && !configError;
   return (
     <div className="new-session">
@@ -81,16 +89,18 @@ function NewSessionView() {
             <div className="config-error-title"><Icon name="alert" size={15} /> Iris cannot read its settings file</div>
             <pre>{configError}</pre>
             <div className="config-error-actions">
-              <button type="button" className="button small" onClick={() => api('shell.showInFolder', { path: `${home}/config.toml` })}>Show in Finder</button>
+              {!webMode && <button type="button" className="button small" onClick={() => api('shell.showInFolder', { path: `${home}/config.toml` })}>Show in Finder</button>}
               <button type="button" className="button small primary" onClick={() => loadProviders()}>Read it again</button>
             </div>
           </div>}
-          {!ready && !configError && <p className="welcome-start">To start, <button type="button" className="welcome-link" onClick={() => openSettings(true, 'providers')}>add a model</button>.</p>}
+          {!ready && !configError && (webMode
+            ? <p className="welcome-start">No models configured on this host.</p>
+            : <p className="welcome-start">To start, <button type="button" className="welcome-link" onClick={() => openSettings(true, 'providers')}>add a model</button>.</p>)}
         </div>
         <div className="dock new-session-dock">
           <div className="composer-shell">
             <NewSessionTrayHead />
-            <Composer draftKey="new" cwd={cwd} host={host} autoFocus disabled={!ready} placeholder="Ask anything, @ to mention, / for actions" onSubmit={startSession} footer={<ComposerBar />} />
+            <Composer draftKey="new" cwd={cwd} host={host} autoFocus disabled={!ready || watchOnly} placeholder={watchOnly ? 'Watch mode — click Watch to send messages' : 'Ask anything, @ to mention, / for actions'} onSubmit={startSession} footer={<ComposerBar />} />
           </div>
         </div>
       </div>
@@ -161,11 +171,99 @@ function useEscapeStops(sessionId, running) {
   }, [sessionId, running]);
 }
 
+function TypingBar({ session }) {
+  const webMode = useStore(s => s.webMode);
+  const webVisitor = useStore(s => s.webVisitor);
+  const presence = useStore(s => s.presence);
+  const hostKey = webMode ? '__local__' : (session?.host ?? null);
+  const entries = presenceEntriesForHost({ presence }, hostKey);
+  const typers = entries.filter(e => e.typing_session === session.id && !isSelfPresence(e, { webMode, webVisitor }));
+  if (!typers.length) return null;
+  const names = typers.length === 1
+    ? typers[0].name
+    : typers.length === 2
+      ? `${typers[0].name} and ${typers[1].name}`
+      : `${typers[0].name} and ${typers.length - 1} others`;
+  return (
+    <div className="typing-bar" role="status">
+      <span className="presence-dot" />
+      <span>{names} {typers.length === 1 ? 'is' : 'are'} typing…</span>
+    </div>
+  );
+}
+
+function PresencePill({ session }) {
+  const webMode = useStore(s => s.webMode);
+  const webVisitor = useStore(s => s.webVisitor);
+  const presence = useStore(s => s.presence);
+  const sessions = useStore(s => s.sessions);
+  const hostKey = presenceHostKey({ webMode }, session);
+  const entries = presenceEntriesForHost({ presence }, hostKey);
+  const selfCtx = { webMode, webVisitor };
+  const others = entries.filter(e => !isSelfPresence(e, selfCtx));
+  if (!entries.length || (!webMode && !others.length)) return null;
+  const hereCount = session ? entries.filter(e => e.session_id === session.id).length : 0;
+  const label = session && hereCount > 1 && hereCount < entries.length
+    ? `${hereCount} here · ${entries.length} online`
+    : `${entries.length} online`;
+  const titleOf = sid => sessions.find(s => s.id === sid)?.title || 'Session';
+  return (
+    <Trigger
+      width={280}
+      placement="bottom-end"
+      label="People online"
+      className="header-pill presence-pill"
+      title={label}
+      menu={close => (
+        <div className="presence-popover">
+          <div className="presence-popover-head">
+            <span>Online</span>
+            <span className="presence-popover-count">{entries.length}</span>
+          </div>
+          <div className="presence-list">
+            {entries.map(e => {
+              const self = isSelfPresence(e, selfCtx);
+              const typing = Boolean(e.typing_session);
+              return (
+                <div key={e.client_id} className="presence-row">
+                  <span className="presence-dot" />
+                  <div className="presence-row-main">
+                    <div className="presence-name">
+                      <span>{e.name}</span>
+                      {self && <span className="presence-tag">you</span>}
+                      {!self && e.role === 'owner' && <span className="presence-tag">host</span>}
+                    </div>
+                    {e.session_id ? (
+                      <button
+                        type="button"
+                        className="presence-where link"
+                        onClick={() => { close(); openSession(e.session_id); }}
+                      >
+                        {e.session_id === session?.id ? 'Here' : titleOf(e.session_id)}{typing ? ' · typing…' : ''}
+                      </button>
+                    ) : (
+                      <div className="presence-where">{e.view === 'map' ? 'Map' : 'New session'}</div>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
+    >
+      <span className="presence-dot" />
+      <span>{label}</span>
+    </Trigger>
+  );
+}
+
 function SessionView({ session }) {
   const transcript = useStore(s => s.transcripts[session.id]) ?? emptyTranscript();
   const rightPanel = useStore(s => s.rightPanel);
   const filePaneOpen = useStore(s => s.filePaneOpen);
   const terminalOpen = useStore(s => s.terminalOpen);
+  const watchOnly = useStore(s => s.watchOnly);
   const filePaneMax = useStore(s => s.filePaneMax) && filePaneOpen;
   useEffect(() => {
     const onOpen = e => openFile(session.id, e.detail);
@@ -182,7 +280,8 @@ function SessionView({ session }) {
   useEffect(() => { if (findRequest) { setFindOpen(true); setStore({ findRequest: null }); } }, [findRequest]);
   useEscapeStops(session.id, transcript.running || transcript.compacting);
   const pending = transcript.queue.steers.length + transcript.queue.followups.length;
-  const placeholder = session.offline ? `Waiting for ${session.host}`
+  const placeholder = watchOnly ? 'Watch mode — click Watch to send messages'
+    : session.offline ? `Waiting for ${session.host}`
     : transcript.asks.length ? 'Answer above, or type what to do instead'
     : transcript.running ? '↵ to send now · ⇥ to queue · esc to stop' : 'Ask anything, @ to mention, / for actions';
   const empty = transcript.loaded && !transcript.entries.length && !transcript.reply && !transcript.running && !transcript.error && !transcript.notes.length;
@@ -197,8 +296,9 @@ function SessionView({ session }) {
             <ConnectionBanner />
             {session.host && <HostBanner name={session.host} />}
             <GoalBar sessionId={session.id} goal={transcript.goal} />
-            <Composer sessionId={session.id} draftKey={session.id} key={session.id} running={transcript.running && !session.offline} pending={pending} autoFocus placeholder={placeholder}
-              disabled={!!session.offline} onSubmit={(text, options) => sendMessage(session.id, text, options)} footer={<ComposerBar session={session} />} />
+            <TypingBar session={session} />
+            <Composer sessionId={session.id} draftKey={session.id} key={session.id} running={transcript.running && !session.offline && !watchOnly} pending={pending} autoFocus placeholder={placeholder}
+              disabled={!!session.offline || watchOnly} onSubmit={(text, options) => sendMessage(session.id, text, options)} footer={<ComposerBar session={session} />} />
           </div>
         </div>
         {terminalOpen && <TerminalPanel session={session} />}
@@ -235,6 +335,8 @@ function Header({ session, view }) {
   const rightPanel = useStore(s => s.rightPanel);
   const filePaneOpen = useStore(s => s.filePaneOpen);
   const terminalOpen = useStore(s => s.terminalOpen);
+  const webMode = useStore(s => s.webMode);
+  const watchOnly = useStore(s => s.watchOnly);
   const detailsShown = rightPanel && !filePaneOpen;
   const sidebar = useStore(sidebarShown);
   const anchor = useRef(null);
@@ -315,11 +417,24 @@ function Header({ session, view }) {
           <SessionMenuItems session={session} close={() => setMenu(false)} onRename={() => { setTitle(session.title); setRenaming(true); }} />
         </Popover>
         <div className="main-tools no-drag">
+          <PresencePill session={session} />
+          {webMode && (
+            <button
+              type="button"
+              className={`header-pill head-action-pill watch-pill ${watchOnly ? 'on' : ''}`}
+              onClick={() => setWatchOnly(!watchOnly)}
+              aria-pressed={watchOnly}
+              title={watchOnly ? 'Watch mode on (read-only)' : 'Switch to Watch mode (read-only)'}
+            >
+              <Icon name="eye" size={14} />
+              <span>Watch</span>
+            </button>
+          )}
           <RunningPill session={session} />
           <ContextPill session={session} />
           <button
             type="button"
-            className="header-pill head-action-pill"
+            className="header-pill head-action-pill hide-mobile"
             onClick={() => openEditSheet(session.id)}
             aria-label="Edit session"
             title="Edit title and description"
@@ -329,7 +444,7 @@ function Header({ session, view }) {
           </button>
           <button
             type="button"
-            className="header-pill head-action-pill"
+            className="header-pill head-action-pill hide-mobile"
             onClick={() => openMap({ focusId: rootId })}
             aria-label="Open in Map"
             title="Open in Session Map (⌘⇧M)"
@@ -337,11 +452,25 @@ function Header({ session, view }) {
             <Icon name="map" size={14} />
             <span>Map</span>
           </button>
-          <button className={`tool-button ${terminalOpen ? 'on' : ''}`} onClick={() => setStore({ terminalOpen: !terminalOpen })} aria-label="Terminal" aria-pressed={terminalOpen} title="Terminal (⌃`)"><Icon name="terminalPanel" size={16} /></button>
-          <button className={`tool-button ${filePaneOpen ? 'on' : ''}`} onClick={() => setFilePaneOpen(!filePaneOpen)} aria-label="Files" aria-pressed={filePaneOpen} title="Files"><Icon name="folder" size={16} /></button>
+          <button className={`tool-button hide-mobile ${terminalOpen ? 'on' : ''}`} onClick={() => setStore({ terminalOpen: !terminalOpen })} aria-label="Terminal" aria-pressed={terminalOpen} title="Terminal (⌃`)"><Icon name="terminalPanel" size={16} /></button>
+          <button className={`tool-button hide-mobile ${filePaneOpen ? 'on' : ''}`} onClick={() => setFilePaneOpen(!filePaneOpen)} aria-label="Files" aria-pressed={filePaneOpen} title="Files"><Icon name="folder" size={16} /></button>
           <button className={`tool-button ${detailsShown ? 'on' : ''}`} onClick={() => setStore({ rightPanel: !detailsShown, filePaneOpen: false, filePaneMax: false })} aria-label="Conversation details" aria-pressed={detailsShown} title="Conversation details"><Icon name="panel" size={16} /></button>
         </div>
-      </> : null}
+      </> : webMode ? (
+        <div className="main-tools no-drag">
+          <PresencePill session={null} />
+          <button
+            type="button"
+            className={`header-pill head-action-pill watch-pill ${watchOnly ? 'on' : ''}`}
+            onClick={() => setWatchOnly(!watchOnly)}
+            aria-pressed={watchOnly}
+            title={watchOnly ? 'Watch mode on (read-only)' : 'Switch to Watch mode (read-only)'}
+          >
+            <Icon name="eye" size={14} />
+            <span>Watch</span>
+          </button>
+        </div>
+      ) : null}
     </header>
   );
 }
@@ -379,7 +508,17 @@ export function App() {
     return () => window.removeEventListener('keydown', onKey);
   }, []);
   const session = view === 'session' ? sessions.find(s => s.id === activeId) : null;
-  useEffect(() => { document.title = view === 'map' ? 'Iris — Map' : (session?.title || 'Iris'); }, [view, session?.title]);
+  const webMode = useStore(s => s.webMode);
+  const webHost = useStore(s => s.webHost);
+  const hostsShareKey = useStore(s => s.ssh.hosts.map(h => `${h.name}:${h.status}:${h.share_active ? 1 : 0}`).join('|'));
+  const sharesActiveKey = useStore(s => Object.entries(s.shares).map(([k, v]) => `${k}:${v?.active ? 1 : 0}`).join('|'));
+  useEffect(() => {
+    if (ready) syncPresence();
+  }, [ready, view, activeId, webMode, hostsShareKey, sharesActiveKey]);
+  useEffect(() => {
+    const base = webMode && webHost ? `Iris · ${webHost}` : 'Iris';
+    document.title = view === 'map' ? `${base} — Map` : (session?.title || base);
+  }, [view, session?.title, webMode, webHost]);
   const connection = useStore(s => s.connection);
   if (!ready) return <div className="app loading">{!connection.connected && <div className="block-error">{connection.message}</div>}</div>;
   return (
@@ -393,6 +532,7 @@ export function App() {
           : <NewSessionView />}
       </main>
       {settingsOpen && <SettingsPage />}
+      <ShareModal />
       <SessionSheets />
       <ConfirmHost />
       <UpdateProgress />

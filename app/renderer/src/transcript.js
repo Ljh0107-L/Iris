@@ -150,7 +150,7 @@ function userBlock(id, at, entry) {
   if (forked) text = forked[1];
   const attached = ATTACHED.exec(text);
   if (attached) { files = attached[1].trim().split('\n').map(line => line.replace(/^- /, '')); text = text.slice(0, attached.index); }
-  return { kind: 'user', key: `u${id}`, text, files, images: (entry.images ?? []).map(i => ({ data: i.data, mimeType: i.media_type })), entryId: id, at, ...(entry.kind === 'steer' ? { steer: true } : {}) };
+  return { kind: 'user', key: `u${id}`, text, files, images: (entry.images ?? []).map(i => ({ data: i.data, mimeType: i.media_type })), entryId: id, at, ...(entry.kind === 'steer' ? { steer: true } : {}), ...(entry.sender ? { sender: entry.sender } : {}) };
 }
 
 // Calls with a card or timeline row of their own instead of a folded step.
@@ -309,7 +309,7 @@ export function displayBlocks(t, tools = toolStates(t)) {
     else if (block.type === 'thinking') { if (block.text.trim()) push({ kind: 'thinking', key, text: block.text.trim(), streaming: last }); }
     else if (!CARDS[block.name]) {
       if (!group) group = { kind: 'tools', key: `g${key}`, calls: [] };
-      group.calls.push({ ...toCall(key, block.name, partialArguments(block.arguments)), writing: true });
+      group.calls.push({ ...toCall(key, block.name, partialArguments(block.arguments)), writing: true, rawArgs: block.arguments });
     }
   });
   notesUpTo(Infinity);
@@ -462,7 +462,7 @@ export function changesOf(messages, tools = {}) {
   for (const m of messages) {
     if (m.role !== 'assistant') continue;
     for (const c of m.content ?? []) {
-      if (c?.type !== 'toolCall' || !['edit', 'write'].includes(c.name)) continue;
+      if ((c?.type && c.type !== 'toolCall') || !['edit', 'write'].includes(c?.name)) continue;
       if (tools[c.id]?.status !== 'done') continue;
       const a = c.arguments ?? {};
       const path = a.path ?? a.file_path;

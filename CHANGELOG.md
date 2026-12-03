@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.3.0
+
+Whole-host Web Share for SSH remote machines, redesigned Schedules panel with host timezone, live file diff counts, and clearing session descriptions:
+
+- **Whole-host Web Share for SSH remote hosts**: share all sessions on any connected SSH host via a single link (`#token=<high-entropy-token>`) directly from the remote `irisd` — the link stays live 24/7 even after you close the Mac app. Visitors enter a display name on the minimal Gate page to redeem an `HttpOnly; SameSite=Lax` cookie (immediately clearing `#token` from the URL bar) and see the full Iris workspace with mobile responsiveness (`< 768px` drawer & vertical Session Map tree) and a read-only *Watch* toggle. Supports two exposure modes: **Address + Port** (fixed port, range, `$ENV_VAR`, or `auto`, with optional self-signed or custom TLS HTTPS) and **URL** (static reverse-proxy origin or generic `publish_command` / `unpublish_command` local hooks).
+- **Strong authentication, isolation, and real-time collaborative presence**: unauthenticated requests to non-`/` routes return 401 without serving app assets; invite redemption enforces constant-time comparison and per-IP rate limiting (5 failures / 60s -> 429); WebSocket upgrades enforce same-origin `Origin` checks; web visitors are hard-blocked from sensitive RPCs (`providers.*`, `hosts.*`, `share.*`, `remote.configure`, `shutdown`) with sanitized settings; and web-triggered turns cannot call Agent `share_*` tools at the kernel level. Supports *Lock* (block new visitors while keeping online ones), *Reset link* (rotate token without dropping online visitors), single-visitor *Revoke* (immediate WebSocket 1008 disconnect + cookie invalidation), and *Stop*. Both desktop owner and web visitors share live bidirectional presence (online header popover with jump-to-session, `Alice is typing…` bar, Map node viewer pills, and message sender attribution).
+- **Agent sharing tools & sidebar icons**: added `share_status`, `share_start`, and `share_manage` for owner-initiated turns so you can ask the Agent to start/stop/lock/rotate/revoke sharing directly. Added the **Share** sidebar entry below **Map** (desktop only, with live online visitor pill), moved the connected-nodes icon to **Share**, and gave **Map** a dedicated box-node tree icon.
+- **Redesigned Schedules panel (V2-A) with host timezone**: simplified the right-sidebar *Schedules* card into compact 3-column rows (`HH:MM` + scheduler host `GMT±H:MM` timezone, clean 2-line title, icon Pause/Resume button) that expand into an inset drawer showing the full prompt, KV schedule summary (`Repeat` / `Next` / `Runs`), and `Run now` / `Pause` / delete actions.
+- **Live `+N -M` line change counters**: `Wrote`, `Edited`, and `Patched` rows and work-group headers now display green/red line additions and removals dynamically while tool arguments stream, settling to exact diff counts on completion.
+- **`update_session_meta` clears descriptions**: passing `description: ""` now clears an existing session description instead of being ignored.
+
 ## 1.2.2
 
 Verbatim provider URLs, autonomous long-running session reliability, Cron fixes, upgraded tool declarations, and automatic remote daemon restarts:

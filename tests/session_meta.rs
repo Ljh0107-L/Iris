@@ -56,7 +56,8 @@ async fn agent_can_rename_itself_and_descendant_sessions() {
     client.drop_pending();
 
     // Turn 1: rename this session (no id). Turn 2: rename the descendant.
-    // Turn 3: attempt the unrelated session -> tool error, then the model replies.
+    // Turn 3: clear the descendant's description with "".
+    // Turn 4: attempt the unrelated session -> tool error, then the model replies.
     world.server.push(reply(vec![call(
         "update_session_meta",
         json!({"title": "Workspace", "description": "The main orchestration session"}),
@@ -64,6 +65,10 @@ async fn agent_can_rename_itself_and_descendant_sessions() {
     world.server.push(reply(vec![call(
         "update_session_meta",
         json!({"id": child_id, "title": "Worker 2 · Parser", "description": "parser pass 2"}),
+    )]));
+    world.server.push(reply(vec![call(
+        "update_session_meta",
+        json!({"id": child_id, "description": ""}),
     )]));
     world.server.push(reply(vec![call(
         "update_session_meta",
@@ -92,10 +97,11 @@ async fn agent_can_rename_itself_and_descendant_sessions() {
     assert_eq!(root_info["description"], "The main orchestration session");
     assert_eq!(root_info["renamed"], true);
 
-    // The descendant rename lands while the child exists.
+    // The descendant rename and explicit empty description clear both land.
     for _ in 0..200 {
         let list = list_sessions(&mut client).await;
-        if find(&list, &child_id)["title"] == "Worker 2 · Parser" {
+        let info = find(&list, &child_id);
+        if info["title"] == "Worker 2 · Parser" && info["description"] == "" {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -103,7 +109,7 @@ async fn agent_can_rename_itself_and_descendant_sessions() {
     let list = list_sessions(&mut client).await;
     let child_info = find(&list, &child_id);
     assert_eq!(child_info["title"], "Worker 2 · Parser");
-    assert_eq!(child_info["description"], "parser pass 2");
+    assert_eq!(child_info["description"], "");
     assert_eq!(child_info["parent_id"], root);
 
     // The unrelated session is untouched by the rejected call.

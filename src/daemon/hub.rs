@@ -27,11 +27,16 @@ use super::cron::CronStore;
 use super::host::{Host, lock};
 use super::info::{self, Info};
 use super::remote::Remotes;
+use super::share::{ShareManager, WebVisitor};
 use super::terminal;
 
 struct Client {
     out: UnboundedSender<String>,
     watching: HashSet<String>,
+    /// Present when this client came in over the built-in Web Share WebSocket.
+    visitor: Option<WebVisitor>,
+    /// Cancelling kicks a web visitor off immediately (Revoke / Stop).
+    kick: Option<CancellationToken>,
 }
 
 /// Everything an agent needs to talk to a model.
@@ -96,6 +101,8 @@ pub struct Hub {
     pub pushed: Mutex<Option<Pushed>>,
     /// Persistent Agent-created cron schedules.
     pub crons: Arc<CronStore>,
+    /// Whole-host Web Share state, auth, rate-limiting and live presence.
+    pub share: Arc<ShareManager>,
     /// The update-resume marker consumed by this daemon at startup (for the UI toast).
     last_resume: Mutex<Option<super::update_resume::ResumeMarker>>,
     /// Flips to true once `remote.configure` has delivered pushed settings.
@@ -109,6 +116,7 @@ pub struct Hub {
 impl Hub {
     pub fn new(home: Home) -> Arc<Hub> {
         let crons = CronStore::load(&home);
+        let share = ShareManager::load(&home);
         let (configured, _) = tokio::sync::watch::channel(false);
         Arc::new(Hub {
             secrets: secrets::open(home.root()),
@@ -119,6 +127,7 @@ impl Hub {
             remotes: Remotes::default(),
             pushed: Mutex::default(),
             crons,
+            share,
             last_resume: Mutex::default(),
             configured,
             build: std::env::current_exe()
@@ -147,12 +156,60 @@ impl Hub {
             Client {
                 out,
                 watching: HashSet::new(),
+                visitor: None,
+                kick: None,
             },
         );
     }
 
+    pub fn connect_visitor(
+        &self,
+        client: u64,
+        out: UnboundedSender<String>,
+        visitor: WebVisitor,
+        kick: CancellationToken,
+    ) {
+        lock(&self.clients).insert(
+            client,
+            Client {
+                out,
+                watching: HashSet::new(),
+                visitor: Some(visitor),
+                kick: Some(kick),
+            },
+        );
+    }
+
+    pub fn web_visitor(&self, client: u64) -> Option<WebVisitor> {
+        lock(&self.clients)
+            .get(&client)
+            .and_then(|c| c.visitor.clone())
+    }
+
     pub fn disconnect(&self, client: u64) {
         lock(&self.clients).remove(&client);
+    }
+
+    pub fn disconnect_visitor(&self, visitor_id: &str) {
+        let kicks: Vec<CancellationToken> = lock(&self.clients)
+            .values()
+            .filter(|c| c.visitor.as_ref().is_some_and(|v| v.id == visitor_id))
+            .filter_map(|c| c.kick.clone())
+            .collect();
+        for token in kicks {
+            token.cancel();
+        }
+    }
+
+    pub fn disconnect_all_visitors(&self) {
+        let kicks: Vec<CancellationToken> = lock(&self.clients)
+            .values()
+            .filter(|c| c.visitor.is_some())
+            .filter_map(|c| c.kick.clone())
+            .collect();
+        for token in kicks {
+            token.cancel();
+        }
     }
 
     pub fn watch(&self, client: u64, session: &str) {
@@ -186,6 +243,16 @@ impl Hub {
         let text = message.to_string();
         for client in lock(&self.clients).values() {
             let _ = client.out.send(text.clone());
+        }
+    }
+
+    /// Broadcasts only to host-owner clients (Unix socket / SSH attach), never to web visitors.
+    pub fn broadcast_owners(&self, message: &Value) {
+        let text = message.to_string();
+        for client in lock(&self.clients).values() {
+            if client.visitor.is_none() {
+                let _ = client.out.send(text.clone());
+            }
         }
     }
 

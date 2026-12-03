@@ -62,6 +62,10 @@ pub struct Outgoing {
     pub shell: bool,
     /// Sent on the goal's behalf. The user cannot take it back.
     pub goal: bool,
+    /// Display name when sent by a shared web visitor (None for the host owner).
+    pub sender: Option<String>,
+    /// True when initiated by a shared web visitor (blocks host-only tools).
+    pub from_web: bool,
 }
 
 impl Outgoing {
@@ -237,6 +241,8 @@ pub enum Entry {
         batch: u64,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<Image>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sender: Option<String>,
     },
     Assistant(Assistant),
     ToolResult {

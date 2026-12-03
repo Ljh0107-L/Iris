@@ -7,10 +7,11 @@ import { api, compactSession, editMessage, lastActivityAt, notify, onFollowReque
 import { VirtualHistory } from './VirtualHistory.jsx';
 import { historyBookmark, restoreHistoryBookmark } from './history-scroll.js';
 import { ImagePreview } from './ImagePreview.jsx';
-import { changeStats, hunkLines } from './diffs.js';
+import { changeStats, hunkLines, liveCallStats } from './diffs.js';
 import { Composer } from './Composer.jsx';
 import { AskCard } from './Asks.jsx';
 import { RewindDialog } from './Rewind.jsx';
+import { copyText } from './web-bridge.js';
 
 // Disclosure state belongs to the transcript, not a transient grouped row. A streamed thought can
 // become a work group, and groups can split when text arrives. Preserve the user's choices by step ID.
@@ -147,6 +148,9 @@ export function describeCall(call) {
     case 'cron_create': return { verb: 'Scheduled', subject: firstWords(a.name || a.schedule) };
     case 'cron_list': return { verb: 'Checked', subject: 'schedules' };
     case 'cron_delete': return { verb: 'Deleted', subject: `schedule ${a.id ?? ''}` };
+    case 'share_status': return { verb: 'Checked', subject: 'Web Share' };
+    case 'share_start': return { verb: 'Started', subject: 'Web Share' };
+    case 'share_manage': return { verb: 'Updated', subject: `Web Share (${a.action ?? 'manage'})` };
     case 'spawn_agent': return { verb: 'Spawned', subject: firstWords(a.description) };
     case 'update_plan': return { verb: 'Updated', subject: 'the task list' };
     case 'skill': return { verb: 'Used skill', subject: a.name ?? 'skill' };
@@ -199,7 +203,7 @@ function ToolCall({ call, tool, bare = false }) {
   const a = call.arguments ?? {};
   const filePath = ['read', 'edit', 'write'].includes(call.name) && !failed ? a.path : null;
   const hunks = call.writing ? [] : call.name === 'edit' ? editHunks(a) : call.name === 'write' && typeof a.content === 'string' ? [{ oldText: null, newText: a.content }] : [];
-  const stats = hunks.length && status !== 'error' ? changeStats({ hunks }) : null;
+  const stats = status !== 'error' ? (hunks.length ? changeStats({ hunks }) : liveCallStats(call)) : null;
   const openTarget = path => onOpenFile ? onOpenFile(path) : window.dispatchEvent(new CustomEvent('iris:open-file', { detail: path }));
   return (
     <div className={`step tool-call ${status} ${open ? 'open' : ''}`} data-tool-id={call.id}>
@@ -341,7 +345,11 @@ function WorkGroup({ items, tools, live, behind = false }) {
   const failed = calls.filter(c => tools[c.id]?.status === 'error').length;
   const thinkMs = items.reduce((n, i) => n + (i.kind === 'thinking' ? i.durationMs ?? 0 : 0), 0);
   const groupChanges = useMemo(() => changesOf([{ role: 'assistant', content: calls }], tools), [calls, tools]);
-  const edits = useMemo(() => groupChanges.map(changeStats).reduce((t, c) => ({ added: t.added + c.added, removed: t.removed + c.removed }), { added: 0, removed: 0 }), [groupChanges]);
+  const edits = useMemo(() => calls.reduce((t, c) => {
+    if (tools[c.id]?.status === 'error') return t;
+    const s = liveCallStats(c);
+    return s ? { added: t.added + s.added, removed: t.removed + s.removed } : t;
+  }, { added: 0, removed: 0 }), [calls, tools]);
   const only = calls.length === 1 ? describeCall(calls[0]) : null;
   const onlyCall = calls.length === 1 ? calls[0] : null;
   const onlyFile = onlyCall && ['read', 'edit', 'write'].includes(onlyCall.name) && tools[onlyCall.id]?.status !== 'error'
@@ -558,6 +566,8 @@ function UserMessage({ block, sessionId, editable }) {
   const [editing, setEditing] = useState(false);
   const [rewinding, setRewinding] = useState(false);
   const [copied, setCopied] = useState(false);
+  const watchOnly = useStore(s => s.watchOnly);
+  const canEdit = editable && !watchOnly;
   const { onFileContextMenu } = useContext(DisclosureContext) ?? {};
   if (editing) {
     return (
@@ -573,13 +583,14 @@ function UserMessage({ block, sessionId, editable }) {
   return (
     <div className="user-row">
       <div className="user-stack">
+        {block.sender && <div className="user-sender">{block.sender}</div>}
         {block.images?.length > 0 && <div className="user-images">{block.images.map((img, i) => <ImagePreview key={i} src={`data:${img.mimeType};base64,${img.data}`} alt={`Attached image ${i + 1}`} />)}</div>}
         {block.files?.length > 0 && <div className="user-files">{block.files.map(path => <button key={path} className="attachment file" title={path} onClick={() => window.dispatchEvent(new CustomEvent('iris:open-file', { detail: path }))} onContextMenu={e => onFileContextMenu?.(e, path)}><Icon name="fileAny" size={15} /><span>{path.split('/').pop()}</span></button>)}</div>}
         {block.text && <div className="user-bubble"><UserText text={block.text} /></div>}
         <div className="user-actions">
-          <button className="turn-action" aria-label="Copy message" title={copied ? 'Copied' : 'Copy'} onClick={() => { navigator.clipboard.writeText(block.text); setCopied(true); setTimeout(() => setCopied(false), 1200); }}><Icon name={copied ? 'check' : 'copy'} size={14} /></button>
-          {editable && <button className="turn-action" aria-label="Edit message" title="Edit" onClick={() => setEditing(true)}><Icon name="edit" size={14} /></button>}
-          {editable && <button className="turn-action" aria-label="Go back to here" title="Go back to before this message" onClick={() => setRewinding(true)}><Icon name="rewind" size={14} /></button>}
+          <button className="turn-action" aria-label="Copy message" title={copied ? 'Copied' : 'Copy'} onClick={() => { void copyText(block.text); setCopied(true); setTimeout(() => setCopied(false), 1200); }}><Icon name={copied ? 'check' : 'copy'} size={14} /></button>
+          {canEdit && <button className="turn-action" aria-label="Edit message" title="Edit" onClick={() => setEditing(true)}><Icon name="edit" size={14} /></button>}
+          {canEdit && <button className="turn-action" aria-label="Go back to here" title="Go back to before this message" onClick={() => setRewinding(true)}><Icon name="rewind" size={14} /></button>}
         </div>
       </div>
       {rewinding && <RewindDialog sessionId={sessionId} block={block} onClose={() => setRewinding(false)} />}

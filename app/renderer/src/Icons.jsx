@@ -1,11 +1,11 @@
 // Icons: Lucide line icons, plus custom glyphs for filled stop square and file-type badges.
 import {
   Activity, Archive, ArrowDown, ArrowUp, ArrowUpRight, Braces, Check, ChevronDown, ChevronLeft, ChevronRight,
-  ChevronUp, CircleEllipsis, Code, Copy, Download, Ellipsis, ExternalLink, File, FileCode, FileDiff, FileImage,
-  FileText, Folder, FolderOpen, FoldVertical, GitFork, Globe, History, KeyRound, Laptop, ListChecks, ListTree,
-  Maximize2, MessageCircleQuestion, MessageSquare, Minimize2, Moon, PanelLeft, PanelRight, Pencil, Plus, RefreshCw,
-  Search, Server, Settings, SquareTerminal, StickyNote, Sun, Target, Terminal, Trash2, TriangleAlert, Unplug,
-  WrapText, X, Clock,
+  ChevronUp, CircleEllipsis, Clock, Code, Copy, Download, Ellipsis, ExternalLink, Eye, File, FileCode, FileDiff,
+  FileImage, FileText, Folder, FolderOpen, FoldVertical, GitFork, Globe, History, KeyRound, Laptop, ListChecks,
+  ListTree, Lock, LockOpen, Maximize2, Menu, MessageCircleQuestion, MessageSquare, Minimize2, Moon, PanelLeft,
+  PanelRight, Pause, Pencil, Play, Plus, RefreshCw, Search, Server, Settings, SquareTerminal, StickyNote, Sun, Target,
+  Terminal, Trash2, TriangleAlert, Unplug, WrapText, X,
 } from 'lucide-react';
 const LUCIDE = {
   sun: Sun, moon: Moon, plus: Plus, search: Search, settings: Settings, terminal: SquareTerminal, laptop: Laptop,
@@ -18,7 +18,7 @@ const LUCIDE = {
   fileImage: FileImage, listTree: ListTree, externalLink: ExternalLink, code: Code, fileAny: File, maximize:
   Maximize2, minimize: Minimize2, rewind: History, target: Target, fork: GitFork, fileDiff: FileDiff, terminalPanel:
   SquareTerminal, download: Download, chat: MessageSquare, wrap: WrapText, braces: Braces, activity: Activity,
-  working: CircleEllipsis, clock: Clock,
+  working: CircleEllipsis, clock: Clock, play: Play, pause: Pause, lock: Lock, unlock: LockOpen, eye: Eye, menu: Menu,
 };
 
 const GLYPHS = {
@@ -31,6 +31,9 @@ export function Icon({ name, size = 16, stroke = 1.75, className, style }) {
     return <svg className={className} style={style} width={size} height={size} viewBox="0 0 18 18" fill="none" stroke="currentColor" strokeWidth={1.3} strokeLinecap="round" aria-hidden="true"><rect x="1.15" y="2.65" width="15.7" height="12.7" rx="3" /><path d="M5.1 6.2v5.6" /></svg>;
   }
   if (name === 'map') {
+    return <svg className={className} style={style} width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={stroke} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><rect x="3" y="4" width="7" height="6" rx="1.6" /><rect x="14" y="3" width="7" height="6" rx="1.6" /><rect x="14" y="15" width="7" height="6" rx="1.6" /><path d="M10 7h4" /><path d="M6.5 10v6a2 2 0 0 0 2 2H14" /></svg>;
+  }
+  if (name === 'share') {
     return <svg className={className} style={style} width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={stroke} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><circle cx="5" cy="12" r="2.5" /><circle cx="19" cy="6" r="2.5" /><circle cx="19" cy="18" r="2.5" /><path d="M7.5 12h4c2 0 2-6 5-6" /><path d="M11.5 12c2 0 2 6 5 6" /></svg>;
   }
   if (GLYPHS[name]) {

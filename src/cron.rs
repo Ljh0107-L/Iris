@@ -282,6 +282,30 @@ pub fn format_local(unix_secs: i64) -> String {
     }
 }
 
+/// Formats a unix timestamp (seconds) in the machine's local timezone as `HH:MM`.
+pub fn format_local_time(unix_secs: i64) -> String {
+    match local_tm(unix_secs) {
+        Some(tm) => format!("{:02}:{:02}", tm.tm_hour, tm.tm_min),
+        None => String::new(),
+    }
+}
+
+/// Returns the scheduler host's UTC offset at `unix_secs`, e.g. `GMT+8:00` or `GMT-8:00`.
+pub fn local_tz_offset(unix_secs: i64) -> String {
+    match local_tm(unix_secs) {
+        Some(tm) => {
+            let secs = tm.tm_gmtoff;
+            let sign = if secs >= 0 { '+' } else { '-' };
+            let abs = secs.unsigned_abs();
+            let hours = abs / 3600;
+            let mins = (abs % 3600) / 60;
+            format!("GMT{sign}{hours}:{mins:02}")
+        }
+        None => "GMT+0:00".into(),
+    }
+}
+
+#[allow(deprecated)]
 fn local_tm(unix_secs: i64) -> Option<libc::tm> {
     let raw = unix_secs as libc::time_t;
     let mut out: libc::tm = unsafe { std::mem::zeroed() };
@@ -508,5 +532,9 @@ mod tests {
         assert_eq!(format_local(first), "2026-06-14 09:00");
         let second = expr.next_after(first).unwrap();
         assert_eq!(format_local(second), "2026-06-15 09:00");
+        assert_eq!(format_local_time(first), "09:00");
+        let tz = local_tz_offset(first);
+        assert!(tz.starts_with("GMT+") || tz.starts_with("GMT-"), "{tz}");
+        assert!(tz.contains(':'), "{tz}");
     }
 }

@@ -16,7 +16,7 @@ use super::remote::{self, SEPARATOR};
 use super::ssh;
 
 /// Methods without a conversation that can still be asked of a host.
-const ASK_A_HOST: [&str; 7] = [
+const ASK_A_HOST: [&str; 16] = [
     "sessions.create",
     "sessions.spawn",
     "files.search",
@@ -24,6 +24,15 @@ const ASK_A_HOST: [&str; 7] = [
     "fs.dirs",
     "git.branch",
     "daemon.status",
+    "share.status",
+    "share.start",
+    "share.stop",
+    "share.config",
+    "share.lock",
+    "share.rotate",
+    "share.revoke",
+    "presence.get",
+    "presence.update",
 ];
 const MAX_UPLOAD_BYTES: u64 = 20 * 1024 * 1024;
 const MAX_FOLDERS: usize = 1000;
@@ -42,7 +51,7 @@ pub async fn route(
     }
     let mut params = params.clone();
     let mut host = None;
-    for key in ["id", "term", "parent_id"] {
+    for key in ["id", "term", "parent_id", "session_id"] {
         let Some((name, rest)) = params[key].as_str().and_then(remote::split) else {
             continue;
         };

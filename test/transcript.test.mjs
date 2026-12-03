@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 
 import { applyEvent, emptyTranscript, fromSnapshot } from '../app/renderer/src/live.js';
 import { displayBlocks, findBlocks, partialArguments, providerFailure, toolStates, toolSummary } from '../app/renderer/src/transcript.js';
+import { liveCallStats } from '../app/renderer/src/diffs.js';
 
 const entry = (id, value) => ({ type: 'entry', entry: { id, at: id * 1000, entry: value } });
 const user = (text, kind = 'input') => ({ role: 'user', text, kind, batch: 0 });
@@ -81,4 +82,13 @@ test('helpers', () => {
   assert.equal(toolSummary([{ name: 'bash', arguments: {} }, { name: 'bash', arguments: {} }, { name: 'read', arguments: { path: 'a/b.rs' } }]), 'Ran 2 commands, read b.rs');
   const t = run([entry(1, user('find the needle'))]);
   assert.deepEqual(findBlocks(displayBlocks(t), {}, 'NEEDLE'), ['u1']);
+});
+
+test('streaming write, edit and patch line counts update dynamically', () => {
+  const partialWrite = { name: 'write', writing: true, arguments: { path: 'a.rs' }, rawArgs: '{"path":"a.rs","content":"line1\\nline2\\nline3' };
+  assert.deepEqual(liveCallStats(partialWrite), { added: 3, removed: 0 });
+  const partialEdit = { name: 'edit', writing: true, arguments: { path: 'a.rs' }, rawArgs: '{"path":"a.rs","old_string":"a\\nb\\n","new_string":"a\\nx\\ny\\n' };
+  assert.deepEqual(liveCallStats(partialEdit), { added: 2, removed: 1 });
+  const patch = { name: 'apply_patch', writing: true, arguments: {}, rawArgs: '{"input":"*** Begin Patch\\n*** Update File: a.rs\\n@@\\n-old1\\n-old2\\n+new1\\n+new2\\n+new3\\n' };
+  assert.deepEqual(liveCallStats(patch), { added: 3, removed: 2 });
 });
