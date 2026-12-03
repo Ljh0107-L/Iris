@@ -385,6 +385,14 @@ impl ShareManager {
         }));
     }
 
+    /// Returns the currently active public `base_url` if sharing is live.
+    pub fn active_base_url(&self) -> Option<String> {
+        lock(&self.inner)
+            .running
+            .as_ref()
+            .map(|r| r.base_url.clone())
+    }
+
     /// Validates a visitor session cookie token and returns the visitor record.
     pub fn authenticate_cookie(&self, cookie_token: &str) -> Option<WebVisitor> {
         if cookie_token.is_empty() {
@@ -544,11 +552,10 @@ impl ShareManager {
             tokio::time::sleep(Duration::from_millis(80)).await;
         }
 
-        let bind_host = match config.mode {
-            ShareMode::Addr => "0.0.0.0",
-            ShareMode::Url => "127.0.0.1",
-        };
-        let (listener, port) = bind_port(bind_host, &config.port).await?;
+        // Bind dual-stack `[::]` (IPV6_V6ONLY = 0, falling back to `0.0.0.0`) so both IPv4 and
+        // IPv6 clients — including external cluster/container reverse proxies — can connect.
+        // All non-`/` routes require an authenticated HttpOnly session cookie regardless of bind address.
+        let (listener, port) = bind_port(&config.port).await?;
 
         let tls = if config.mode == ShareMode::Addr && config.https {
             Some(build_tls_acceptor(&self.home, &config)?)
@@ -750,13 +757,74 @@ fn apply_config_patch(cfg: &mut ShareConfig, params: &Value) -> Result<(), Strin
     Ok(())
 }
 
+/// Binds a dual-stack IPv6+IPv4 TCP listener (`[::]:port` with `IPV6_V6ONLY = 0`), falling back
+/// to IPv4 `0.0.0.0:port` on hosts without IPv6 support.
+async fn bind_dual_stack(port: u16) -> std::io::Result<TcpListener> {
+    #[cfg(unix)]
+    {
+        if let Ok(listener) = bind_ipv6_dual_stack(port) {
+            return Ok(listener);
+        }
+    }
+    TcpListener::bind(("0.0.0.0", port)).await
+}
+
+#[cfg(unix)]
+fn bind_ipv6_dual_stack(port: u16) -> std::io::Result<TcpListener> {
+    use std::os::fd::FromRawFd;
+
+    let fd = unsafe { libc::socket(libc::AF_INET6, libc::SOCK_STREAM, 0) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // Wrap immediately so any early return closes the socket cleanly.
+    let std_listener = unsafe { std::net::TcpListener::from_raw_fd(fd) };
+    let one: libc::c_int = 1;
+    let zero: libc::c_int = 0;
+    unsafe {
+        let _ = libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_REUSEADDR,
+            (&raw const one).cast::<libc::c_void>(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+        if libc::setsockopt(
+            fd,
+            libc::IPPROTO_IPV6,
+            libc::IPV6_V6ONLY,
+            (&raw const zero).cast::<libc::c_void>(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        ) != 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut addr: libc::sockaddr_in6 = std::mem::zeroed();
+        addr.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+        addr.sin6_port = port.to_be();
+        if libc::bind(
+            fd,
+            (&raw const addr).cast::<libc::sockaddr>(),
+            std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
+        ) != 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        if libc::listen(fd, 128) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    std_listener.set_nonblocking(true)?;
+    TcpListener::from_std(std_listener)
+}
+
 /// Resolves a port specification (`9009`, `9001-9010`, `$PORT0`, `0`/`auto`) and binds it.
-async fn bind_port(host: &str, spec: &str) -> Result<(TcpListener, u16), String> {
+async fn bind_port(spec: &str) -> Result<(TcpListener, u16), String> {
     let spec = spec.trim();
     if spec.is_empty() || spec.eq_ignore_ascii_case("auto") || spec == "0" {
-        let listener = TcpListener::bind(format!("{host}:0"))
+        let listener = bind_dual_stack(0)
             .await
-            .map_err(|e| format!("cannot bind {host}:0: {e}"))?;
+            .map_err(|e| format!("cannot bind port 0: {e}"))?;
         let port = listener.local_addr().map_err(|e| e.to_string())?.port();
         return Ok((listener, port));
     }
@@ -781,7 +849,7 @@ async fn bind_port(host: &str, spec: &str) -> Result<(TcpListener, u16), String>
             return Err(format!("invalid port range `{resolved}`"));
         }
         for port in lo..=hi {
-            if let Ok(listener) = TcpListener::bind(format!("{host}:{port}")).await {
+            if let Ok(listener) = bind_dual_stack(port).await {
                 return Ok((listener, port));
             }
         }
@@ -790,9 +858,9 @@ async fn bind_port(host: &str, spec: &str) -> Result<(TcpListener, u16), String>
     let port: u16 = resolved
         .parse()
         .map_err(|_| format!("invalid port `{resolved}`"))?;
-    let listener = TcpListener::bind(format!("{host}:{port}"))
+    let listener = bind_dual_stack(port)
         .await
-        .map_err(|e| format!("cannot bind {host}:{port}: {e}"))?;
+        .map_err(|e| format!("cannot bind port {port}: {e}"))?;
     let actual = listener.local_addr().map_err(|e| e.to_string())?.port();
     Ok((listener, actual))
 }

@@ -43,7 +43,7 @@ pub fn spawn_server(
             let Ok((stream, addr)) = accepted else {
                 continue;
             };
-            let peer_ip = addr.ip().to_string();
+            let peer_ip = addr.ip().to_canonical().to_string();
             let hub = hub.clone();
             let tls = tls.clone();
             let stop = stop.clone();
@@ -172,13 +172,33 @@ fn cookie_value(headers: &HashMap<String, String>, name: &str) -> Option<String>
     None
 }
 
+fn is_trusted_proxy_ip(peer_ip: &str) -> bool {
+    let Ok(addr) = peer_ip.parse::<std::net::IpAddr>() else {
+        return false;
+    };
+    match addr {
+        std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
 fn client_ip(headers: &HashMap<String, String>, peer_ip: &str) -> String {
-    if (peer_ip == "127.0.0.1" || peer_ip == "::1")
-        && let Some(fwd) = headers.get("x-forwarded-for")
-        && let Some(first) = fwd.split(',').next().map(str::trim)
-        && !first.is_empty()
-    {
-        return first.to_string();
+    if is_trusted_proxy_ip(peer_ip) {
+        if let Some(fwd) = headers.get("x-forwarded-for")
+            && let Some(first) = fwd.split(',').next().map(str::trim)
+            && !first.is_empty()
+        {
+            return first.to_string();
+        }
+        if let Some(real) = headers.get("x-real-ip").map(|v| v.trim())
+            && !real.is_empty()
+        {
+            return real.to_string();
+        }
     }
     peer_ip.to_string()
 }
@@ -196,8 +216,9 @@ fn is_https_request(headers: &HashMap<String, String>, tls: bool) -> bool {
     })
 }
 
-/// Validates WebSocket `Origin` matches the `Host` / `X-Forwarded-Host` (CSWSH defense).
-fn origin_allowed(headers: &HashMap<String, String>) -> bool {
+/// Validates request `Origin` matches `Host` / `X-Forwarded-Host` or the active share `base_url`
+/// (CSWSH defense, including behind reverse proxies that rewrite `Host`).
+fn origin_allowed_with_base(headers: &HashMap<String, String>, base_url: Option<&str>) -> bool {
     let Some(origin) = headers.get("origin") else {
         return true;
     };
@@ -211,6 +232,8 @@ fn origin_allowed(headers: &HashMap<String, String>) -> bool {
         Some(port) => format!("{origin_host}:{port}"),
         None => origin_host.to_string(),
     };
+    let origin_lower = origin_authority.to_ascii_lowercase();
+    let origin_host_lower = origin_host.to_ascii_lowercase();
     let expected = headers
         .get("x-forwarded-host")
         .or_else(|| headers.get("host"))
@@ -222,17 +245,29 @@ fn origin_allowed(headers: &HashMap<String, String>) -> bool {
                 .to_ascii_lowercase()
         })
         .unwrap_or_default();
-    if expected.is_empty() {
-        return false;
+    if !expected.is_empty() {
+        let expected_host = expected
+            .split(':')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if origin_lower == expected || origin_host_lower == expected_host {
+            return true;
+        }
     }
-    let origin_lower = origin_authority.to_ascii_lowercase();
-    let origin_host_lower = origin_host.to_ascii_lowercase();
-    let expected_host = expected
-        .split(':')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    origin_lower == expected || origin_host_lower == expected_host
+    if let Some(base) = base_url
+        && let Ok(parsed_base) = reqwest::Url::parse(base)
+        && let Some(base_host) = parsed_base.host_str()
+        && origin_host_lower == base_host.to_ascii_lowercase()
+    {
+        return true;
+    }
+    false
+}
+
+#[cfg(test)]
+fn origin_allowed(headers: &HashMap<String, String>) -> bool {
+    origin_allowed_with_base(headers, None)
 }
 
 async fn handle_conn<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
@@ -273,8 +308,9 @@ async fn handle_conn<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     }
 
     if req.path == "/api/auth/redeem" && req.method == "POST" {
+        let base_url = hub.share.active_base_url();
         if req.headers.get("x-iris-web").map(String::as_str) != Some("1")
-            || !origin_allowed(&req.headers)
+            || !origin_allowed_with_base(&req.headers, base_url.as_deref())
         {
             write_response(
                 &mut stream,
@@ -352,8 +388,9 @@ async fn handle_conn<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     }
 
     if req.path == "/api/auth/logout" && req.method == "POST" {
+        let base_url = hub.share.active_base_url();
         if req.headers.get("x-iris-web").map(String::as_str) != Some("1")
-            || !origin_allowed(&req.headers)
+            || !origin_allowed_with_base(&req.headers, base_url.as_deref())
         {
             write_response(
                 &mut stream,
@@ -401,7 +438,8 @@ async fn handle_conn<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             .await;
             return;
         };
-        if !origin_allowed(&req.headers) {
+        let base_url = hub.share.active_base_url();
+        if !origin_allowed_with_base(&req.headers, base_url.as_deref()) {
             write_response(
                 &mut stream,
                 403,

@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.3.1
+
+Dual-stack IPv6 + IPv4 networking fix for Web Share behind reverse proxies:
+
+- **Dual-stack IPv6 + IPv4 Web Share listener**: Web Share now binds `[::]:<port>` with `IPV6_V6ONLY = 0` (falling back to `0.0.0.0:<port>` on IPv4-only hosts) in both *Address + Port* and *URL* modes, so cluster and container reverse proxies forwarding over IPv6 reach the listener cleanly alongside IPv4 and loopback clients.
+- **Reverse-proxy client IP & origin handling**: canonicalizes IPv4-mapped IPv6 peer addresses, trusts `X-Forwarded-For` / `X-Real-IP` from local/private/ULA reverse proxies for per-visitor rate limiting, and allows `Origin` matching the active share's configured `base_url` host when proxies rewrite `Host`.
+
 ## 1.3.0
 
 Whole-host Web Share for SSH remote machines, redesigned Schedules panel with host timezone, live file diff counts, and clearing session descriptions:

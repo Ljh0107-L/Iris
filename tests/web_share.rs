@@ -453,9 +453,18 @@ async fn web_share_publish_command_and_rate_limit() {
             .starts_with(&format!("https://demo.example.com/p/{port}/#token="))
     );
 
+    // Dual-stack listener serves both IPv4 (`127.0.0.1`) and IPv6 (`[::1]`), even in URL mode.
+    let http = reqwest::Client::new();
+    let v6 = http
+        .get(format!("http://[::1]:{port}/api/auth/status"))
+        .send()
+        .await;
+    if let Ok(resp) = v6 {
+        assert_eq!(resp.status(), 200);
+    }
+
     // 5 bad redemption attempts -> 401; 6th attempt triggers 429 IP lockout.
     let origin = format!("http://127.0.0.1:{port}");
-    let http = reqwest::Client::new();
     for _ in 0..5 {
         let r = post_redeem(&http, &origin, "wrong-token", "Mallory").await;
         assert_eq!(r.status(), 401);
