@@ -402,23 +402,8 @@ async fn dispatch(
                 goal: false,
                 sender: visitor.as_ref().map(|v| v.name.clone()),
                 from_web: visitor.is_some(),
-                internal: false,
             };
             host()?.send(message, queue).await?;
-            Value::Null
-        }
-        "requests.list" => {
-            let include_remotes = hub.web_visitor(client).is_none();
-            hub.requests.list_json(hub, include_remotes)
-        }
-        "requests.resume" => hub.requests.resume(hub, text(params, "id")?).await?,
-        "requests.markDone" => {
-            let summary = params["summary"].as_str().map(str::to_string);
-            hub.requests.mark_done(hub, text(params, "id")?, summary)?
-        }
-        "requests.markRead" => hub.requests.mark_read(hub, text(params, "id")?)?,
-        "requests.dismiss" => {
-            hub.requests.dismiss(hub, text(params, "id")?)?;
             Value::Null
         }
         "team.list" => json!(hub.side_chat.team_list(&hub.home)),
@@ -584,7 +569,7 @@ fn fork(hub: &Arc<Hub>, params: &Value) -> Result<Value, String> {
 }
 
 /// Manually spawns (or forks) a child session under `parent_id` from the UI.
-async fn spawn(hub: &Arc<Hub>, client: u64, params: &Value) -> Result<Value, String> {
+async fn spawn(hub: &Arc<Hub>, _client: u64, params: &Value) -> Result<Value, String> {
     let parent_id = text(params, "parent_id")?.to_string();
     let opt = |key: &str| {
         params[key]
@@ -593,10 +578,6 @@ async fn spawn(hub: &Arc<Hub>, client: u64, params: &Value) -> Result<Value, Str
             .filter(|s| !s.is_empty())
             .map(str::to_string)
     };
-    let requester = hub
-        .web_visitor(client)
-        .map(|v| v.name)
-        .or_else(|| Some("Owner".into()));
     let req = SpawnRequest {
         parent_id,
         title: params["title"].as_str().unwrap_or_default().to_string(),
@@ -606,7 +587,6 @@ async fn spawn(hub: &Arc<Hub>, client: u64, params: &Value) -> Result<Value, Str
         model: opt("model"),
         effort: opt("effort").or_else(|| opt("thinking")),
         by_user: true,
-        requester,
     };
     let info = hub.spawn_session(req).await?;
     Ok(json!(info))

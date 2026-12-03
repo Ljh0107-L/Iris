@@ -5,7 +5,6 @@ mod dialog;
 pub mod files;
 pub mod patch;
 pub mod process;
-pub mod requests;
 mod search;
 pub mod share;
 mod specs;
@@ -97,10 +96,6 @@ pub struct Toolbox {
     crons: Mutex<Option<Arc<dyn cron::CronService>>>,
     /// Daemon-backed whole-host Web Share controls (owner turns only).
     share: Mutex<Option<Arc<dyn share::ShareService>>>,
-    /// Daemon-backed async Request tracking service.
-    requests: Mutex<Option<Arc<dyn requests::RequestService>>>,
-    /// Requesters whose Requests were resolved during the active turn (tagged on reply).
-    resolved_for: Mutex<Vec<String>>,
     /// What runs in the background.
     pub tasks: Arc<Tasks>,
     /// The history and instructions of the request under way, which a fork
@@ -139,8 +134,6 @@ impl Toolbox {
             sessions: Mutex::default(),
             crons: Mutex::default(),
             share: Mutex::default(),
-            requests: Mutex::default(),
-            resolved_for: Mutex::default(),
             tasks: Arc::default(),
             sent: Mutex::default(),
             model: Mutex::new((provider, None)),
@@ -188,42 +181,6 @@ impl Toolbox {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
-    }
-
-    pub fn set_request_service(&self, service: Arc<dyn requests::RequestService>) {
-        *self
-            .requests
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(service);
-    }
-
-    pub fn request_service(&self) -> Option<Arc<dyn requests::RequestService>> {
-        self.requests
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
-    }
-
-    pub fn record_resolved_for(&self, requester: &str) {
-        if requester.is_empty() {
-            return;
-        }
-        let mut list = self
-            .resolved_for
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !list.iter().any(|u| u == requester) {
-            list.push(requester.to_string());
-        }
-    }
-
-    pub fn take_resolved_for(&self) -> Vec<String> {
-        std::mem::take(
-            &mut *self
-                .resolved_for
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()),
-        )
     }
 
     pub fn model(&self) -> (Provider, Option<String>) {
@@ -297,8 +254,6 @@ pub struct CallContext {
     pub from: Option<String>,
     /// True when the active turn was initiated or steered by a shared web visitor.
     pub from_web: bool,
-    /// Display name of the user whose turn triggered this call (e.g. "Owner" or web visitor name).
-    pub requester: Option<String>,
 }
 
 /// Whether a call may run alongside others like it.
@@ -461,8 +416,6 @@ async fn dispatch(
         "share_status" => share::status(context).into(),
         "share_start" => share::start(arguments, context).await.into(),
         "share_manage" => share::manage(arguments, context).await.into(),
-        "track_request" => requests::track(arguments, context).into(),
-        "resolve_request" => requests::resolve(arguments, context).into(),
         "skill" => crate::skills::load(&toolbox.skills, required(arguments, "name")?).into(),
         name if name.starts_with("mcp__") => {
             tokio::select! {
@@ -672,7 +625,6 @@ async fn exec_command(
                 keeps_running: flag("keeps_running"),
                 wake_on: text("wake_on"),
                 users: false,
-                requester: context.requester.clone(),
             },
         );
     }
@@ -708,7 +660,6 @@ pub async fn run_user_command(command: &str, id: &str, context: &CallContext) ->
             process,
             Watch {
                 users: true,
-                requester: context.requester.clone(),
                 ..Watch::default()
             },
         );

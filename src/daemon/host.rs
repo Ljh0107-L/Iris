@@ -52,20 +52,6 @@ struct ReportState {
     failed: bool,
 }
 
-#[derive(Default)]
-struct TurnTracker {
-    user_turn: bool,
-    requester: String,
-    prompt_entry_id: u64,
-    prompt_excerpt: String,
-    turn_started_at: u64,
-    tasks_before: std::collections::HashSet<String>,
-    children_before: std::collections::HashSet<String>,
-    explicitly_tracked: bool,
-    latest_reply_excerpt: String,
-    stopped_by_user: bool,
-}
-
 /// How long after news arrives for an idle conversation its turn starts, so
 /// that news arriving together is told together.
 const WAKE_DELAY: Duration = Duration::from_millis(250);
@@ -76,7 +62,6 @@ pub struct Host {
     info: Mutex<Info>,
     state: Mutex<State>,
     report: Mutex<ReportState>,
-    turn_track: Mutex<TurnTracker>,
     pub control: Control,
     /// Held for as long as the agent is working.
     agent: tokio::sync::Mutex<Option<Agent>>,
@@ -127,7 +112,6 @@ impl Host {
                 last_reported_entry: last_entry,
                 ..ReportState::default()
             }),
-            turn_track: Mutex::default(),
             control: control.clone(),
             agent: tokio::sync::Mutex::new(None),
             toolbox: Mutex::new(None),
@@ -225,35 +209,6 @@ impl Host {
         lock(&self.report).failed
     }
 
-    pub fn was_stopped_by_user(&self) -> bool {
-        lock(&self.turn_track).stopped_by_user
-    }
-
-    pub fn active_turn_requester(&self) -> Option<String> {
-        let t = lock(&self.turn_track);
-        (!t.requester.is_empty()).then(|| t.requester.clone())
-    }
-
-    pub fn active_turn_info(&self) -> (String, u64, String) {
-        let t = lock(&self.turn_track);
-        (
-            t.requester.clone(),
-            t.prompt_entry_id,
-            t.prompt_excerpt.clone(),
-        )
-    }
-
-    pub fn mark_turn_tracked_request(&self) {
-        lock(&self.turn_track).explicitly_tracked = true;
-    }
-
-    pub fn running_command_ids(&self) -> Vec<String> {
-        lock(&self.toolbox)
-            .as_ref()
-            .map(|tb| tb.tasks.running_command_ids())
-            .unwrap_or_default()
-    }
-
     pub fn suppress_next_idle(&self) {
         lock(&self.report).suppressed_idle = true;
     }
@@ -267,14 +222,10 @@ impl Host {
     pub fn stop_by_user(&self) {
         let was_running = self.is_running() || self.control.is_running();
         let info = self.info();
-        lock(&self.turn_track).stopped_by_user = true;
         if info.parent_id.is_some() {
             lock(&self.report).suppressed_idle = true;
         }
         self.control.stop();
-        if self.hub.requests.reconcile(&self.hub) {
-            self.hub.requests_changed();
-        }
         if was_running && let Some(parent_id) = info.parent_id.as_deref() {
             let summary = format!(
                 "The user stopped child session \"{}\" ({}). It may have completed only part of its task. Do not restart it unless asked.",
@@ -292,7 +243,6 @@ impl Host {
                     task: format!("session:{}", self.id),
                     text,
                     wake: true,
-                    for_users: info.requester.iter().cloned().collect(),
                 },
             );
         }
@@ -331,7 +281,6 @@ impl Host {
                 task: format!("session:{}", self.id),
                 text,
                 wake: false,
-                for_users: info.requester.iter().cloned().collect(),
             },
         );
     }
@@ -388,9 +337,6 @@ impl Host {
 
     fn publish(&self, event: Event) {
         let mut list_changed = false;
-        let mut reconcile_requests = false;
-        let mut finished_turn_snap = None;
-        let mut assistant_entry_for_req = None;
         match &event {
             Event::TurnStart => {
                 {
@@ -399,69 +345,13 @@ impl Host {
                     report.latest_error = None;
                     report.suppressed_idle = false;
                 }
-                {
-                    let infos = self.hub.all_infos();
-                    let children_before: std::collections::HashSet<String> = infos
-                        .values()
-                        .filter(|i| i.parent_id.as_deref() == Some(self.id.as_str()))
-                        .map(|i| i.id.clone())
-                        .collect();
-                    let tasks_before: std::collections::HashSet<String> =
-                        self.running_command_ids().into_iter().collect();
-                    let mut track = lock(&self.turn_track);
-                    track.user_turn = false;
-                    track.requester.clear();
-                    track.prompt_entry_id = 0;
-                    track.prompt_excerpt.clear();
-                    track.turn_started_at = crate::util::unix_millis();
-                    track.tasks_before = tasks_before;
-                    track.children_before = children_before;
-                    track.explicitly_tracked = false;
-                    track.latest_reply_excerpt.clear();
-                    track.stopped_by_user = false;
-                }
                 list_changed = true;
-                reconcile_requests = true;
             }
             Event::Entry { entry } => {
-                if let Entry::User {
-                    text,
-                    kind: UserKind::Input | UserKind::Steer,
-                    sender,
-                    ..
-                } = &entry.entry
-                    && !text.starts_with("<update_restart")
-                    && !text.starts_with("<cron_event")
-                    && !text.starts_with("[Resume request ")
-                {
-                    let mut track = lock(&self.turn_track);
-                    let req = sender.clone().unwrap_or_else(|| "Owner".into());
-                    track.requester = req;
-                    if track.prompt_entry_id == 0 {
-                        track.prompt_entry_id = entry.id;
-                        track.prompt_excerpt = text
-                            .split_whitespace()
-                            .collect::<Vec<_>>()
-                            .join(" ")
-                            .chars()
-                            .take(280)
-                            .collect();
-                    }
-                    reconcile_requests = true;
-                }
                 if let Entry::Assistant(reply) = &entry.entry {
                     let text = reply.text();
                     if !text.trim().is_empty() {
-                        lock(&self.report).latest_reply = Some((entry.id, text.clone()));
-                        let excerpt: String = text
-                            .split_whitespace()
-                            .collect::<Vec<_>>()
-                            .join(" ")
-                            .chars()
-                            .take(240)
-                            .collect();
-                        lock(&self.turn_track).latest_reply_excerpt = excerpt;
-                        assistant_entry_for_req = Some(entry.id);
+                        lock(&self.report).latest_reply = Some((entry.id, text));
                     }
                 }
                 let result = {
@@ -492,50 +382,14 @@ impl Host {
                     eprintln!("irisd: cannot save session info: {error}");
                 }
             }
-            Event::UserDelivered {
-                text,
-                kind: UserKind::Input | UserKind::Steer,
-                internal,
-            } => {
-                // Only genuine human sends (never parent `send_session`, spawn prompts,
-                // cron fires, or update-restart prompts) may originate a tracked Request.
-                if !*internal
-                    && !text.starts_with("<update_restart")
-                    && !text.starts_with("<cron_event")
-                    && !text.starts_with("[Resume request ")
-                {
-                    lock(&self.turn_track).user_turn = true;
-                    reconcile_requests = true;
-                }
-            }
             Event::Error { text } => {
                 let mut report = lock(&self.report);
                 report.latest_error = Some(text.clone());
                 report.failed = true;
                 list_changed = true;
-                reconcile_requests = true;
             }
             // The list marks conversations that are working or waiting.
-            Event::TurnEnd => {
-                list_changed = true;
-                reconcile_requests = true;
-                let track = lock(&self.turn_track);
-                if track.user_turn {
-                    finished_turn_snap = Some(super::requests::TurnSnapshot {
-                        session_id: self.id.clone(),
-                        requester: track.requester.clone(),
-                        prompt_entry_id: track.prompt_entry_id,
-                        prompt_excerpt: track.prompt_excerpt.clone(),
-                        turn_started_at: track.turn_started_at,
-                        tasks_before: track.tasks_before.clone(),
-                        children_before: track.children_before.clone(),
-                        explicitly_tracked: track.explicitly_tracked,
-                        latest_reply_excerpt: track.latest_reply_excerpt.clone(),
-                    });
-                }
-            }
-            Event::Asks { .. } => list_changed = true,
-            Event::Tasks { .. } | Event::Idle => reconcile_requests = true,
+            Event::TurnEnd | Event::Asks { .. } => list_changed = true,
             _ => {}
         }
         {
@@ -551,17 +405,6 @@ impl Host {
             // Sent under the lock, so a snapshot and the events after it can
             // neither miss nor repeat one another.
             self.hub.send_to_watchers(&self.id, &message);
-        }
-        if let Some(entry_id) = assistant_entry_for_req {
-            self.hub
-                .requests
-                .bind_answer_entry(&self.hub, &self.id, entry_id);
-        }
-        if let Some(snap) = finished_turn_snap {
-            self.hub.requests.on_turn_end(&self.hub, snap);
-        }
-        if reconcile_requests && self.hub.requests.reconcile(&self.hub) {
-            self.hub.requests_changed();
         }
         // A conversation still waiting for background work or child sessions is
         // not finished yet.
@@ -677,7 +520,6 @@ impl Host {
                 task: format!("session:{}", self.id),
                 text,
                 wake: true,
-                for_users: info.requester.iter().cloned().collect(),
             },
         );
     }
@@ -764,7 +606,6 @@ impl Host {
         toolbox.set_session_tree(Arc::new(HubTree(self.hub.clone())));
         toolbox.set_cron_service(Arc::new(super::cron::HubCron(self.hub.clone())));
         toolbox.set_share_service(Arc::new(super::share::HubShare(self.hub.clone())));
-        toolbox.set_request_service(Arc::new(super::requests::HubRequests(self.hub.clone())));
         // Opening the record may have closed calls a crash left pending.
         let known = lock(&self.state).live.entries.len();
         if entries.len() != known {
@@ -790,30 +631,20 @@ impl Host {
 
     /// Sends a message on behalf of the human user. If this is a child session,
     /// records the intervention and notifies its direct parent passively.
-    pub async fn send(self: &Arc<Self>, mut message: Outgoing, queue: bool) -> Result<(), String> {
+    pub async fn send(self: &Arc<Self>, message: Outgoing, queue: bool) -> Result<(), String> {
         if message.text.trim().is_empty() && message.images.is_empty() {
             return Err("the message is empty".into());
         }
-        message.internal = false;
         if !message.shell {
             self.record_user_intervention(&message.text);
         }
-        self.deliver_outgoing(message, queue).await
+        self.send_internal(message, queue).await
     }
 
     /// Sends a message programmatically (initial prompt on spawn, parent calling
     /// `send_session`, cron fires, update restarts) without marking it as a human
-    /// intervention or originating a tracked Request.
+    /// intervention.
     pub async fn send_internal(
-        self: &Arc<Self>,
-        mut message: Outgoing,
-        queue: bool,
-    ) -> Result<(), String> {
-        message.internal = true;
-        self.deliver_outgoing(message, queue).await
-    }
-
-    async fn deliver_outgoing(
         self: &Arc<Self>,
         message: Outgoing,
         queue: bool,

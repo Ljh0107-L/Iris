@@ -100,7 +100,7 @@ impl Renderer {
             | Event::Agent { .. }
             | Event::Spent { .. } => {}
             Event::Request { .. } => self.writing_call = None,
-            Event::UserDelivered { text, kind, .. } => {
+            Event::UserDelivered { text, kind } => {
                 let mark = if kind == UserKind::Steer { "»" } else { "›" };
                 self.line(format!("{mark} {text}"), Style::Plain, o);
             }

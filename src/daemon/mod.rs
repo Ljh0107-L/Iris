@@ -14,7 +14,6 @@ pub mod live;
 mod methods;
 mod providers;
 mod remote;
-pub mod requests;
 pub mod share;
 pub mod side_chat;
 mod ssh;
@@ -126,7 +125,6 @@ pub async fn serve(home: Home) -> io::Result<()> {
     let listener = UnixListener::bind(&path)?;
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
     let hub = Hub::new(home);
-    hub.requests.reconcile(&hub);
     remote::Remotes::restore(&hub);
     cron::start_scheduler(hub.clone(), hub.shutdown.clone());
     update_resume::spawn_resume(hub.clone());

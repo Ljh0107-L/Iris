@@ -56,8 +56,6 @@ pub struct SpawnRequest {
     pub effort: Option<String>,
     /// True when the human triggered it from the UI Map.
     pub by_user: bool,
-    /// Display name of the user whose turn spawned this child session.
-    pub requester: Option<String>,
 }
 
 /// Summary returned to the caller immediately after spawning a child session.
@@ -236,7 +234,6 @@ pub async fn spawn(arguments: &Value, context: &CallContext) -> Result<String, S
                 model: asked_model,
                 effort,
                 by_user: false,
-                requester: context.requester.clone(),
             })
             .await?;
         return Ok(format!(

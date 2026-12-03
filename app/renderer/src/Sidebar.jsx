@@ -6,7 +6,6 @@ import { buildTreeIndex } from './session-tree.js';
 import {
   archiveSession,
   askConfirm,
-  currentUserName,
   deleteSession,
   forkSession,
   logoutWeb,
@@ -20,7 +19,6 @@ import {
   renameSession,
   setAppearance,
   toggleMap,
-  toggleRequests,
   toggleSidebar,
   useStore,
 } from './store.js';
@@ -107,22 +105,9 @@ export const Sidebar = memo(function Sidebar({ peek = false }) {
   const view = useStore(s => s.view);
   const webMode = useStore(s => s.webMode);
   const webHost = useStore(s => s.webHost);
-  const webVisitor = useStore(s => s.webVisitor);
   const shareOpen = useStore(s => s.shareOpen);
   const hosts = useStore(s => s.ssh.hosts);
   const shares = useStore(s => s.shares);
-  const requests = useStore(s => s.requests);
-
-  const { reqUnread, reqOpen } = useMemo(() => {
-    const me = currentUserName({ webMode, webVisitor });
-    let unread = 0;
-    let open = 0;
-    for (const r of requests) {
-      if (r.status === 'done' && r.unread && (r.requester || 'Owner') === me) unread += 1;
-      if (r.status === 'running' || r.status === 'paused') open += 1;
-    }
-    return { reqUnread: unread, reqOpen: open };
-  }, [requests, webMode, webVisitor]);
 
   const { shareActive, shareOnline } = useMemo(() => {
     if (webMode) return { shareActive: false, shareOnline: 0 };
@@ -194,21 +179,6 @@ export const Sidebar = memo(function Sidebar({ peek = false }) {
           ) : (
             <span className="nav-shortcut">⌘⇧M</span>
           )}
-        </button>
-        <button className={`nav-item requests ${view === 'requests' ? 'active' : ''}`} onClick={toggleRequests} aria-label="Requests" aria-pressed={view === 'requests'} title="Async Requests">
-          <span className="nav-icon"><Icon name="requests" size={17} stroke={1.7} /></span>
-          <span>Requests</span>
-          {reqUnread > 0 ? (
-            <span className="nav-pill live" title={`${reqUnread} ready`}>
-              <span className="presence-dot" />
-              <span>{reqUnread}</span>
-            </span>
-          ) : reqOpen > 0 ? (
-            <span className="nav-pill" title={`${reqOpen} open`}>
-              <span className="tree-dot running" />
-              <span>{reqOpen}</span>
-            </span>
-          ) : null}
         </button>
         {!webMode && (
           <button className={`nav-item share ${shareOpen ? 'active' : ''}`} onClick={() => openShare(true)} aria-label="Share" aria-pressed={shareOpen} title="Share remote host">

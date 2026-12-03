@@ -171,8 +171,6 @@ pub struct PreservedTask {
     pub started_at: u64,
     #[serde(default)]
     pub read_offset: u64,
-    #[serde(default)]
-    pub requester: Option<String>,
 }
 
 struct Record {
@@ -182,7 +180,6 @@ struct Record {
     users: bool,
     keeps_running: bool,
     wake_on: Option<String>,
-    requester: Option<String>,
     stopped_by_user: bool,
     stopped_by_model: bool,
 }
@@ -208,8 +205,6 @@ pub struct Watch {
     pub wake_on: Option<String>,
     /// The user typed it.
     pub users: bool,
-    /// User who initiated the turn that launched this command.
-    pub requester: Option<String>,
 }
 
 pub struct Tasks {
@@ -400,7 +395,6 @@ impl Tasks {
                 users: watch.users,
                 keeps_running: watch.keeps_running,
                 wake_on: wake_on.clone(),
-                requester: watch.requester,
                 stopped_by_user: false,
                 stopped_by_model: false,
             });
@@ -446,7 +440,6 @@ impl Tasks {
                     users: record.users,
                     started_at: record.view.started_at,
                     read_offset: process.read_offset(),
-                    requester: record.requester.clone(),
                 })
             })
             .collect()
@@ -479,7 +472,6 @@ impl Tasks {
                 users: saved.users,
                 keeps_running: saved.keeps_running,
                 wake_on: saved.wake_on.clone(),
-                requester: saved.requester.clone(),
                 stopped_by_user: false,
                 stopped_by_model: false,
             });
@@ -528,22 +520,7 @@ impl Tasks {
             task: id,
             text,
             wake,
-            for_users: saved.requester.iter().cloned().collect(),
         });
-    }
-
-    /// Running command ids (used by Requests state machine).
-    pub fn running_command_ids(&self) -> Vec<String> {
-        self.inner()
-            .records
-            .iter()
-            .filter(|record| {
-                record.view.kind == Kind::Command
-                    && record.view.state == State::Running
-                    && !record.users
-            })
-            .map(|record| record.view.id.clone())
-            .collect()
     }
 
     async fn watch_command(
@@ -642,7 +619,6 @@ impl Tasks {
                 task: id.to_string(),
                 text,
                 wake,
-                for_users: record.requester.iter().cloned().collect(),
             });
         }
         trim(&mut inner);
@@ -666,7 +642,6 @@ impl Tasks {
             task: id.to_string(),
             text,
             wake: true,
-            for_users: record.requester.iter().cloned().collect(),
         });
     }
 
@@ -690,7 +665,6 @@ impl Tasks {
             task: id.to_string(),
             text,
             wake: true,
-            for_users: record.requester.iter().cloned().collect(),
         });
     }
 
@@ -771,7 +745,6 @@ impl Tasks {
             users: false,
             keeps_running: false,
             wake_on: None,
-            requester: None,
             stopped_by_user: false,
             stopped_by_model: false,
         });
@@ -846,7 +819,6 @@ impl Tasks {
             task: id.to_string(),
             text,
             wake: true,
-            for_users: record.requester.iter().cloned().collect(),
         });
     }
 
@@ -959,7 +931,6 @@ impl Tasks {
                 task: id.to_string(),
                 text,
                 wake: true,
-                for_users: record.requester.iter().cloned().collect(),
             });
         }
         trim(&mut inner);

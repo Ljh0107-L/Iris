@@ -191,7 +191,6 @@ pub fn start_ask(
                 stop: StopReason::EndTurn,
                 interrupted: false,
                 metrics: None,
-                for_users: Vec::new(),
             }));
         } else {
             history.push(Entry::User {
@@ -202,7 +201,6 @@ pub fn start_ask(
                 batch: next_batch,
                 images: Vec::new(),
                 sender: None,
-                for_users: Vec::new(),
             });
             next_batch += 1;
         }
@@ -224,7 +222,6 @@ pub fn start_ask(
         batch: next_batch,
         images: Vec::new(),
         sender: None,
-        for_users: Vec::new(),
     });
 
     let max_output = target.provider.max_output_tokens.min(4096);

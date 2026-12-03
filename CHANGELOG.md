@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.4.3
+
+Simplified UI and daemon by removing *Requests* and per-session *All | Mine* filtering:
+
+- **Removed *Requests* feature**: removed the *Requests* sidebar view, canvas/drawer, daemon state machine (`requests.*` RPCs), `track_request` / `resolve_request` tools, and `# Async Requests` prompt section. Existing session transcripts remain fully readable.
+- **Removed per-session *All | Mine* filter**: removed the header *All | Mine* toggle, collapsed-turn bands, and `for_users` attribution plumbing so every session renders one straightforward shared timeline. *Side Chat* (`Ask` and host-wide `Team` chat) and *Web Share* remain intact.
+
 ## 1.4.2
 
 Streaming stall protection, connection hygiene, and cleaner message action rows:

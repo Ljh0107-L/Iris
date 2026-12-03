@@ -66,9 +66,6 @@ pub struct Outgoing {
     pub sender: Option<String>,
     /// True when initiated by a shared web visitor (blocks host-only tools).
     pub from_web: bool,
-    /// True when sent programmatically (parent `send_session`, spawn prompt, cron,
-    /// update resume) rather than directly by a human user.
-    pub internal: bool,
 }
 
 impl Outgoing {
@@ -201,9 +198,6 @@ pub struct Assistant {
     /// What the request that wrote this took. For interfaces; never sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metrics: Option<Metrics>,
-    /// Optional users this reply resolves or addresses (for `All | Mine` filtering; never sent).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub for_users: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
@@ -249,10 +243,6 @@ pub enum Entry {
         images: Vec<Image>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sender: Option<String>,
-        /// Requesters attributed to this turn (e.g. async wake turns inheriting
-        /// the requester who spawned a child session or background command).
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        for_users: Vec<String>,
     },
     Assistant(Assistant),
     ToolResult {

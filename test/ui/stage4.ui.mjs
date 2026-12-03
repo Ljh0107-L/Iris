@@ -145,20 +145,6 @@ test('a child session tree, Map view, quiet timeline, and a goal that carries on
   await page.getByRole('navigation', { name: 'Session path' }).getByRole('button', { name: 'how many files?' }).click();
   await seen(page, 'A child session is counting.');
 
-  // Open Requests canvas from sidebar: kernel fallback auto-tracked the running child request.
-  await page.locator('.sidebar-nav').getByRole('button', { name: 'Requests' }).click();
-  const reqCanvas = page.getByRole('region', { name: 'Requests' });
-  await reqCanvas.waitFor();
-  const reqCard = reqCanvas.locator('.req-node', { hasText: 'how many files?' });
-  await reqCard.waitFor();
-  await shots(page, 'stage4-requests');
-  await reqCard.click();
-  const drawer = page.getByRole('dialog', { name: 'Request details' });
-  await drawer.waitFor();
-  await drawer.getByRole('button', { name: /Open in chat/ }).click();
-  await drawer.waitFor({ state: 'detached' });
-  await seen(page, 'A child session is counting.');
-
   // Open Side Chat: Ask aside (read-only) + Team human chat (0 token).
   provider.pushFor('Read-only side question', [text('Side answer without touching main.')]);
   await page.getByRole('button', { name: 'Side Chat' }).click();

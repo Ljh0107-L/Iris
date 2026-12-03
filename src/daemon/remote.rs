@@ -89,8 +89,6 @@ struct State {
     platform: String,
     /// The conversations there, as last heard, already renamed.
     sessions: Vec<Value>,
-    /// The tracked Requests there, as last heard, already renamed with `host~`.
-    requests: Vec<Value>,
     share_active: bool,
     share_online: usize,
 }
@@ -185,17 +183,6 @@ fn rename_cron(host: &str, value: &mut Value) {
     }
 }
 
-fn rename_request(host: &str, value: &mut Value) {
-    for key in ["id", "session_id", "linked_session_id"] {
-        if let Some(id) = value[key].as_str() {
-            value[key] = json!(prefixed(host, id));
-        }
-    }
-    if value.is_object() {
-        value["host"] = json!(host);
-    }
-}
-
 fn rename_team_msg(host: &str, value: &mut Value) {
     if let Some(sid) = value["session_id"].as_str() {
         value["session_id"] = json!(prefixed(host, sid));
@@ -248,14 +235,6 @@ fn rename_result(host: &str, method: &str, result: &mut Value) {
             .flatten()
             .for_each(|item| rename_cron(host, item)),
         "cron.toggle" => rename_cron(host, result),
-        "requests.list" => result
-            .as_array_mut()
-            .into_iter()
-            .flatten()
-            .for_each(|item| rename_request(host, item)),
-        "requests.resume" | "requests.markDone" | "requests.markRead" => {
-            rename_request(host, result)
-        }
         "team.list" => result
             .as_array_mut()
             .into_iter()
@@ -460,7 +439,6 @@ impl Remotes {
         self.save(hub)?;
         hub.broadcast(&json!({"event": "hosts", "data": self.list()}));
         hub.sessions_changed();
-        hub.requests_changed();
         Ok(())
     }
 
@@ -490,7 +468,6 @@ impl Remotes {
             state.message.clear();
         });
         hub.sessions_changed();
-        hub.requests_changed();
         Ok(())
     }
 
@@ -499,20 +476,6 @@ impl Remotes {
         for remote in self.all() {
             remote.disconnect();
         }
-    }
-
-    /// The tracked Requests on every connected host, as last heard.
-    pub fn requests(&self) -> Vec<Value> {
-        self.all()
-            .iter()
-            .flat_map(|remote| {
-                let state = lock(&remote.state);
-                if state.status != Status::Connected {
-                    return Vec::new();
-                }
-                state.requests.clone()
-            })
-            .collect()
     }
 
     /// The conversations on every host, as last heard.
@@ -612,7 +575,6 @@ fn new_remote(config: HostConfig) -> Arc<Remote> {
             user_home: String::new(),
             platform: String::new(),
             sessions: Vec::new(),
-            requests: Vec::new(),
             share_active: false,
             share_online: 0,
         }),
@@ -670,7 +632,6 @@ async fn keep(hub: Weak<Hub>, remote: Arc<Remote>, stop: CancellationToken) {
                 state.message = problem;
             });
             hub.sessions_changed();
-            hub.requests_changed();
         }
         tokio::select! {
             _ = stop.cancelled() => return,
@@ -1008,16 +969,6 @@ impl Reading {
                 rename_presence(host, &mut message["data"]);
                 hub.broadcast(&message);
             }
-            "requests" => {
-                let mut list = message["data"].as_array().cloned().unwrap_or_default();
-                list.iter_mut().for_each(|item| rename_request(host, item));
-                lock(&self.remote.state).requests = list;
-                hub.requests_changed();
-            }
-            "request-done" => {
-                rename_request(host, &mut message["data"]);
-                hub.broadcast_owners(&message);
-            }
             "team_chat" => {
                 rename_team_msg(host, &mut message["message"]);
                 if let Some(obj) = message.as_object_mut() {
@@ -1223,15 +1174,6 @@ async fn connect(
         sessions
             .iter_mut()
             .for_each(|info| rename_info(&name, info));
-        let mut remote_requests = link
-            .call("requests.list", json!({}))
-            .await
-            .ok()
-            .and_then(|v| v.as_array().cloned())
-            .unwrap_or_default();
-        remote_requests
-            .iter_mut()
-            .for_each(|item| rename_request(&name, item));
         let (share_active, share_online) = match link.call("share.status", json!({})).await {
             Ok(mut status) => {
                 rename_share(&name, &mut status);
@@ -1252,12 +1194,10 @@ async fn connect(
             state.platform = platform.clone();
             state.user_home = user_home.clone();
             state.sessions = sessions;
-            state.requests = remote_requests;
             state.share_active = share_active;
             state.share_online = share_online;
         });
         hub.sessions_changed();
-        hub.requests_changed();
         return Ok(lost);
     }
 }

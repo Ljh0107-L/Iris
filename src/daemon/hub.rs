@@ -27,7 +27,6 @@ use super::cron::CronStore;
 use super::host::{Host, lock};
 use super::info::{self, Info};
 use super::remote::Remotes;
-use super::requests::RequestStore;
 use super::share::{ShareManager, WebVisitor};
 use super::side_chat::SideChatStore;
 use super::terminal;
@@ -103,8 +102,6 @@ pub struct Hub {
     pub pushed: Mutex<Option<Pushed>>,
     /// Persistent Agent-created cron schedules.
     pub crons: Arc<CronStore>,
-    /// Persistent multi-user async Request state machine.
-    pub requests: Arc<RequestStore>,
     /// Whole-host Web Share state, auth, rate-limiting and live presence.
     pub share: Arc<ShareManager>,
     /// Side Chat (Team chat persistence & read-only Ask aside).
@@ -124,7 +121,6 @@ pub struct Hub {
 impl Hub {
     pub fn new(home: Home) -> Arc<Hub> {
         let crons = CronStore::load(&home);
-        let requests = RequestStore::load(&home);
         let share = ShareManager::load(&home);
         let (configured, _) = tokio::sync::watch::channel(false);
         Arc::new(Hub {
@@ -136,7 +132,6 @@ impl Hub {
             remotes: Remotes::default(),
             pushed: Mutex::default(),
             crons,
-            requests,
             share,
             side_chat: Arc::new(SideChatStore::default()),
             last_resume: Mutex::default(),
@@ -276,14 +271,6 @@ impl Hub {
                 let _ = client.out.send(text.clone());
             }
         }
-    }
-
-    pub fn requests_changed(self: &Arc<Self>) {
-        // Desktop owners see local + SSH-remote requests; web visitors see only this host.
-        let owner_msg = json!({"event": "requests", "data": self.requests.list_json(self, true)});
-        let web_msg = json!({"event": "requests", "data": self.requests.list_json(self, false)});
-        self.broadcast_owners(&owner_msg);
-        self.broadcast_visitors(&web_msg);
     }
 
     /// The host of a session, loading it on first use.
@@ -727,10 +714,6 @@ impl Hub {
         };
 
         let now = crate::util::unix_millis();
-        let child_requester = req
-            .requester
-            .clone()
-            .or_else(|| parent_info.requester.clone());
         let info = Info {
             id: child_id.clone(),
             parent_id: Some(parent_info.id.clone()),
@@ -747,7 +730,6 @@ impl Hub {
             speed,
             archived: false,
             forked_from: req.fork.then(|| parent_info.id.clone()),
-            requester: child_requester.clone(),
             goal: None,
         };
         info::save(&self.home, &info).map_err(|error| error.to_string())?;
@@ -779,7 +761,6 @@ impl Hub {
                     task: format!("session:{}", info.id),
                     text: notice_text,
                     wake: false,
-                    for_users: info.requester.iter().cloned().collect(),
                 },
             );
         }
@@ -791,13 +772,9 @@ impl Hub {
             } else {
                 prompt_trimmed.to_string()
             };
-            let mut outgoing = Outgoing::from(first);
-            if let Some(req_name) = child_requester
-                && req_name != "Owner"
-            {
-                outgoing.sender = Some(req_name);
-            }
-            child_host.send_internal(outgoing, false).await?;
+            child_host
+                .send_internal(Outgoing::from(first), false)
+                .await?;
         }
 
         Ok(info)
@@ -979,14 +956,10 @@ impl Hub {
                     task: format!("session:{}", info.id),
                     text,
                     wake: true,
-                    for_users: info.requester.iter().cloned().collect(),
                 },
             );
         }
         self.sessions_changed();
-        if self.requests.reconcile(self) {
-            self.requests_changed();
-        }
         Ok((removed_root, count))
     }
 
@@ -1112,7 +1085,6 @@ impl Hub {
                     task: format!("reparent:{id}"),
                     text,
                     wake: false,
-                    for_users: moved_info.requester.iter().cloned().collect(),
                 },
             );
         }
@@ -1132,7 +1104,6 @@ impl Hub {
                     task: format!("reparent:{id}"),
                     text,
                     wake: false,
-                    for_users: moved_info.requester.iter().cloned().collect(),
                 },
             );
         }

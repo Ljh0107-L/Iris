@@ -39,9 +39,6 @@ pub struct Info {
     pub archived: bool,
     /// The session this one was forked from.
     pub forked_from: Option<String>,
-    /// User who initiated/requested this child session (for async wake attribution).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub requester: Option<String>,
     pub goal: Option<Goal>,
 }
 

@@ -21,15 +21,9 @@ let state = {
   userHome: '',
   sessions: [],
   activeId: null,
-  view: 'new',                  // 'new' | 'session' | 'map' | 'requests'
+  view: 'new',                  // 'new' | 'session' | 'map'
   mapScope: 'all',              // 'current' | 'all'
   mapFocus: null,               // { rootId, nonce } to centre a tree on demand
-  requests: [],                 // multi-user async tracked requests
-  requestsScope: 'mine',        // 'mine' | 'everyone'
-  requestsFilter: 'running',    // 'running' | 'all'
-  requestsHost: 'All',          // 'All' | 'This Mac' | <ssh host>
-  mineOnlyChat: false,          // per-session All | Mine filter
-  flashEntry: null,             // { sessionId, entryId, nonce } for jump highlight
   sideChatOpen: false,          // mutually exclusive with filePaneOpen and rightPanel
   sideChatTab: 'ask',           // 'ask' | 'team'
   sideQuote: null,              // { sessionId, sender, text }
@@ -212,64 +206,6 @@ export const setMapScope = mapScope => set({ mapScope, mapFocus: { rootId: null,
 
 export const currentUserName = (s = state) => (s.webMode ? (s.webVisitor?.name || 'Guest') : 'Owner');
 export const sideAskKey = (sessionId, user = currentUserName()) => `${sessionId}::${user}`;
-
-export function openRequests({ scope, filter } = {}) {
-  set({
-    view: 'requests',
-    ...(scope ? { requestsScope: scope } : {}),
-    ...(filter ? { requestsFilter: filter } : {}),
-    settingsOpen: false,
-    sidebarPeek: false,
-  });
-  void loadRequests();
-}
-export function toggleRequests() {
-  if (state.view === 'requests') {
-    if (state.activeId && state.sessions.some(s => s.id === state.activeId)) openSession(state.activeId);
-    else newSession();
-  } else {
-    openRequests();
-  }
-}
-export const setRequestsScope = requestsScope => set({ requestsScope });
-export const setRequestsFilter = requestsFilter => set({ requestsFilter });
-export const setRequestsHost = requestsHost => set({ requestsHost });
-export const setMineOnlyChat = on => set({ mineOnlyChat: Boolean(on) });
-export const clearFlashEntry = () => set({ flashEntry: null });
-
-export async function loadRequests() {
-  try { set({ requests: await api('requests.list', {}) }); }
-  catch { /* ignore transient disconnect */ }
-}
-export async function resumeRequest(id) {
-  await api('requests.resume', { id });
-  void loadRequests();
-}
-export async function markRequestDone(id, summary) {
-  await api('requests.markDone', { id, ...(summary ? { summary } : {}) });
-  void loadRequests();
-}
-export async function markRequestRead(id) {
-  await api('requests.markRead', { id });
-  void loadRequests();
-}
-export async function dismissRequest(id) {
-  await api('requests.dismiss', { id });
-  set(s => ({ requests: s.requests.filter(r => r.id !== id) }));
-}
-export function jumpToRequestMessage(req) {
-  if (!req?.session_id) return;
-  const me = currentUserName();
-  if (req.status === 'done' && req.unread && (req.requester || 'Owner') === me) {
-    void markRequestRead(req.id).catch(() => {});
-  }
-  const targetEntry = req.answer_entry_id || req.prompt_entry_id || 0;
-  set({
-    mineOnlyChat: false,
-    flashEntry: targetEntry ? { sessionId: req.session_id, entryId: targetEntry, nonce: Date.now() } : null,
-  });
-  openSession(req.session_id);
-}
 
 // ---------------------------------------------------------------- Side Chat (Per-Session Ask + Host-Wide Team)
 export function teamHostKeyOf(s = state, session = null) {
@@ -753,11 +689,8 @@ async function hydrateRemoteShares() {
 
 async function readEverything() {
   const daemon = await api('hello', { protocol: 1 });
-  const [sessions, requests] = await Promise.all([
-    api('sessions.list'),
-    api('requests.list', {}).catch(() => []),
-  ]);
-  set({ daemon, userHome: daemon.user_home, sessions, requests, connection: { connected: true, message: '' } });
+  const sessions = await api('sessions.list');
+  set({ daemon, userHome: daemon.user_home, sessions, connection: { connected: true, message: '' } });
   await loadProviders();
   if (state.webMode) {
     try {
@@ -833,20 +766,6 @@ function receive({ channel, payload }) {
         'info',
         { label: 'Open', run: () => openSession(sessions[0]) },
       );
-    } else if (payload.event === 'requests' && Array.isArray(payload.data)) {
-      set({ requests: payload.data });
-    } else if (payload.event === 'request-done' && payload.data) {
-      const item = payload.data;
-      const me = currentUserName();
-      const mine = (item.requester || 'Owner') === me;
-      notify(
-        `${item.requester || 'Owner'} · ${item.title}`,
-        'info',
-        { label: 'View', run: () => openRequests({ scope: mine ? 'mine' : 'everyone', filter: 'all' }) },
-      );
-      if (typeof Notification !== 'undefined' && Notification.permission === 'granted' && document.hidden) {
-        try { new Notification(`Request done · ${item.title}`, { body: item.summary || '' }); } catch { /* ignore */ }
-      }
     } else if (payload.event === 'team_chat' && payload.message) {
       const hostKey = state.webMode ? '__local__' : (payload.host || '__local__');
       const msg = payload.message;

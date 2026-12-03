@@ -499,7 +499,6 @@ async fn switching_protocols_keeps_the_conversation() {
             batch: 99,
             images: Vec::new(),
             sender: None,
-            for_users: Vec::new(),
         });
         for to in Protocol::ALL.into_iter().filter(|p| *p != from) {
             let target: Provider = provider(to, "http://localhost:1");

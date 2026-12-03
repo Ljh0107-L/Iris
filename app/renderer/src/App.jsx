@@ -8,7 +8,6 @@ import { Transcript, transcriptBlocks } from './Conversation.jsx';
 import { RightPanel, Speed, contextOf } from './RightPanel.jsx';
 import { RunningPill } from './TasksUI.jsx';
 import { SessionMap } from './SessionMap.jsx';
-import { RequestsView } from './RequestsView.jsx';
 import { SideChatPane } from './SideChatPane.jsx';
 import { SessionSheets } from './SessionSheets.jsx';
 import { SettingsPage } from './Settings.jsx';
@@ -23,7 +22,6 @@ import {
   api,
   bootstrap,
   closeConfirm,
-  currentUserName,
   dismissNotice,
   getState,
   isSelfPresence,
@@ -41,7 +39,6 @@ import {
   sendMessage,
   set as setStore,
   setFilePaneOpen,
-  setMineOnlyChat,
   setSideChatOpen,
   setSidebarAuto,
   sidebarShown,
@@ -344,11 +341,6 @@ function Header({ session, view }) {
   const sideChatOpen = useStore(s => s.sideChatOpen);
   const terminalOpen = useStore(s => s.terminalOpen);
   const webMode = useStore(s => s.webMode);
-  const webVisitor = useStore(s => s.webVisitor);
-  const mineOnlyChat = useStore(s => s.mineOnlyChat);
-  const presence = useStore(s => s.presence);
-  const requests = useStore(s => s.requests);
-  const entries = useStore(s => (session ? s.transcripts[session.id]?.entries : null));
   const teamUnread = useStore(s => (session ? (s.teamUnread[teamHostKeyOf(s, session)] ?? 0) : totalTeamUnread(s)));
   const hasRemoteHost = useStore(s => s.ssh.hosts.some(h => h.status === 'connected'));
   const showWelcomeTeam = webMode || hasRemoteHost || teamUnread > 0 || sideChatOpen;
@@ -359,25 +351,13 @@ function Header({ session, view }) {
   const [renaming, setRenaming] = useState(false);
   const [title, setTitle] = useState('');
 
-  const showMineSwitch = useMemo(() => {
-    if (!session) return false;
-    if (webMode || mineOnlyChat) return true;
-    const me = currentUserName({ webMode, webVisitor });
-    const hostKey = presenceHostKey({ webMode }, session);
-    if (presenceEntriesForHost({ presence }, hostKey).length > 1) return true;
-    if (entries?.some(e => e.entry?.role === 'user' && ((e.entry.sender && e.entry.sender !== me) || (e.entry.for_users ?? []).some(u => u && u !== me)))) {
-      return true;
-    }
-    return requests.some(r => r.session_id === session.id && (r.requester || 'Owner') !== me);
-  }, [session, webMode, webVisitor, mineOnlyChat, presence, entries, requests]);
-
   const chain = useMemo(() => {
     if (!session) return [];
     const index = buildTreeIndex(sessions);
     return index.pathTo(session.id);
   }, [sessions, session?.id]);
 
-  if (view === 'map' || view === 'requests') {
+  if (view === 'map') {
     if (sidebar) return null;
     return (
       <div className="map-floating-sidebar-btn no-drag">
@@ -445,28 +425,6 @@ function Header({ session, view }) {
         </Popover>
         <div className="main-tools no-drag">
           <PresencePill session={session} />
-          {showMineSwitch && (
-            <div className="head-seg" role="tablist" aria-label="Message filter">
-              <button
-                type="button"
-                role="tab"
-                aria-selected={!mineOnlyChat}
-                className={!mineOnlyChat ? 'on' : ''}
-                onClick={() => setMineOnlyChat(false)}
-              >
-                All
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={mineOnlyChat}
-                className={mineOnlyChat ? 'on' : ''}
-                onClick={() => setMineOnlyChat(true)}
-              >
-                Mine
-              </button>
-            </div>
-          )}
           <RunningPill session={session} />
           <ContextPill session={session} />
           <button
@@ -572,7 +530,6 @@ export function App() {
   useEffect(() => {
     const base = webMode && webHost ? `Iris · ${webHost}` : 'Iris';
     document.title = view === 'map' ? `${base} — Map`
-      : view === 'requests' ? `${base} — Requests`
       : (session?.title || base);
   }, [view, session?.title, webMode, webHost]);
   const connection = useStore(s => s.connection);
@@ -584,7 +541,6 @@ export function App() {
       <main className="main">
         <Header session={session} view={view} />
         {view === 'map' ? <SessionMap />
-          : view === 'requests' ? <RequestsView />
           : session ? <SessionView key={session.id} session={session} />
           : <NewSessionView />}
       </main>

@@ -61,10 +61,10 @@ test('rename, fork, edit, archive and delete', async t => {
   await seen(page, 'founded in 1913');
   assert.equal(await transcript(page).getByText('Only in the fork.').count(), 0);
 
-  // Sidebar nav holds New, Map, Requests, and Share (Search and Projects are gone).
+  // Sidebar nav holds New, Map, and Share (Search, Projects, and Requests are gone).
   assert.deepEqual(
     await page.locator('.sidebar-nav .nav-item').evaluateAll(list => list.map(el => el.getAttribute('aria-label'))),
-    ['New', 'Map', 'Requests', 'Share'],
+    ['New', 'Map', 'Share'],
   );
   assert.deepEqual(await page.locator('.sidebar-top button').evaluateAll(list => list.map(el => el.getAttribute('aria-label'))), ['Hide sidebar']);
   await page.keyboard.press('Meta+k');

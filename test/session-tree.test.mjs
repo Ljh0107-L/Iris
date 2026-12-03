@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import { buildTreeIndex, computeMapLayout } from '../app/renderer/src/session-tree.js';
-import { blockSearchText, displayBlocks, newsLabel, parseNews, partitionTurnsForUser } from '../app/renderer/src/transcript.js';
+import { blockSearchText, displayBlocks, newsLabel, parseNews } from '../app/renderer/src/transcript.js';
 
 test('session tree index builds roots, paths, and aggregated subtree stats', () => {
   const sessions = [
@@ -66,36 +66,4 @@ Verified token expiry and fixed the race in auth.ts.
   assert.equal(blocks[0].kind, 'news');
   assert.match(blockSearchText(blocks[0]), /Check token expiry too/);
   assert.match(blockSearchText(blocks[0]), /fixed the race in auth\.ts/);
-});
-
-test('partitionTurnsForUser keeps own prompts, async wake turns, and resolved replies while collapsing others', () => {
-  const blocks = [
-    { kind: 'user', key: 'u1', entryId: 1, sender: 'Alice', text: 'Run profiling', forUsers: ['Alice'] },
-    { kind: 'text', key: 't2', entryId: 2, text: 'Started profiling.' },
-    { kind: 'user', key: 'u3', entryId: 3, sender: 'Bob', text: 'Check NCCL overlap', forUsers: ['Bob'] },
-    { kind: 'text', key: 't4', entryId: 4, text: 'Running NCCL check.' },
-    { kind: 'user', key: 'u5', entryId: 5, sender: 'Charlie', text: 'Check bf16 diff', forUsers: ['Charlie'] },
-    { kind: 'text', key: 't6', entryId: 6, text: 'Running bf16 check.' },
-    { kind: 'news', key: 'news7', entryId: 7, opens: true, forUsers: ['Alice'], news: { kind: 'command', state: 'done', title: 'prof', body: 'ok' } },
-    { kind: 'text', key: 't8', entryId: 8, text: 'Profiling done for Alice.' },
-    { kind: 'news', key: 'news9', entryId: 9, opens: true, forUsers: ['Bob', 'Alice'], news: { kind: 'command', state: 'done', title: 'mix', body: 'ok' } },
-    { kind: 'text', key: 't10', entryId: 10, text: 'Both finished.' },
-  ];
-
-  const aliceView = partitionTurnsForUser(blocks, 'Alice');
-  // Alice sees her own prompt turn (u1,t2), one collapsed bar for Bob+Charlie (2 turns), her async wake (news7,t8), and the merged wake (news9,t10).
-  const collapsed = aliceView.filter(b => b.kind === 'collapsed_turns');
-  assert.equal(collapsed.length, 1);
-  assert.equal(collapsed[0].turnCount, 2);
-  assert.deepEqual(collapsed[0].senders, ['Bob', 'Charlie']);
-  assert.ok(aliceView.some(b => b.key === 'u1'));
-  assert.ok(aliceView.some(b => b.key === 'news7'));
-  assert.ok(aliceView.some(b => b.key === 'news9'));
-  assert.ok(!aliceView.some(b => b.key === 'u3'));
-
-  // Expanding that collapsed bar restores Bob and Charlie's turns in place.
-  const expanded = partitionTurnsForUser(blocks, 'Alice', [], new Set([collapsed[0].key]));
-  assert.equal(expanded.filter(b => b.kind === 'collapsed_turns').length, 0);
-  assert.ok(expanded.some(b => b.key === 'u3'));
-  assert.ok(expanded.some(b => b.key === 'u5'));
 });

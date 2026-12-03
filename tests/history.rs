@@ -176,7 +176,6 @@ async fn a_record_cut_short_by_a_crash_still_opens() {
             batch,
             images: Vec::new(),
             sender: None,
-            for_users: Vec::new(),
         })
         .unwrap();
     session

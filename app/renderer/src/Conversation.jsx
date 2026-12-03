@@ -1,9 +1,9 @@
 import { Fragment, createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Icon } from './Icons.jsx';
 import { FileContextMenu, Markdown, Spinner, fileBadgeKind, looksLikePath, pointAnchor } from './ui.jsx';
-import { changesOf, commandNews, displayBlocks, estimateTokens, failureTitle, formatTokens, listsAtTurnEnd, newsLabel, partitionTurnsForUser, reportOf, retainWorkKeys, toolStates, toolSummary } from './transcript.js';
+import { changesOf, commandNews, displayBlocks, estimateTokens, failureTitle, formatTokens, listsAtTurnEnd, newsLabel, reportOf, retainWorkKeys, toolStates, toolSummary } from './transcript.js';
 import { sessionStateOf } from './session-tree.js';
-import { api, clearFlashEntry, compactSession, currentUserName, editMessage, lastActivityAt, notify, onFollowRequest, openChanges, openSession, openSettings, stopSession, useStore } from './store.js';
+import { api, compactSession, editMessage, lastActivityAt, notify, onFollowRequest, openChanges, openSession, openSettings, stopSession, useStore } from './store.js';
 import { VirtualHistory } from './VirtualHistory.jsx';
 import { historyBookmark, restoreHistoryBookmark } from './history-scroll.js';
 import { ImagePreview } from './ImagePreview.jsx';
@@ -932,52 +932,12 @@ export function Transcript({ session, transcript, readOnly = false, onOpenFile }
   const blocks = useMemo(() => retainWorkKeys(committed.current.sessionId === session?.id ? committed.current.blocks : [], listsAtTurnEnd(displayBlocks(transcript, tools))), [transcript, tools, session?.id]);
   useLayoutEffect(() => { committed.current = { sessionId: session?.id, blocks }; }, [blocks, session?.id]);
 
-  // All | Mine personal turn filtering & jump-to-message flash highlight.
-  const mineOnlyChat = useStore(s => !readOnly && s.mineOnlyChat);
-  const webMode = useStore(s => s.webMode);
-  const webVisitor = useStore(s => s.webVisitor);
-  const currentUser = currentUserName({ webMode, webVisitor });
-  const requests = useStore(s => s.requests);
-  const flashEntry = useStore(s => (!readOnly && s.flashEntry?.sessionId === session?.id ? s.flashEntry : null));
-  const [expandedCollapsed, setExpandedCollapsed] = useState(() => new Set());
-  useEffect(() => { setExpandedCollapsed(new Set()); }, [session?.id, mineOnlyChat]);
-
-  const sessionRequests = useMemo(
-    () => (session?.id ? requests.filter(r => r.session_id === session.id || r.linked_session_id === session.id) : []),
-    [requests, session?.id],
-  );
-  const shownBlocks = useMemo(
-    () => (mineOnlyChat ? partitionTurnsForUser(blocks, currentUser, sessionRequests, expandedCollapsed) : blocks),
-    [mineOnlyChat, blocks, currentUser, sessionRequests, expandedCollapsed],
-  );
-
-  useEffect(() => {
-    if (!flashEntry || !transcript.loaded) return;
-    const target = shownBlocks.find(b => b.entryId === flashEntry.entryId)
-      ?? shownBlocks.findLast(b => b.entryId && b.entryId <= flashEntry.entryId)
-      ?? shownBlocks.at(-1);
-    if (!target) { clearFlashEntry(); return; }
-    pauseFollowing();
-    let timer = 0;
-    const raf = requestAnimationFrame(() => {
-      const row = [...document.querySelectorAll('.session-main .transcript-inner > .history-virtual-row')]
-        .find(el => el.dataset.historyKey === target.key);
-      if (row) {
-        row.scrollIntoView({ behavior: 'smooth', block: 'center' });
-        row.classList.add('msg-flash');
-        timer = setTimeout(() => row.classList.remove('msg-flash'), 2200);
-      }
-      clearFlashEntry();
-    });
-    return () => { cancelAnimationFrame(raf); clearTimeout(timer); };
-  }, [flashEntry?.nonce, transcript.loaded, shownBlocks, pauseFollowing]);
-
   useLayoutEffect(() => {
     if (readOnly || !session?.id) return;
-    const entry = { blocks: shownBlocks, tools };
+    const entry = { blocks, tools };
     transcriptBlocks.set(session.id, entry);
     return () => { if (transcriptBlocks.get(session.id) === entry) transcriptBlocks.delete(session.id); };
-  }, [shownBlocks, tools, session?.id, readOnly]);
+  }, [blocks, tools, session?.id, readOnly]);
   const lastUsage = blocks.findLast(b => b.kind === 'usage');
   const lastOpen = blocks.findLastIndex(b => (b.kind === 'user' && !b.steer) || b.kind === 'goal' || b.opens);
   const currentList = blocks.findLast((b, i) => b.kind === 'todos' && i > lastOpen);
@@ -1078,23 +1038,8 @@ export function Transcript({ session, transcript, readOnly = false, onOpenFile }
       }}>
       <div className="transcript-inner">
         {transcript.error && <div className="block-error"><Icon name="alert" size={15} /> {transcript.error}</div>}
-        <VirtualHistory items={shownBlocks} scroller={scroller} onMeasure={retainPosition} renderItem={block => {
+        <VirtualHistory items={blocks} scroller={scroller} onMeasure={retainPosition} renderItem={block => {
           switch (block.kind) {
-            case 'collapsed_turns': return (
-              <div key={block.key} className="collapsed-turns-bar">
-                <span>
-                  {block.turnCount} {block.turnCount === 1 ? 'turn' : 'turns'}
-                  {block.senders?.length ? ` from ${block.senders.join(', ')}` : ' from others'}
-                </span>
-                <button
-                  type="button"
-                  className="collapsed-turns-btn"
-                  onClick={() => setExpandedCollapsed(prev => new Set([...prev, block.key]))}
-                >
-                  Show
-                </button>
-              </div>
-            );
             case 'user': return <UserMessage key={block.key} block={block} sessionId={session?.id} editable={!readOnly && !!session && !transcript.running && !block.steer && !block.text.startsWith('/')} />;
             case 'cron_fire': return <CronFireRow key={block.key} block={block} />;
             case 'update_restart': return <UpdateRestartRow key={block.key} block={block} />;

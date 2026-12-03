@@ -89,8 +89,6 @@ pub struct StillInEffect<'a> {
     pub instructions: Option<&'a str>,
     /// A line for each task still running in the background.
     pub tasks: Vec<String>,
-    /// Open tracked async requests that must not be forgotten across compaction.
-    pub open_requests: Vec<String>,
     /// What the user asked Iris to keep working toward.
     pub goal: Option<String>,
     /// The model was in the middle of a task.
@@ -142,12 +140,6 @@ pub fn summary_entry(
             text.push_str(&format!("- {line}\n"));
         }
     }
-    if !keep.open_requests.is_empty() {
-        text.push_str("\n# Open tracked requests (call resolve_request when each is done)\n\n");
-        for line in keep.open_requests {
-            text.push_str(&format!("- {line}\n"));
-        }
-    }
     if let Some(goal) = keep.goal {
         text.push_str(&format!("\n# The goal you are working toward\n\n{goal}\n"));
     }
@@ -160,7 +152,6 @@ pub fn summary_entry(
         batch,
         images: Vec::new(),
         sender: None,
-        for_users: Vec::new(),
     }
 }
 

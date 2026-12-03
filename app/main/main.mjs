@@ -60,7 +60,6 @@ function onDaemonEvent(message) {
   if (message.event === 'sessions') titles = new Map(message.data.map(s => [s.id, s.title]));
   if (message.event === 'finished') notify(message.session, titles.get(message.session) || 'Iris', 'The reply is ready.');
   if (message.event === 'attention') notify(message.session, titles.get(message.session) || 'Iris', message.text);
-  if (message.event === 'request-done' && message.data) notify(message.data.session_id, `Request done · ${message.data.title || 'Iris'}`, message.data.summary || 'Completed.');
   send('daemon', message);
 }
 

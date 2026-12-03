@@ -159,7 +159,6 @@ fn search_request(
         batch: 0,
         images: Vec::new(),
         sender: None,
-        for_users: Vec::new(),
     }];
     let tool = match provider.protocol {
         Protocol::Anthropic => {

@@ -24,8 +24,6 @@ pub enum Event {
     UserDelivered {
         text: String,
         kind: UserKind,
-        #[serde(default)]
-        internal: bool,
     },
     Request {
         number: u64,

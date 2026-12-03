@@ -362,7 +362,6 @@ pub fn specs_for(toolset: Toolset) -> Vec<ToolSpec> {
     };
     specs.extend(common());
     specs.extend(super::share::specs());
-    specs.extend(super::requests::specs());
     specs
 }
 
