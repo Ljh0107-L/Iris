@@ -22,10 +22,31 @@ use crate::util;
 
 use super::host::lock;
 use super::hub::Hub;
-use super::info::{self, Info};
+use super::info::Info;
 
 const REQUESTS_FILE: &str = "requests.json";
 const MAX_STORED: usize = 200;
+const DONE_TTL_MS: u64 = 24 * 60 * 60 * 1000;
+const MAX_DONE_PER_USER: usize = 10;
+
+/// Produces a crisp Map-card-style plain-text title with markdown stripped.
+fn clean_title(raw: &str, max_chars: usize) -> String {
+    let first_line = raw.lines().find(|l| !l.trim().is_empty()).unwrap_or(raw);
+    let cleaned: String = first_line
+        .chars()
+        .filter(|c| !matches!(c, '*' | '`' | '#' | '~' | '\r'))
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed =
+        collapsed.trim_matches(|c: char| c.is_whitespace() || matches!(c, '-' | '>' | ':' | '：'));
+    let count = trimmed.chars().count();
+    if count <= max_chars {
+        trimmed.to_string()
+    } else {
+        let head: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+        format!("{}…", head.trim_end())
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -140,7 +161,7 @@ impl RequestStore {
         }
     }
 
-    /// Formats a breadcrumb session label like `"Workspace › Worker 2"`.
+    /// Formats a breadcrumb session label like `"Main › Worker 2"`.
     fn session_label(infos: &HashMap<String, Info>, item: &RequestItem) -> String {
         let target = item
             .linked_session_id
@@ -187,6 +208,46 @@ impl RequestStore {
         let mut changed = false;
         {
             let mut items = lock(&self.items);
+            // Garbage-collect cancelled requests, requests for deleted/archived sessions,
+            // and stale read completed items so the board stays clean automatically.
+            let before = items.len();
+            items.retain(|req| {
+                if req.status == RequestStatus::Cancelled {
+                    return false;
+                }
+                if !infos.is_empty() {
+                    match infos.get(&req.session_id) {
+                        None => return false,
+                        Some(info) if info.archived => return false,
+                        _ => {}
+                    }
+                }
+                !(req.status == RequestStatus::Done
+                    && !req.unread
+                    && now.saturating_sub(req.updated_at) > DONE_TTL_MS)
+            });
+            // Cap completed history per requester so finished entries never pile up.
+            let mut done_seen: HashMap<String, usize> = HashMap::new();
+            let mut keep = vec![true; items.len()];
+            for idx in (0..items.len()).rev() {
+                if items[idx].status == RequestStatus::Done {
+                    let count = done_seen.entry(items[idx].requester.clone()).or_insert(0);
+                    *count += 1;
+                    if *count > MAX_DONE_PER_USER && !items[idx].unread {
+                        keep[idx] = false;
+                    }
+                }
+            }
+            let mut i = 0;
+            items.retain(|_| {
+                let k = keep[i];
+                i += 1;
+                k
+            });
+            if items.len() != before {
+                changed = true;
+            }
+
             for req in items.iter_mut() {
                 if !req.status.is_open() {
                     continue;
@@ -335,15 +396,21 @@ impl RequestStore {
         }
     }
 
-    /// Kernel fallback auto-tracking at the end of a human-initiated turn:
-    /// if new background commands or child sessions remain alive and the model
-    /// did not explicitly call `track_request`, create a tracked Request automatically.
-    /// Short Q&A answered on the spot creates zero requests.
+    /// Kernel fallback auto-tracking at the end of a genuine human-initiated turn
+    /// on a root/orchestrator session: if new background work remains alive and the
+    /// orchestrator did not explicitly call `track_request`, create one clean Request.
+    /// Child sessions and internal agent messages never auto-create Requests.
     pub fn on_turn_end(&self, hub: &Arc<Hub>, snap: TurnSnapshot) {
         if snap.explicitly_tracked || snap.prompt_excerpt.trim().is_empty() {
             return;
         }
         let infos = hub.all_infos();
+        if infos
+            .get(&snap.session_id)
+            .is_some_and(|info| info.parent_id.is_some())
+        {
+            return;
+        }
         let mut new_children: Vec<String> = infos
             .values()
             .filter(|info| {
@@ -373,11 +440,20 @@ impl RequestStore {
 
         let now = util::unix_millis();
         let id = format!("req-{}", &util::new_id()[..8]);
-        let title = info::title_from(&snap.prompt_excerpt);
-        let summary = if snap.latest_reply_excerpt.is_empty() {
-            "Running in background…".into()
-        } else {
-            snap.latest_reply_excerpt
+        let linked_child = new_children.into_iter().next();
+        let child_title = linked_child
+            .as_deref()
+            .and_then(|cid| infos.get(cid))
+            .map(|info| clean_title(&info.title, 48))
+            .filter(|t| !t.is_empty());
+        // Prefer the delegated child session's concise Map title; otherwise clean the prompt.
+        let title = child_title.clone().unwrap_or_else(|| {
+            let t = clean_title(&snap.prompt_excerpt, 36);
+            if t.is_empty() { "Async task".into() } else { t }
+        });
+        let summary = match child_title {
+            Some(name) => format!("Delegated to {name}."),
+            None => "Running in background.".into(),
         };
         let item = RequestItem {
             id,
@@ -386,7 +462,7 @@ impl RequestStore {
             title,
             prompt_entry_id: snap.prompt_entry_id,
             prompt_excerpt: snap.prompt_excerpt,
-            linked_session_id: new_children.into_iter().next(),
+            linked_session_id: linked_child,
             linked_task_ids: new_tasks,
             status: RequestStatus::Running,
             pause_reason: String::new(),
@@ -434,7 +510,10 @@ impl RequestStore {
             if let Some(pos) = existing_pos {
                 let req = &mut items[pos];
                 if let Some(t) = args.title {
-                    req.title = t.chars().take(100).collect();
+                    let cleaned = clean_title(&t, 48);
+                    if !cleaned.is_empty() {
+                        req.title = cleaned;
+                    }
                 }
                 if let Some(p) = args.progress {
                     req.summary = p.chars().take(800).collect();
@@ -471,6 +550,16 @@ impl RequestStore {
                 }
                 format!("Updated request `{id}` (\"{title}\").")
             } else {
+                // Only root/orchestrator sessions create brand-new Requests; child sessions
+                // update the open Request already linked to them.
+                if let Some(h) = &host
+                    && h.info().parent_id.is_some()
+                {
+                    return Err(
+                        "only the root/orchestrator session should create a new Request; child sessions update their linked Request"
+                            .into(),
+                    );
+                }
                 let (turn_req, entry_id, excerpt) = caller_turn_meta.unwrap_or_default();
                 let resolved_requester = if !turn_req.is_empty() {
                     turn_req
@@ -479,13 +568,13 @@ impl RequestStore {
                 };
                 let title: String = args
                     .title
+                    .map(|s| clean_title(&s, 48))
                     .filter(|s| !s.is_empty())
-                    .map(|s| s.chars().take(100).collect())
                     .unwrap_or_else(|| {
                         if excerpt.is_empty() {
                             "Async task".into()
                         } else {
-                            info::title_from(&excerpt)
+                            clean_title(&excerpt, 36)
                         }
                     });
                 let id = format!("req-{}", &util::new_id()[..8]);
@@ -556,20 +645,25 @@ impl RequestStore {
                     })
                     .ok_or_else(|| "there is no open request for this session".to_string())?
             };
-            let req = &mut items[pos];
-            req.status = status;
-            req.pause_reason.clear();
-            req.summary = args.summary.chars().take(1200).collect();
-            req.unread = status == RequestStatus::Done;
-            req.answer_entry_id = None; // Filled when assistant's final text lands (or fallback below).
-            req.updated_at = now;
             let info = ResolvedRequestInfo {
-                id: req.id.clone(),
-                requester: req.requester.clone(),
-                status: req.status.as_str().to_string(),
-                summary: req.summary.clone(),
+                id: items[pos].id.clone(),
+                requester: items[pos].requester.clone(),
+                status: status.as_str().to_string(),
+                summary: args.summary.chars().take(1200).collect(),
             };
-            let done_clone = (status == RequestStatus::Done).then(|| req.clone());
+            let done_clone = if status == RequestStatus::Cancelled {
+                items.remove(pos);
+                None
+            } else {
+                let req = &mut items[pos];
+                req.status = status;
+                req.pause_reason.clear();
+                req.summary = info.summary.clone();
+                req.unread = true;
+                req.answer_entry_id = None; // Filled when assistant's final text lands.
+                req.updated_at = now;
+                Some(req.clone())
+            };
             self.save_locked(&items)?;
             (info, done_clone)
         };

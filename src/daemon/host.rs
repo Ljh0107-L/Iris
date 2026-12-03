@@ -436,7 +436,6 @@ impl Host {
                 {
                     let mut track = lock(&self.turn_track);
                     let req = sender.clone().unwrap_or_else(|| "Owner".into());
-                    track.user_turn = true;
                     track.requester = req;
                     if track.prompt_entry_id == 0 {
                         track.prompt_entry_id = entry.id;
@@ -491,6 +490,22 @@ impl Host {
                 };
                 if let Err(error) = result {
                     eprintln!("irisd: cannot save session info: {error}");
+                }
+            }
+            Event::UserDelivered {
+                text,
+                kind: UserKind::Input | UserKind::Steer,
+                internal,
+            } => {
+                // Only genuine human sends (never parent `send_session`, spawn prompts,
+                // cron fires, or update-restart prompts) may originate a tracked Request.
+                if !*internal
+                    && !text.starts_with("<update_restart")
+                    && !text.starts_with("<cron_event")
+                    && !text.starts_with("[Resume request ")
+                {
+                    lock(&self.turn_track).user_turn = true;
+                    reconcile_requests = true;
                 }
             }
             Event::Error { text } => {
@@ -775,19 +790,30 @@ impl Host {
 
     /// Sends a message on behalf of the human user. If this is a child session,
     /// records the intervention and notifies its direct parent passively.
-    pub async fn send(self: &Arc<Self>, message: Outgoing, queue: bool) -> Result<(), String> {
+    pub async fn send(self: &Arc<Self>, mut message: Outgoing, queue: bool) -> Result<(), String> {
         if message.text.trim().is_empty() && message.images.is_empty() {
             return Err("the message is empty".into());
         }
+        message.internal = false;
         if !message.shell {
             self.record_user_intervention(&message.text);
         }
-        self.send_internal(message, queue).await
+        self.deliver_outgoing(message, queue).await
     }
 
-    /// Sends a message programmatically (initial prompt on spawn, or parent
-    /// calling `send_session`) without marking it as a human intervention.
+    /// Sends a message programmatically (initial prompt on spawn, parent calling
+    /// `send_session`, cron fires, update restarts) without marking it as a human
+    /// intervention or originating a tracked Request.
     pub async fn send_internal(
+        self: &Arc<Self>,
+        mut message: Outgoing,
+        queue: bool,
+    ) -> Result<(), String> {
+        message.internal = true;
+        self.deliver_outgoing(message, queue).await
+    }
+
+    async fn deliver_outgoing(
         self: &Arc<Self>,
         message: Outgoing,
         queue: bool,

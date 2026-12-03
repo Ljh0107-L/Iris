@@ -59,7 +59,7 @@ async fn agent_can_rename_itself_and_descendant_sessions() {
     // Turn 3: attempt the unrelated session -> tool error, then the model replies.
     world.server.push(reply(vec![call(
         "update_session_meta",
-        json!({"title": "Workspace"}),
+        json!({"title": "Main"}),
     )]));
     world.server.push(reply(vec![call(
         "update_session_meta",
@@ -81,14 +81,14 @@ async fn agent_can_rename_itself_and_descendant_sessions() {
     // The self rename lands.
     for _ in 0..200 {
         let list = list_sessions(&mut client).await;
-        if find(&list, &root)["title"] == "Workspace" {
+        if find(&list, &root)["title"] == "Main" {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let list = list_sessions(&mut client).await;
     let root_info = find(&list, &root);
-    assert_eq!(root_info["title"], "Workspace");
+    assert_eq!(root_info["title"], "Main");
     assert_eq!(root_info["renamed"], true);
 
     // The descendant rename lands.

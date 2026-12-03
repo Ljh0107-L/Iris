@@ -552,6 +552,7 @@ impl Agent {
         } else {
             Vec::new()
         };
+        let internal = message.internal;
         self.append_user_full(
             message.text,
             kind,
@@ -563,7 +564,11 @@ impl Agent {
             self.push_skill_hint(&text)?;
         }
         self.push_open_requests_hint()?;
-        self.emit(Event::UserDelivered { text, kind });
+        self.emit(Event::UserDelivered {
+            text,
+            kind,
+            internal,
+        });
         Ok(())
     }
 
@@ -702,6 +707,7 @@ impl Agent {
             let text = message.text.clone();
             let req_user = message.sender.clone().unwrap_or_else(|| "Owner".into());
             self.turn_requester = Some(req_user.clone());
+            let internal = message.internal;
             self.append_user_full(
                 message.text,
                 UserKind::Steer,
@@ -712,6 +718,7 @@ impl Agent {
             self.emit(Event::UserDelivered {
                 text,
                 kind: UserKind::Steer,
+                internal,
             });
         }
         Ok(())

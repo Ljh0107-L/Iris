@@ -402,6 +402,7 @@ async fn dispatch(
                 goal: false,
                 sender: visitor.as_ref().map(|v| v.name.clone()),
                 from_web: visitor.is_some(),
+                internal: false,
             };
             host()?.send(message, queue).await?;
             Value::Null

@@ -473,3 +473,144 @@ async fn async_wake_turns_inherit_and_merge_for_users_attribution() {
     owner.call("share.stop", json!({})).await;
     assert_eq!(world.server.violations(), Vec::<String>::new());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn internal_agent_messages_never_create_requests_and_gc_cleans_up() {
+    let world = World::new(Protocol::Anthropic).await;
+    let mut client = world.client().await;
+    let root = client
+        .call("sessions.create", json!({"cwd": world.project()}))
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    client.call("session.open", json!({"id": root})).await;
+
+    // Create a child worker session manually (idle, no Request yet).
+    let child = client
+        .call(
+            "sessions.spawn",
+            json!({"parent_id": root, "title": "Worker 3 · Build"}),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Parent orchestrator sends an internal check-in via `send_session`; the child runs a
+    // background command AND tries to call `track_request` without an existing linked Request.
+    // Neither may create a garbage Request!
+    world.server.push_for(
+        "check on worker 3",
+        reply(vec![call(
+            "send_session",
+            json!({"id": child, "message": "Internal patrol check-in: run compile now"}),
+        )]),
+    );
+    world.server.push_for(
+        "check on worker 3",
+        reply(vec![text("Sent patrol check-in.")]),
+    );
+    world.server.push_for(
+        "Internal patrol check-in",
+        reply(vec![
+            call(
+                "exec_command",
+                json!({"command": "sleep 30", "background": true, "description": "build firmware"}),
+            ),
+            call("track_request", json!({"title": "Child Rogue Request"})),
+        ]),
+    );
+    world.server.push_for(
+        "Internal patrol check-in",
+        reply(vec![text("Child running build.")]),
+    );
+
+    client
+        .call(
+            "session.send",
+            json!({"id": root, "text": "check on worker 3"}),
+        )
+        .await;
+
+    // Wait until the child actually attempted and got rejected on `track_request`
+    // and finished its turn with the background command running.
+    let mut saw_child_rejection = false;
+    for _ in 0..100 {
+        let live = client.call("session.open", json!({"id": child})).await["live"].clone();
+        let entries = live["entries"].as_array().unwrap();
+        let rejected = entries.iter().any(|e| {
+            e["entry"]["role"] == "tool_result"
+                && e["entry"]["is_error"] == true
+                && e["entry"]["output"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("only the root/orchestrator session")
+        });
+        let finished = live["running"] == false
+            && live["entries"].to_string().contains("Child running build.");
+        if rejected && finished {
+            saw_child_rejection = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        saw_child_rejection,
+        "child session should have had its rogue track_request rejected and completed its turn"
+    );
+
+    // Give any async turn-end hook a moment, then assert zero Requests exist.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let list = client.call("requests.list", json!({})).await;
+    assert_eq!(
+        list.as_array().unwrap().len(),
+        0,
+        "internal parent->child send_session and child rogue track_request must create zero requests: {list}"
+    );
+
+    // Explicit root Request -> archiving root automatically garbage-collects its Requests.
+    world.server.push_for(
+        "prepare release",
+        reply(vec![call(
+            "track_request",
+            json!({"title": "**API v2** · `Ready`", "progress": "Setting up API v2"}),
+        )]),
+    );
+    world
+        .server
+        .push_for("prepare release", reply(vec![text("Tracking API v2.")]));
+    client
+        .call(
+            "session.send",
+            json!({"id": root, "text": "prepare release for teammates"}),
+        )
+        .await;
+    for _ in 0..100 {
+        let list = client.call("requests.list", json!({})).await;
+        if list.as_array().unwrap().len() == 1 {
+            // Markdown syntax is stripped cleanly from the Request title.
+            assert_eq!(list[0]["title"], "API v2 · Ready");
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert_eq!(
+        client
+            .call("requests.list", json!({}))
+            .await
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    client
+        .call("session.archive", json!({"id": root, "archived": true}))
+        .await;
+    let after_archive = client.call("requests.list", json!({})).await;
+    assert_eq!(
+        after_archive.as_array().unwrap().len(),
+        0,
+        "archiving a session must garbage-collect its requests: {after_archive}"
+    );
+}

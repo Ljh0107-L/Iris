@@ -66,6 +66,9 @@ pub struct Outgoing {
     pub sender: Option<String>,
     /// True when initiated by a shared web visitor (blocks host-only tools).
     pub from_web: bool,
+    /// True when sent programmatically (parent `send_session`, spawn prompt, cron,
+    /// update resume) rather than directly by a human user.
+    pub internal: bool,
 }
 
 impl Outgoing {

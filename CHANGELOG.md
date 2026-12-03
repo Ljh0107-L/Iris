@@ -2,11 +2,13 @@
 
 ## 1.4.1
 
-Hotfix for Web Share auto-restore after daemon update restarts and Requests/Map canvas layout polish:
+Hotfix for Web Share auto-restore, Requests noise/GC & Map-style cards, and canvas layout polish:
 
+- **Strict human-only `Requests` discipline & auto garbage collection**: separated programmatic Agent-to-Agent messages (`send_session`, spawn prompts, cron wakes, update restarts) from genuine human sends so internal check-ins never spawn spurious Requests; restricted new Request creation to root/orchestrator sessions with concise Map-card-style plain-text titles (markdown stripped, preferring delegated child titles over raw prompts, never pasting truncated raw markdown into summaries); added automatic GC removing cancelled requests, requests for deleted/archived sessions, and stale completed history; and tightened `# Async Requests` instructions in the system prompt and tool schemas.
+- **Cleaner Map-style `Requests` cards & Markdown detail drawer**: removed 2-line description clutter from *Requests* canvas cards (`PH = 86`, `RH = 92`) so cards match the crisp 2-row *Map* aesthetic, and rendered detail-drawer summaries with `<Markdown>` (opening cleanly on click).
 - **Reliable Web Share auto-restore across updates**: set `FD_CLOEXEC` on dual-stack Web Share listener sockets so detached update-surviving background commands never inherit the listening port, added transient `Address in use` retry backoff (up to 4s) in `auto_restore` while an older `irisd` finishes releasing the port, and set `COPYFILE_DISABLE=1` when packaging the web bundle for SSH hosts.
 - **Strip `#token=` from URL bar on revisit**: `web-bridge.js` now clears any `#token=` hash immediately on SPA load even when a visitor already holds an active session cookie.
-- **Requests & Map canvas layout fixes**: fixed `.map-stage` losing its centered transform (snapping to top-left under the topbar) when switching from an empty host/filter back to a populated graph in both *Requests* and *Session Map*; raised `.person-node` (`minHeight: 90`) and `.req-node` (`148`) heights so subtitles and 2-line CJK descriptions never clip or overlap; added collapsed-sidebar & mobile spacing offsets for floating toolbars; and unified `.tree-dot.running` to `--signal` blue.
+- **Requests & Map canvas layout fixes**: fixed `.map-stage` losing its centered transform (snapping to top-left under the topbar) when switching from an empty host/filter back to a populated graph in both *Requests* and *Session Map*; fixed `.person-node` vertical clipping; added collapsed-sidebar & mobile spacing offsets for floating toolbars; and unified `.tree-dot.running` to `--signal` blue.
 
 ## 1.4.0
 

@@ -128,7 +128,10 @@ pub fn prompt_for(cwd: &Path, no_folder: bool, instructions: &str, codex: bool) 
          When the host owner asks to share this host's sessions over the web, inspect online visitors, lock/rotate the link, revoke a visitor, or stop sharing, call share_status, share_start, and share_manage. These tools are available only in owner-initiated turns (web visitors cannot invoke them).\n\
          \n\
          # Async Requests\n\
-         For long-running asynchronous work (delegated child sessions or background commands), teammates track status on the Requests board. Use track_request to update progress or link a child session/task, and call resolve_request with a concise summary as soon as the request is answered. Short questions answered immediately need no Request.\n\
+         Teammates monitor long-running human requests on the Requests board (styled like Map cards).\n\
+         - Only the root/orchestrator session handling a genuine human goal should create a Request via track_request. Never create Requests for internal parent-to-child check-ins, cron wakes, worker-internal substeps, or short Q&A answered immediately.\n\
+         - Write `title` in concise Map-card style (plain text, no markdown, no pasted prompts — e.g. \"API v2 · Ready\" or \"Cache · Latency Profile\", at most ~4–8 words). Link `linked_session_id` when delegating and keep `progress` to one crisp human sentence.\n\
+         - Child sessions may call track_request (without id) only to update progress on their already-linked Request. As soon as the goal is delivered or superseded, call resolve_request with a clean, readable conclusion (or status \"cancelled\" to remove obsolete requests).\n\
          \n\
          # Environment\n\
          - Working directory: {cwd}\n\

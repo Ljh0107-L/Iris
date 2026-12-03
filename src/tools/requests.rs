@@ -63,13 +63,13 @@ pub fn specs() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
             name: "track_request".into(),
-            description: "Create or update a tracked async Request for a long-running task so teammates can monitor it on the Requests board. Only needed when work continues asynchronously (child sessions, long background commands, multi-step jobs); short questions answered on the spot need no Request. Requester and prompt entry id are filled automatically by Iris.".into(),
+            description: "Create (root/orchestrator only) or update a tracked async Request for a genuine human-initiated goal so teammates can monitor it on the Requests board. Never use for internal parent-to-child check-ins, cron wakes, or quick Q&A. Write `title` like a concise Map card (plain text, no markdown, no pasted prompts, e.g. \"API v2 · Ready\"). Requester and prompt entry id are filled automatically by Iris.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
-                    "id": {"type": "string", "description": "Existing request id to update/rebind; omit to create a new request (or update the open request linked to this child session)."},
-                    "title": {"type": "string", "description": "Short clear title (at most 100 characters)."},
-                    "progress": {"type": "string", "description": "Brief one-line progress note."},
+                    "id": {"type": "string", "description": "Existing request id to update/rebind; omit to create a new request (root only) or update the open request linked to this child session."},
+                    "title": {"type": "string", "description": "Concise Map-card-style plain-text title (no markdown, ~3–8 words, max 48 chars)."},
+                    "progress": {"type": "string", "description": "One concise plain-text progress sentence (no raw log dumps)."},
                     "linked_session_id": {"type": "string", "description": "Child session id handling this request, or empty string to clear."},
                     "linked_task_ids": {"type": "array", "items": {"type": "string"}, "description": "Background command ids linked to this request."},
                     "status": {"type": "string", "enum": ["running", "paused"], "description": "Optional status update."},
@@ -81,7 +81,7 @@ pub fn specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "resolve_request".into(),
-            description: "Mark a tracked async Request as done or cancelled and record its concise final summary so the requester is notified immediately.".into(),
+            description: "Mark a tracked async Request as done (with a clean human-readable final summary) or cancelled (removes obsolete requests cleanly from the board).".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {

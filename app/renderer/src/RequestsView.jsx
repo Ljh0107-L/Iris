@@ -3,6 +3,7 @@
 // clean slide-over detail drawer.
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Icon } from './Icons.jsx';
+import { Markdown } from './ui.jsx';
 import { relativeAge } from './session-tree.js';
 import {
   currentUserName,
@@ -45,9 +46,9 @@ function computeRequestsGraph(items, currentUser, scope) {
   const reqNodes = [];
   const edges = [];
 
-  const PX = 0, PW = 224, PH = 90;
-  const RX = 312, RW = 380, RH = 148;
-  const ROW_GAP = 18, CLUSTER_GAP = 32, PAD = 20;
+  const PX = 0, PW = 216, PH = 86;
+  const RX = 304, RW = 340, RH = 92;
+  const ROW_GAP = 14, CLUSTER_GAP = 30, PAD = 18;
 
   const peopleSet = new Set();
   for (const r of items) peopleSet.add(r.requester || 'Owner');
@@ -455,7 +456,6 @@ export function RequestsView() {
                   {req.status === 'paused' && <span className="req-state-word paused">Paused</span>}
                   {req.status === 'done' && <span className="req-state-word done">Done</span>}
                 </div>
-                <div className="req-node-desc">{req.status === 'done' ? req.summary : (req.pause_reason || req.summary || req.prompt_excerpt)}</div>
                 <div className="req-node-foot">
                   <span>{req.requester || 'Owner'} · {where}</span>
                   <span className="spacer" />
@@ -534,10 +534,6 @@ export function RequestsView() {
                     <span className="req-node-title" title={req.title}>{req.title}</span>
                     {req.status === 'paused' && <span className="req-state-word paused">Paused</span>}
                     {req.status === 'done' && <span className="req-state-word done">Done</span>}
-                    {req.status === 'cancelled' && <span className="req-state-word cancelled">Cancelled</span>}
-                  </div>
-                  <div className="req-node-desc">
-                    {req.status === 'done' ? req.summary : (req.pause_reason || req.summary || req.prompt_excerpt)}
                   </div>
                   <div className="req-node-foot">
                     <span className="req-node-where" title={where}>{where}</span>
@@ -573,14 +569,18 @@ export function RequestsView() {
               <div className="req-drawer-meta">
                 {selectedReq.requester || 'Owner'} · {hostLabelOf(selectedReq)} · {selectedReq.session_label || 'Session'} · {relativeAge(selectedReq.updated_at)}
               </div>
-              {selectedReq.prompt_excerpt && (
+              {selectedReq.prompt_excerpt && selectedReq.prompt_excerpt.trim() !== selectedReq.title.trim() && (
                 <div className="req-drawer-prompt">{selectedReq.prompt_excerpt}</div>
               )}
               {selectedReq.status === 'paused' && selectedReq.pause_reason && (
                 <div className="req-drawer-pause">{selectedReq.pause_reason}</div>
               )}
               <div className="req-drawer-answer">
-                {selectedReq.summary || (selectedReq.status === 'done' ? 'Completed.' : 'Working in background…')}
+                <Markdown
+                  text={selectedReq.summary || (selectedReq.status === 'done' ? 'Completed.' : 'Working in background…')}
+                  sessionId={selectedReq.session_id}
+                  documentPath=""
+                />
               </div>
             </div>
             <div className="req-drawer-foot">
