@@ -190,6 +190,8 @@ impl ShareManager {
     }
 
     /// Re-starts the web server on daemon boot if sharing was left active.
+    /// Retries briefly on transient `Address in use` while an older `irisd`
+    /// finishes releasing the port during an update restart.
     pub fn auto_restore(self: &Arc<Self>, hub: Arc<Hub>) {
         let should_start = lock(&self.inner).persisted.active;
         if !should_start {
@@ -197,9 +199,23 @@ impl ShareManager {
         }
         let manager = self.clone();
         tokio::spawn(async move {
-            if let Err(error) = manager.start(&hub, None).await {
-                eprintln!("irisd: could not restore web share: {error}");
+            let mut last_error = String::new();
+            for attempt in 0..16 {
+                match manager.start(&hub, None).await {
+                    Ok(_) => return,
+                    Err(error) => {
+                        let transient = error.to_ascii_lowercase().contains("address in use")
+                            || error.contains("os error 98")
+                            || error.contains("os error 48");
+                        last_error = error;
+                        if !transient || attempt == 15 {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
+                }
             }
+            eprintln!("irisd: could not restore web share: {last_error}");
         });
     }
 
@@ -779,6 +795,8 @@ fn bind_ipv6_dual_stack(port: u16) -> std::io::Result<TcpListener> {
     }
     // Wrap immediately so any early return closes the socket cleanly.
     let std_listener = unsafe { std::net::TcpListener::from_raw_fd(fd) };
+    // Never leak the listening socket into detached background commands.
+    let _ = unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
     let one: libc::c_int = 1;
     let zero: libc::c_int = 0;
     unsafe {
@@ -1397,5 +1415,46 @@ mod tests {
             .redeem_invite(&hub, "10.0.0.5", &token, "Dave")
             .unwrap_err();
         assert_eq!(old.0, 401);
+    }
+
+    #[tokio::test]
+    async fn bind_dual_stack_sets_cloexec_and_auto_restore_retries_transient_in_use() {
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            let holder = bind_dual_stack(0).await.unwrap();
+            let flags = unsafe { libc::fcntl(holder.as_raw_fd(), libc::F_GETFD) };
+            assert!(
+                flags >= 0 && (flags & libc::FD_CLOEXEC) != 0,
+                "listener socket must have FD_CLOEXEC set so child commands cannot inherit it"
+            );
+            let port = holder.local_addr().unwrap().port();
+
+            let temp = tempfile::tempdir().unwrap();
+            let home = Home::new(temp.path().to_path_buf());
+            let hub = Hub::new(home);
+            {
+                let mut inner = lock(&hub.share.inner);
+                inner.persisted.active = true;
+                inner.persisted.config.mode = ShareMode::Addr;
+                inner.persisted.config.port = port.to_string();
+            }
+
+            // Start auto_restore while `holder` still occupies the port, then drop `holder`
+            // after 350ms (simulating an older `irisd` finishing its shutdown window).
+            hub.share.auto_restore(hub.clone());
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            drop(holder);
+
+            for _ in 0..40 {
+                if hub.share.status()["active"] == true {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert_eq!(hub.share.status()["active"], true);
+            assert_eq!(hub.share.status()["port"], port);
+            hub.share.shut_down();
+        }
     }
 }

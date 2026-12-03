@@ -304,8 +304,8 @@ pre.news-body { padding: 8px 10px; border-radius: 8px; background: var(--code-bl
   background: var(--muted);
 }
 .tree-dot.running {
-  background: var(--accent, #0a84ff);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent, #0a84ff) 24%, transparent);
+  background: var(--signal, #0a84ff);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--signal, #0a84ff) 24%, transparent);
   animation: tree-dot-pulse 1.6s ease-in-out infinite;
 }
 .tree-dot.waiting { background: var(--amber, #ff9500); }
@@ -948,6 +948,9 @@ pre.news-body { padding: 8px 10px; border-radius: 8px; background: var(--code-bl
   display: flex; align-items: center; justify-content: space-between; gap: 10px;
   pointer-events: none;
 }
+.req-canvas.no-sidebar .req-float-bar { left: 132px; }
+:root[data-fullscreen] .req-canvas.no-sidebar .req-float-bar,
+:root[data-web="true"] .req-canvas.no-sidebar .req-float-bar { left: 56px; }
 .req-float-bar > * { pointer-events: auto; }
 .req-float-group { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 
@@ -1026,7 +1029,7 @@ pre.news-body { padding: 8px 10px; border-radius: 8px; background: var(--code-bl
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .person-sub {
-  font-size: 14px; color: var(--muted); padding-left: 40px;
+  font-size: 14px; line-height: 1.35; color: var(--muted); padding-left: 40px;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 
@@ -1264,7 +1267,8 @@ pre.news-body { padding: 8px 10px; border-radius: 8px; background: var(--code-bl
   .side-pane {
     position: absolute; inset: 0; width: 100%; z-index: 25; border-left: 0;
   }
-  .req-float-bar { left: 12px; right: 12px; top: 10px; }
+  .req-float-bar { left: 12px; right: 12px; top: 10px; flex-wrap: wrap; }
+  .req-canvas.no-sidebar .req-float-bar { left: 54px; }
 }
 
 /* ------------------------------------------------------------ Mobile responsive (< 768px) */
@@ -1279,4 +1283,10 @@ pre.news-body { padding: 8px 10px; border-radius: 8px; background: var(--code-bl
   .dock { padding-left: 10px; padding-right: 10px; padding-bottom: calc(10px + env(safe-area-inset-bottom, 0px)); }
   .modal { width: calc(100vw - 24px) !important; max-width: calc(100vw - 24px); }
   .share-actions { flex-wrap: wrap; }
+  .req-canvas .map-mobile-list { padding-top: 114px; }
+}
+
+@media (max-width: 600px) {
+  .map-topbar { left: 54px; transform: none; }
+  .map-team-btn { top: 12px; right: 12px; height: 34px; padding: 0 11px; }
 }

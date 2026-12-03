@@ -1083,6 +1083,7 @@ async fn deploy_web(hub: &Hub, host: &ssh::Destination, directory: &str) {
         return;
     };
     let Ok(out) = tokio::process::Command::new("tar")
+        .env("COPYFILE_DISABLE", "1")
         .arg("-czf")
         .arg("-")
         .arg("--exclude")

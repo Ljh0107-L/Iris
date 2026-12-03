@@ -107,6 +107,14 @@ export function SessionMap() {
     stage.style.transform = `translate3d(${x}px, ${y}px, 0) scale(${k})`;
   }, []);
 
+  const setStageRef = useCallback(node => {
+    stageRef.current = node;
+    if (node) {
+      const { x, y, k } = viewRef.current;
+      node.style.transform = `translate3d(${x}px, ${y}px, 0) scale(${k})`;
+    }
+  }, []);
+
   const markNavigating = useCallback(() => {
     const el = viewportRef.current;
     if (!el) return;
@@ -206,14 +214,17 @@ export function SessionMap() {
     };
   }, [applyView]);
 
-  // Fit on initial mount and whenever mapFocus / scope explicitly requests a focus.
-  const didInitRef = useRef(false);
+  // Fit on initial mount, when `.map-stage` remounts (empty/mobile -> canvas),
+  // and whenever mapFocus / scope explicitly requests a focus.
+  const prevHasStageRef = useRef(false);
+  const hasStage = layout.nodes.length > 0 && !mobile;
   useEffect(() => {
-    const immediate = !didInitRef.current;
-    didInitRef.current = true;
-    if (mapFocus?.rootId && scope === 'all') focusRoot(mapFocus.rootId, immediate);
-    else fitBounds(immediate);
-  }, [mapFocus?.nonce, mapFocus?.rootId, scope, fitBounds, focusRoot]);
+    const justMounted = hasStage && !prevHasStageRef.current;
+    prevHasStageRef.current = hasStage;
+    if (!hasStage) return;
+    if (mapFocus?.rootId && scope === 'all') focusRoot(mapFocus.rootId, justMounted);
+    else fitBounds(justMounted);
+  }, [mapFocus?.nonce, mapFocus?.rootId, scope, hasStage, fitBounds, focusRoot]);
 
   // Non-passive wheel handler for crisp cursor-centred zoom.
   useEffect(() => {
@@ -383,7 +394,7 @@ export function SessionMap() {
           })}
         </div>
       ) : (
-        <div ref={stageRef} className="map-stage">
+        <div ref={setStageRef} className="map-stage">
           {scope === 'all' && layout.clusters.map(c => (
             <div
               key={c.rootId}

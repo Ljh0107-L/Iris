@@ -49,6 +49,10 @@ function downloadBase64(name, base64) {
 if (typeof window !== 'undefined' && !window.iris) {
   window.__irisWeb = true;
   document.documentElement.dataset.web = 'true';
+  // Never leave a pasted invite `#token=...` sitting in the URL bar when already authenticated.
+  if (/(?:^#|&)token=/i.test(location.hash)) {
+    try { history.replaceState(null, '', location.pathname + location.search); } catch { /* ignore */ }
+  }
 
   const listeners = new Set();
   const pending = new Map();

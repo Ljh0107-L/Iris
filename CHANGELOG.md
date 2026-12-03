@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.4.1
+
+Hotfix for Web Share auto-restore after daemon update restarts and Requests/Map canvas layout polish:
+
+- **Reliable Web Share auto-restore across updates**: set `FD_CLOEXEC` on dual-stack Web Share listener sockets so detached update-surviving background commands never inherit the listening port, added transient `Address in use` retry backoff (up to 4s) in `auto_restore` while an older `irisd` finishes releasing the port, and set `COPYFILE_DISABLE=1` when packaging the web bundle for SSH hosts.
+- **Strip `#token=` from URL bar on revisit**: `web-bridge.js` now clears any `#token=` hash immediately on SPA load even when a visitor already holds an active session cookie.
+- **Requests & Map canvas layout fixes**: fixed `.map-stage` losing its centered transform (snapping to top-left under the topbar) when switching from an empty host/filter back to a populated graph in both *Requests* and *Session Map*; raised `.person-node` (`minHeight: 90`) and `.req-node` (`148`) heights so subtitles and 2-line CJK descriptions never clip or overlap; added collapsed-sidebar & mobile spacing offsets for floating toolbars; and unified `.tree-dot.running` to `--signal` blue.
+
 ## 1.4.0
 
 Multi-user async collaboration (`Requests`, `All | Mine`, `Side Chat`), update-surviving background tasks, live model list sync, root tree reparenting, and native HTTP Web Share transfers:

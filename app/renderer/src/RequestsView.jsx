@@ -17,6 +17,7 @@ import {
   setRequestsHost,
   setRequestsScope,
   setSideChatOpen,
+  sidebarShown,
   toggleRequests,
   totalTeamUnread,
   useStore,
@@ -44,9 +45,9 @@ function computeRequestsGraph(items, currentUser, scope) {
   const reqNodes = [];
   const edges = [];
 
-  const PX = 0, PW = 216, PH = 76;
-  const RX = 304, RW = 376, RH = 126;
-  const ROW_GAP = 16, CLUSTER_GAP = 32, PAD = 18;
+  const PX = 0, PW = 224, PH = 90;
+  const RX = 312, RW = 380, RH = 148;
+  const ROW_GAP = 18, CLUSTER_GAP = 32, PAD = 20;
 
   const peopleSet = new Set();
   for (const r of items) peopleSet.add(r.requester || 'Owner');
@@ -113,6 +114,7 @@ export function RequestsView() {
   const webMode = useStore(s => s.webMode);
   const webVisitor = useStore(s => s.webVisitor);
   const sshHosts = useStore(s => s.ssh.hosts);
+  const sidebar = useStore(sidebarShown);
   const sideChatOpen = useStore(s => s.sideChatOpen);
   const teamUnread = useStore(totalTeamUnread);
   const showTeamBtn = webMode || sshHosts.some(h => h.status === 'connected') || teamUnread > 0 || sideChatOpen;
@@ -189,6 +191,16 @@ export function RequestsView() {
     stage.style.transform = `translate3d(${x}px, ${y}px, 0) scale(${k})`;
   }, []);
 
+  // Apply the current viewport transform immediately whenever `.map-stage` mounts or remounts
+  // (e.g. switching from an empty host/filter back to a populated graph).
+  const setStageRef = useCallback(node => {
+    stageRef.current = node;
+    if (node) {
+      const { x, y, k } = viewRef.current;
+      node.style.transform = `translate3d(${x}px, ${y}px, 0) scale(${k})`;
+    }
+  }, []);
+
   const fitBounds = useCallback((immediate = false) => {
     const el = viewportRef.current;
     const clusters = graphRef.current.clusters;
@@ -205,9 +217,11 @@ export function RequestsView() {
     const goal = goalRef.current;
     goal.k = k;
     goal.x = (vw - bw * k) / 2 - minX * k;
-    goal.y = Math.max(82, (vh - bh * k) / 2 - minY * k + 18);
+    goal.y = Math.max(88, (vh - bh * k) / 2 - minY * k + 18);
     if (immediate) {
       Object.assign(viewRef.current, goal);
+      applyView();
+    } else if (stageRef.current && !stageRef.current.style.transform) {
       applyView();
     }
   }, [applyView]);
@@ -238,12 +252,13 @@ export function RequestsView() {
     return () => cancelAnimationFrame(raf);
   }, [applyView]);
 
-  const didInitRef = useRef(false);
+  const prevHasStageRef = useRef(false);
+  const hasStage = graph.reqNodes.length > 0 && !mobile;
   useEffect(() => {
-    const immediate = !didInitRef.current;
-    didInitRef.current = true;
-    fitBounds(immediate);
-  }, [scope, filter, effectiveHost, graph.clusters.length, fitBounds]);
+    const justMounted = hasStage && !prevHasStageRef.current;
+    prevHasStageRef.current = hasStage;
+    if (hasStage) fitBounds(justMounted);
+  }, [scope, filter, effectiveHost, hasStage, graph.clusters.length, fitBounds]);
 
   useEffect(() => {
     const el = viewportRef.current;
@@ -326,7 +341,7 @@ export function RequestsView() {
   return (
     <section
       ref={viewportRef}
-      className="req-canvas"
+      className={`req-canvas ${sidebar ? '' : 'no-sidebar'}`}
       aria-label="Requests"
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
@@ -452,7 +467,7 @@ export function RequestsView() {
         </div>
       ) : (
         <>
-          <div ref={stageRef} className="map-stage">
+          <div ref={setStageRef} className="map-stage">
             {graph.clusters.map(c => (
               <div
                 key={c.id}
@@ -472,7 +487,7 @@ export function RequestsView() {
               <div
                 key={p.name}
                 className={`person-node ${p.isMe ? 'is-me' : ''}`}
-                style={{ left: p.x, top: p.y, width: p.w, height: p.h }}
+                style={{ left: p.x, top: p.y, width: p.w, minHeight: p.h }}
               >
                 <div className="person-row">
                   <span className="person-avatar">{p.name[0]?.toUpperCase() || 'U'}</span>

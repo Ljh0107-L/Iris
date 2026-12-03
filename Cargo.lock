@@ -615,7 +615,7 @@ checksum = "007d6e6b91097094791302ccc6cd0588e0700ddac5c6829035bcd71eff4dc433"
 
 [[package]]
 name = "iris"
-version = "1.4.0"
+version = "1.4.1"
 dependencies = [
  "crossterm",
  "futures-util",
