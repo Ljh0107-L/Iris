@@ -129,6 +129,7 @@ fn gemini_separates_function_responses_from_user_text_and_handles_edge_cases() {
             batch: 1,
             images: Vec::new(),
             sender: None,
+            for_users: Vec::new(),
         },
         Entry::Assistant(Assistant {
             protocol: Protocol::Gemini,
@@ -144,6 +145,7 @@ fn gemini_separates_function_responses_from_user_text_and_handles_edge_cases() {
             stop: StopReason::ToolUse,
             interrupted: false,
             metrics: None,
+            for_users: Vec::new(),
         }),
         // Same batch: a tool result followed by background task news.
         Entry::ToolResult {
@@ -159,6 +161,7 @@ fn gemini_separates_function_responses_from_user_text_and_handles_edge_cases() {
             batch: 2,
             images: Vec::new(),
             sender: None,
+            for_users: Vec::new(),
         },
     ];
     let req = build_request(

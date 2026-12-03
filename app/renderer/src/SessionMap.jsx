@@ -14,8 +14,10 @@ import {
   openSession,
   openSpawnSheet,
   setMapScope,
+  setSideChatOpen,
   stopSession,
   toggleMap,
+  totalTeamUnread,
   useStore,
 } from './store.js';
 
@@ -47,6 +49,10 @@ export function SessionMap() {
   const presence = useStore(s => s.presence);
   const webMode = useStore(s => s.webMode);
   const webVisitor = useStore(s => s.webVisitor);
+  const sideChatOpen = useStore(s => s.sideChatOpen);
+  const teamUnread = useStore(totalTeamUnread);
+  const hasRemoteHost = useStore(s => s.ssh.hosts.some(h => h.status === 'connected'));
+  const showTeamBtn = webMode || hasRemoteHost || teamUnread > 0 || sideChatOpen;
 
   const [mobile, setMobile] = useState(() => window.innerWidth < 768);
   useEffect(() => {
@@ -241,7 +247,7 @@ export function SessionMap() {
 
   const onPointerDown = e => {
     if (e.button !== 0) return;
-    if (e.target.closest('.map-node, .map-topbar, .map-zoom, .map-empty')) return;
+    if (e.target.closest('.map-node, .map-topbar, .map-team-btn, .map-zoom, .map-empty')) return;
     dragRef.current = { lastX: e.clientX, lastY: e.clientY };
     Object.assign(goalRef.current, viewRef.current);
     viewportRef.current?.classList.add('panning');
@@ -296,7 +302,7 @@ export function SessionMap() {
       onPointerUp={endDrag}
       onPointerCancel={endDrag}
       onDoubleClick={e => {
-        if (!e.target.closest('.map-node, .map-topbar, .map-zoom')) fitBounds(false);
+        if (!e.target.closest('.map-node, .map-topbar, .map-team-btn, .map-zoom')) fitBounds(false);
       }}
     >
       <div className="map-topbar" role="tablist" aria-label="Map scope">
@@ -319,6 +325,19 @@ export function SessionMap() {
           All
         </button>
       </div>
+      {showTeamBtn && (
+        <button
+          type="button"
+          className={`map-team-btn ${sideChatOpen ? 'on' : teamUnread > 0 ? 'unread' : ''}`}
+          onClick={() => setSideChatOpen(!sideChatOpen, 'team')}
+          aria-label="Team Chat"
+          aria-pressed={sideChatOpen}
+        >
+          <Icon name="sideChat" size={14} />
+          <span>Team</span>
+          {!sideChatOpen && teamUnread > 0 && <span className="side-chat-badge">{teamUnread}</span>}
+        </button>
+      )}
 
       {layout.nodes.length === 0 ? (
         <div className="map-empty">
@@ -354,7 +373,6 @@ export function SessionMap() {
                     </span>
                   )}
                 </div>
-                {s.description && <div className="map-node-desc">{s.description}</div>}
                 <div className="map-node-foot">
                   <span className={`map-model-chip ${modelTone(s.provider, s.model)}`}>{mLabel}</span>
                   <span className="spacer" />
@@ -430,7 +448,7 @@ export function SessionMap() {
                   <button
                     type="button"
                     className="map-act-btn"
-                    title="Edit title and description"
+                    title="Edit title"
                     onClick={e => { e.stopPropagation(); openEditSheet(s.id); }}
                   >
                     Edit
@@ -460,10 +478,6 @@ export function SessionMap() {
                   <span className={`tree-dot ${state}`} />
                   <span className="map-node-title" title={title}>{title}</span>
                 </div>
-
-                {s.description && (
-                  <div className="map-node-desc" title={s.description}>{s.description}</div>
-                )}
 
                 <div className="map-node-foot">
                   <span className={`map-model-chip ${modelTone(s.provider, s.model)}`} title={`${s.provider}/${s.model}`}>

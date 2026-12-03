@@ -84,12 +84,12 @@ export class Daemon extends EventEmitter {
     return this.send(method, params);
   }
 
-  /** Stops the daemon and everything it runs. */
-  async shutdown(timeoutMs = 3000) {
+  /** Stops the daemon and (unless `preserveTasks` is set) everything it runs. */
+  async shutdown(timeoutMs = 3000, { preserveTasks = false } = {}) {
     if (!this.child) { this.closed = true; return; }
     const child = this.child;
     const ended = new Promise(resolve => child.once('close', resolve));
-    const asked = this.send('shutdown').catch(() => {});
+    const asked = this.send('shutdown', preserveTasks ? { preserve_tasks: true } : {}).catch(() => {});
     this.closed = true;
     clearTimeout(this.timer);
     await Promise.race([Promise.all([asked, ended]), new Promise(resolve => setTimeout(resolve, timeoutMs))]);

@@ -168,17 +168,10 @@ async fn dispatch(
                 }
                 _ => None,
             };
-            let new_desc = match params.get("description") {
-                Some(Value::String(s)) => Some(s.trim().chars().take(240).collect::<String>()),
-                _ => None,
-            };
             host.update_info(|info| {
                 if let Some(title) = new_title {
                     info.title = title;
                     info.renamed = true;
-                }
-                if let Some(description) = new_desc {
-                    info.description = description;
                 }
             })?;
             json!(host.info())
@@ -299,7 +292,7 @@ async fn dispatch(
             Value::Null
         }
         "sessions.create" => create(hub, params).await?,
-        "sessions.spawn" => spawn(hub, params).await?,
+        "sessions.spawn" => spawn(hub, client, params).await?,
         "cron.list" => hub.crons.list_json(text(params, "id")?),
         "cron.toggle" => {
             let cron_id = text(params, "cron_id")?;
@@ -413,6 +406,63 @@ async fn dispatch(
             host()?.send(message, queue).await?;
             Value::Null
         }
+        "requests.list" => {
+            let include_remotes = hub.web_visitor(client).is_none();
+            hub.requests.list_json(hub, include_remotes)
+        }
+        "requests.resume" => hub.requests.resume(hub, text(params, "id")?).await?,
+        "requests.markDone" => {
+            let summary = params["summary"].as_str().map(str::to_string);
+            hub.requests.mark_done(hub, text(params, "id")?, summary)?
+        }
+        "requests.markRead" => hub.requests.mark_read(hub, text(params, "id")?)?,
+        "requests.dismiss" => {
+            hub.requests.dismiss(hub, text(params, "id")?)?;
+            Value::Null
+        }
+        "team.list" => json!(hub.side_chat.team_list(&hub.home)),
+        "team.send" => {
+            let sender = hub
+                .web_visitor(client)
+                .map(|v| v.name)
+                .unwrap_or_else(|| "Owner".into());
+            let sid = params["session_id"]
+                .as_str()
+                .or_else(|| params["id"].as_str())
+                .filter(|s| !s.is_empty());
+            json!(
+                hub.side_chat
+                    .team_send(hub, sender, text(params, "text")?, sid,)?
+            )
+        }
+        "side.ask" => {
+            let session_id = text(params, "id")?;
+            let question = text(params, "question")?.to_string();
+            let ask_id = params["ask_id"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("ask-{}", crate::util::new_id()));
+            let quote = params["quote"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let side_history: Vec<super::side_chat::SideTurn> = params
+                .get("history")
+                .cloned()
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default();
+            super::side_chat::start_ask(
+                hub,
+                client,
+                session_id,
+                ask_id,
+                question,
+                quote,
+                side_history,
+            )?
+        }
         "share.status" => hub.share.status(),
         "share.start" => {
             let has_patch = params.as_object().is_some_and(|o| !o.is_empty());
@@ -457,6 +507,10 @@ async fn dispatch(
             Value::Null
         }
         "shutdown" => {
+            if params["preserve_tasks"].as_bool().unwrap_or(false) {
+                hub.preserve_tasks
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
             hub.shutdown.cancel();
             Value::Null
         }
@@ -529,7 +583,7 @@ fn fork(hub: &Arc<Hub>, params: &Value) -> Result<Value, String> {
 }
 
 /// Manually spawns (or forks) a child session under `parent_id` from the UI.
-async fn spawn(hub: &Arc<Hub>, params: &Value) -> Result<Value, String> {
+async fn spawn(hub: &Arc<Hub>, client: u64, params: &Value) -> Result<Value, String> {
     let parent_id = text(params, "parent_id")?.to_string();
     let opt = |key: &str| {
         params[key]
@@ -538,19 +592,20 @@ async fn spawn(hub: &Arc<Hub>, params: &Value) -> Result<Value, String> {
             .filter(|s| !s.is_empty())
             .map(str::to_string)
     };
+    let requester = hub
+        .web_visitor(client)
+        .map(|v| v.name)
+        .or_else(|| Some("Owner".into()));
     let req = SpawnRequest {
         parent_id,
         title: params["title"].as_str().unwrap_or_default().to_string(),
-        description: params["description"]
-            .as_str()
-            .unwrap_or_default()
-            .to_string(),
         prompt: params["prompt"].as_str().unwrap_or_default().to_string(),
         fork: params["fork"].as_bool().unwrap_or(false),
         provider: opt("provider"),
         model: opt("model"),
         effort: opt("effort").or_else(|| opt("thinking")),
         by_user: true,
+        requester,
     };
     let info = hub.spawn_session(req).await?;
     Ok(json!(info))

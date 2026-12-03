@@ -21,7 +21,8 @@ pub struct Info {
     /// Parent session id in the session tree; `None` for a root session.
     pub parent_id: Option<String>,
     pub title: String,
-    /// Short one-line summary of what this session is for.
+    /// Legacy field kept for backward-compatible deserialization of older `.info.json` files.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub description: String,
     /// A title the user chose is never replaced.
     pub renamed: bool,
@@ -38,6 +39,9 @@ pub struct Info {
     pub archived: bool,
     /// The session this one was forked from.
     pub forked_from: Option<String>,
+    /// User who initiated/requested this child session (for async wake attribution).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requester: Option<String>,
     pub goal: Option<Goal>,
 }
 

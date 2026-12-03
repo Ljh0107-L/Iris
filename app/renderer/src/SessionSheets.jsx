@@ -16,7 +16,6 @@ function SpawnSheet({ parentId, initialFork }) {
 
   const [fork, setFork] = useState(!!initialFork);
   const [title, setTitle] = useState('');
-  const [description, setDescription] = useState('');
   const [prompt, setPrompt] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
@@ -76,7 +75,6 @@ function SpawnSheet({ parentId, initialFork }) {
       const info = await spawnSession({
         parent_id: parent.id,
         title: trimmedTitle,
-        description: description.trim(),
         prompt: trimmedPrompt,
         fork,
         ...(selectedService ? { provider: selectedService.name } : {}),
@@ -115,14 +113,6 @@ function SpawnSheet({ parentId, initialFork }) {
             placeholder="Title (optional)"
             aria-label="Child session title"
             maxLength={120}
-          />
-          <input
-            className="sheet-desc-input"
-            value={description}
-            onChange={e => setDescription(e.target.value)}
-            placeholder="Short description (optional)"
-            aria-label="Child session description"
-            maxLength={240}
           />
           <textarea
             ref={promptRef}
@@ -181,7 +171,6 @@ function SpawnSheet({ parentId, initialFork }) {
 function EditSheet({ id }) {
   const session = useStore(s => s.sessions.find(x => x.id === id));
   const [title, setTitle] = useState(session?.title ?? '');
-  const [description, setDescription] = useState(session?.description ?? '');
   const [saving, setSaving] = useState(false);
   const titleRef = useRef(null);
 
@@ -202,7 +191,7 @@ function EditSheet({ id }) {
     if (!trimmedTitle) { titleRef.current?.focus(); return; }
     setSaving(true);
     try {
-      await updateSessionMeta(session.id, { title: trimmedTitle, description: description.trim() });
+      await updateSessionMeta(session.id, { title: trimmedTitle });
       closeSessionSheet();
     } catch (error) {
       notify(error.message, 'error');
@@ -230,17 +219,6 @@ function EditSheet({ id }) {
             maxLength={120}
             onKeyDown={e => {
               if (e.key === 'Enter' && !e.nativeEvent.isComposing) { e.preventDefault(); void save(); }
-            }}
-          />
-          <textarea
-            className="sheet-textarea compact"
-            value={description}
-            onChange={e => setDescription(e.target.value)}
-            placeholder="Short description…"
-            aria-label="Session description"
-            maxLength={240}
-            onKeyDown={e => {
-              if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); void save(); }
             }}
           />
         </div>

@@ -122,8 +122,17 @@ impl World {
 
     /// Asks the daemon to exit and waits for it.
     pub async fn stop(&mut self) {
+        self.stop_with(json!({})).await;
+    }
+
+    /// Asks the daemon to exit while preserving detached background tasks (update restart).
+    pub async fn stop_preserving_tasks(&mut self) {
+        self.stop_with(json!({"preserve_tasks": true})).await;
+    }
+
+    async fn stop_with(&mut self, params: Value) {
         let mut client = self.client().await;
-        client.send("shutdown", json!({})).await;
+        client.send("shutdown", params).await;
         let mut child = self.daemon.take().expect("no daemon");
         let status = tokio::time::timeout(Duration::from_secs(10), child.wait())
             .await

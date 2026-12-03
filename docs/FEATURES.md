@@ -63,7 +63,7 @@
 | 模型知道什么是 Background Tasks：提示词单独一节、`background` 参数、`list_tasks` | 完成（真实模型照不照做没有验证） | `tests/background.rs::a_command_can_start_in_the_background_and_the_tasks_can_be_listed` `src/prompt.rs::the_model_is_told_what_background_tasks_are_and_how_to_use_them` |
 | 一等子 Session 树、Session Map 画布、静默时间线、面包屑与元数据编辑 | 完成 | `test/ui/stage4.ui.mjs::a child session tree, Map view, quiet timeline, and a goal that carries on until it is reached` `tests/background.rs::a_child_session_is_first_class_and_reports_back` `test/session-tree.test.mjs::session tree index builds roots, paths, and aggregated subtree stats` |
 | 子 Session 后台运行、停止通知父系、报告唤醒、防标签逃逸 | 完成 | `tests/background.rs::a_child_session_is_first_class_and_reports_back` `tests/background.rs::stopping_parent_leaves_child_running_and_stopping_child_notifies_parent` `test/ui/stage4.ui.mjs::a running child session is stopped from the Map and notifies its parent` `src/tasks.rs::quoted_text_cannot_close_its_block` |
-| Fork 继承上下文、多层嵌套（深度 4）与 `send_session` 追问 | 完成（假服务；缓存命中没有用真实接口验证） | `tests/background.rs::a_fork_child_keeps_parent_context_and_supports_send_session_and_nesting` |
+| Fork 继承上下文、多层嵌套（最多 3 层：根 → Leader → Worker，并发上限 32）与 `send_session` 追问 | 完成（假服务；缓存命中没有用真实接口验证） | `tests/background.rs::a_fork_child_keeps_parent_context_and_supports_send_session_and_nesting` |
 | 跨 Provider / 跨模型派生与系统提示可用模型列表 | 完成 | `tests/background.rs::cross_provider_spawn_and_model_list_in_prompt` |
 | 两阶段父系通知（人工介入子 Session、Map 手动 Spawn/Stop/Remove、级联删子树） | 完成 | `tests/background.rs::human_intervention_and_manual_map_operations_notify_parent` `test/session-tree.test.mjs::parseNews parses structured session_event blocks with full message and user intervention` |
 | Gemini 流式工具参数（`streamFunctionCallArguments` + `partialArgs`） | 完成 | `src/provider/tests.rs::gemini_streams_partial_function_call_arguments` |
@@ -109,6 +109,17 @@
 | 手动停掉的后台任务一律告诉模型 | 完成 | `tests/background.rs::watched_output_wakes_and_a_server_is_left_alone` `tests/background.rs::a_stop_is_told_even_when_the_model_was_reading_the_command` |
 | 右侧栏：上下文占用（重开应用后仍在）和输出速度 | 完成 | `test/ui/stage2.ui.mjs::model services, the Keychain, switching models, context and compaction` `tests/daemon_sessions.rs::a_conversation_opened_again_still_says_how_full_it_is` |
 
+## 待发布改动（本地验证就绪）
+
+| 功能 | 状态 | 自动测试 |
+|---|---|---|
+| 更新重启 `irisd` 保留非交互后台任务（`setsid` + 磁盘日志直写 + tail 监听 + PID/启动时间防复用认领 + 重启空窗期补报），普通 ⌘Q 仍杀本机命令 | 完成 | `tests/update_resume.rs::background_task_survives_update_restart_and_wakes_session_on_wake_on_and_exit` `tests/update_resume.rs::background_task_finishing_during_restart_window_reports_on_boot_while_normal_quit_kills` |
+| 已有 Session 实时感知模型增删改（不改 System Prompt 100% 保 KV-Cache，一次性 `<available_models_updated>`）+ `spawn_session` 跨 Provider 大小写不敏感匹配与全量模型纠偏提示 | 完成 | `tests/background.rs::existing_session_sees_added_models_without_mutating_system_prompt` `tests/background.rs::spawn_session_matches_models_case_insensitively_across_providers_and_lists_all_on_mismatch` |
+| 多人异步协作 `Requests` 画布与内核状态机（`track_request` / `resolve_request`、兜底自动挂账、真实状态推导防虚假 Running、压缩保留与每轮提醒、SSH 同步）及会话内 `All \| Mine` 异步归属传播（`for_users`） | 完成 | `tests/requests.rs::requests_auto_tracking_truthful_pause_resume_resolve_and_compaction` `tests/requests.rs::async_wake_turns_inherit_and_merge_for_users_attribution` `test/session-tree.test.mjs::partitionTurnsForUser keeps own prompts, async wake turns, and resolved replies while collapsing others` |
+| 树深度限 3 层（根下最多两级 `MAX_DEPTH = 2`）、单树并发上限放宽至 32、根 Session 专属 `reparent_session` 无损重排树、生命周期清理引导与移除 Session `description` 展示/编辑 | 完成 | `tests/session_meta.rs::root_can_reparent_running_worker_and_depth_limit_and_permissions_are_enforced` `tests/session_meta.rs::agent_can_rename_itself_and_descendant_sessions` `src/prompt.rs::the_model_is_told_what_background_tasks_are_and_how_to_use_them` |
+| 右侧 `Side Chat`：Per-Session `Ask` 只读旁路问答（复刻主线前缀保 KV-Cache、按用户隔离、不写入不阻塞主线）+ 整机共享 `Team` 人类聊天室（持久化 `~/.iris/team-chat.json`、跨 Session 实时广播与来源跳转、0 token） | 完成 | `tests/side_chat.rs::side_ask_reuses_prefix_isolates_clients_and_never_touches_main_history` |
+| Web Share 原生 HTTP 流式文件上传（50MB 上限、防路径穿越）与流式下载/内联预览；移除 Web 端 `Watch` 开关与修复弹窗搜索框双层边框 | 完成 | `tests/web_share.rs::web_share_http_file_upload_and_streaming_download` `test/ui/stage2.ui.mjs::rename, fork, edit, archive and delete` |
+
 ## v1.3.0：SSH 远端整机 Web Share、Schedules V2-A 重构、实时 `+N -M` 行数统计与简介清空
 
 | 功能 | 状态 | 自动测试 |
@@ -118,7 +129,7 @@
 | 桌面端与 Web 端双向 Presence（顶栏在线清单跳转、同 Session 输入提示、Map 节点在线徽标、访客名签与 Watch 观战锁）及 Agent 工具 `share_status` / `share_start` / `share_manage`（内核层对 Web turn 硬拒绝） | 完成 | `tests/web_share.rs::web_share_auth_isolation_presence_and_revocation` `test/ui/stage2.ui.mjs::rename, fork, edit, archive and delete` |
 | 右侧边栏 Schedules V2-A 重构：三列紧凑行（调度主机时刻 + `GMT±H:MM` 时区、纯标题、图标暂停/恢复按钮）与内凹展开抽屉 | 完成 | `src/cron.rs::computes_next_every_four_hours_in_local_time` `tests/cron.rs::an_agent_created_cron_wakes_the_session_and_rpc_manages_it` |
 | `Wrote` / `Edited` / `Patched` 文件行与工作组头行实时流式与完成后精确 `+N -M` 增删行数 | 完成 | `test/transcript.test.mjs::streaming write, edit and patch line counts update dynamically` |
-| `update_session_meta` 传空字符串 `""` 清空 Session `description` | 完成 | `tests/session_meta.rs::agent_can_rename_itself_and_descendant_sessions` |
+| 侧栏、Map 与 `update_session_meta` 精简为纯标题（底层保留旧 JSON 字段向后兼容） | 完成 | `tests/session_meta.rs::agent_can_rename_itself_and_descendant_sessions` |
 
 ## v1.2.2：原样 URL、长程自动唤醒修复、Cron 远端与健壮性、工具同步与远端更新续跑
 

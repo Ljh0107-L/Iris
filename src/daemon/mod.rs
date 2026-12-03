@@ -14,7 +14,9 @@ pub mod live;
 mod methods;
 mod providers;
 mod remote;
+pub mod requests;
 pub mod share;
+pub mod side_chat;
 mod ssh;
 mod terminal;
 mod update_resume;
@@ -124,6 +126,7 @@ pub async fn serve(home: Home) -> io::Result<()> {
     let listener = UnixListener::bind(&path)?;
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
     let hub = Hub::new(home);
+    hub.requests.reconcile(&hub);
     remote::Remotes::restore(&hub);
     cron::start_scheduler(hub.clone(), hub.shutdown.clone());
     update_resume::spawn_resume(hub.clone());
@@ -143,9 +146,24 @@ pub async fn serve(home: Home) -> io::Result<()> {
             _ = interrupt.recv() => break,
         }
     }
+    let preserve =
+        hub.preserve_tasks.load(Ordering::SeqCst) || update_resume::marker_exists(&hub.home);
     let hosts: Vec<_> = host::lock(&hub.hosts).values().cloned().collect();
-    for host in &hosts {
-        host.shut_down();
+    if preserve {
+        let mut preserved = Vec::new();
+        for host in &hosts {
+            preserved.extend(host.preserved_tasks());
+        }
+        if let Err(error) = update_resume::write_preserved_tasks(&hub.home, &preserved) {
+            eprintln!("irisd: cannot persist preserved background tasks: {error}");
+        }
+        for host in &hosts {
+            host.shut_down_preserving_tasks();
+        }
+    } else {
+        for host in &hosts {
+            host.shut_down();
+        }
     }
     hub.terminals.close_all();
     hub.share.shut_down();
@@ -153,8 +171,10 @@ pub async fn serve(home: Home) -> io::Result<()> {
     hub.remotes.close_all();
     // Lets the last replies and records go out.
     tokio::time::sleep(Duration::from_millis(300)).await;
-    for host in &hosts {
-        host.shut_down();
+    if !preserve {
+        for host in &hosts {
+            host.shut_down();
+        }
     }
     let _ = std::fs::remove_file(&path);
     Ok(())

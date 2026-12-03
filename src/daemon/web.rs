@@ -21,6 +21,7 @@ use super::share::{base64_std, host_label, sha1};
 const COOKIE_NAME: &str = "iris_share";
 const MAX_HEADER_BYTES: usize = 32 * 1024;
 const MAX_BODY_BYTES: usize = 64 * 1024;
+const MAX_WEB_UPLOAD_BYTES: usize = 50 * 1024 * 1024;
 const MAX_WS_FRAME: usize = 16 * 1024 * 1024;
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
@@ -67,14 +68,15 @@ pub fn spawn_server(
     });
 }
 
-struct HttpRequest {
+struct HttpHead {
     method: String,
     path: String,
+    query: String,
     headers: HashMap<String, String>,
-    body: Vec<u8>,
+    leftover: Vec<u8>,
 }
 
-async fn read_http<S: AsyncRead + Unpin>(stream: &mut S) -> Option<HttpRequest> {
+async fn read_http_head<S: AsyncRead + Unpin>(stream: &mut S) -> Option<HttpHead> {
     let mut data = Vec::with_capacity(2048);
     let mut buf = [0u8; 4096];
     let head_end = loop {
@@ -96,7 +98,10 @@ async fn read_http<S: AsyncRead + Unpin>(stream: &mut S) -> Option<HttpRequest> 
     let mut parts = first.split_whitespace();
     let method = parts.next()?.to_string();
     let target = parts.next()?.to_string();
-    let path = target.split('?').next().unwrap_or("/").to_string();
+    let (path, query) = match target.split_once('?') {
+        Some((p, q)) => (p.to_string(), q.to_string()),
+        None => (target, String::new()),
+    };
 
     let mut headers = HashMap::new();
     for line in lines {
@@ -113,6 +118,21 @@ async fn read_http<S: AsyncRead + Unpin>(stream: &mut S) -> Option<HttpRequest> 
         }
     }
 
+    let leftover = data[head_end + 4..].to_vec();
+    Some(HttpHead {
+        method,
+        path,
+        query,
+        headers,
+        leftover,
+    })
+}
+
+async fn read_small_body<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    headers: &HashMap<String, String>,
+    mut body: Vec<u8>,
+) -> Option<Vec<u8>> {
     let content_len: usize = headers
         .get("content-length")
         .and_then(|v| v.parse().ok())
@@ -120,7 +140,7 @@ async fn read_http<S: AsyncRead + Unpin>(stream: &mut S) -> Option<HttpRequest> 
     if content_len > MAX_BODY_BYTES {
         return None;
     }
-    let mut body = data[head_end + 4..].to_vec();
+    let mut buf = [0u8; 4096];
     while body.len() < content_len {
         let n = stream.read(&mut buf).await.ok()?;
         if n == 0 {
@@ -129,12 +149,94 @@ async fn read_http<S: AsyncRead + Unpin>(stream: &mut S) -> Option<HttpRequest> 
         body.extend_from_slice(&buf[..n]);
     }
     body.truncate(content_len);
-    Some(HttpRequest {
-        method,
-        path,
-        headers,
-        body,
-    })
+    Some(body)
+}
+
+fn percent_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn query_param(query: &str, key: &str) -> Option<String> {
+    for part in query.split('&') {
+        if part.is_empty() {
+            continue;
+        }
+        let (k, v) = part.split_once('=').unwrap_or((part, ""));
+        if percent_decode(k) == key {
+            return Some(percent_decode(v));
+        }
+    }
+    None
+}
+
+fn percent_encode_filename(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for &b in name.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn sanitize_upload_name(raw: &str) -> String {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
+    let cleaned: String = base
+        .chars()
+        .map(|c| {
+            if c == '/' || c == '\\' || c == '\0' || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
+        .take(120)
+        .collect();
+    let trimmed = cleaned.trim();
+    match trimmed {
+        "" | "." | ".." => "file".to_string(),
+        _ => trimmed.to_string(),
+    }
+}
+
+fn ascii_filename(name: &str) -> String {
+    let s: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii() && !c.is_control() && c != '"' && c != '\\' && c != ';' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if s.is_empty() { "file".into() } else { s }
 }
 
 async fn write_response<S: AsyncWrite + Unpin>(
@@ -277,7 +379,8 @@ async fn handle_conn<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     hub: Arc<Hub>,
     stop: CancellationToken,
 ) {
-    let Ok(Some(req)) = tokio::time::timeout(Duration::from_secs(15), read_http(&mut stream)).await
+    let Ok(Some(req)) =
+        tokio::time::timeout(Duration::from_secs(15), read_http_head(&mut stream)).await
     else {
         return;
     };
@@ -323,7 +426,24 @@ async fn handle_conn<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             .await;
             return;
         }
-        let Ok(parsed) = serde_json::from_slice::<Value>(&req.body) else {
+        let Ok(Some(body)) = tokio::time::timeout(
+            Duration::from_secs(15),
+            read_small_body(&mut stream, &req.headers, req.leftover),
+        )
+        .await
+        else {
+            write_response(
+                &mut stream,
+                400,
+                "Bad Request",
+                "application/json",
+                &[],
+                br#"{"error":"invalid body"}"#,
+            )
+            .await;
+            return;
+        };
+        let Ok(parsed) = serde_json::from_slice::<Value>(&body) else {
             write_response(
                 &mut stream,
                 400,
@@ -498,6 +618,18 @@ async fn handle_conn<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         return;
     };
 
+    // Authenticated binary file upload (`POST /api/files/upload?session=<id>&name=<name>`)
+    if req.path == "/api/files/upload" && req.method == "POST" {
+        handle_file_upload(&mut stream, &hub, &req).await;
+        return;
+    }
+
+    // Authenticated streaming file download / inline preview (`GET /api/files/download?session=<id>&path=<path>[&inline=1]`)
+    if req.path == "/api/files/download" && (req.method == "GET" || req.method == "HEAD") {
+        handle_file_download(&mut stream, &hub, &req, req.method == "HEAD").await;
+        return;
+    }
+
     if req.method != "GET" && req.method != "HEAD" {
         write_response(
             &mut stream,
@@ -512,6 +644,355 @@ async fn handle_conn<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     }
 
     serve_static(&mut stream, &hub, &req.path, req.method == "HEAD").await;
+}
+
+async fn handle_file_upload<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    hub: &Arc<Hub>,
+    req: &HttpHead,
+) {
+    let base_url = hub.share.active_base_url();
+    if req.headers.get("x-iris-web").map(String::as_str) != Some("1")
+        || !origin_allowed_with_base(&req.headers, base_url.as_deref())
+    {
+        write_response(
+            stream,
+            403,
+            "Forbidden",
+            "application/json",
+            &[],
+            br#"{"error":"forbidden"}"#,
+        )
+        .await;
+        return;
+    }
+    let Some(session_id) = query_param(&req.query, "session").filter(|s| !s.is_empty()) else {
+        write_response(
+            stream,
+            400,
+            "Bad Request",
+            "application/json",
+            &[],
+            br#"{"error":"missing session parameter"}"#,
+        )
+        .await;
+        return;
+    };
+    if !session_id
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-')
+    {
+        write_response(
+            stream,
+            400,
+            "Bad Request",
+            "application/json",
+            &[],
+            br#"{"error":"invalid session id"}"#,
+        )
+        .await;
+        return;
+    }
+    let Ok(host) = hub.host(&session_id) else {
+        write_response(
+            stream,
+            404,
+            "Not Found",
+            "application/json",
+            &[],
+            br#"{"error":"session not found"}"#,
+        )
+        .await;
+        return;
+    };
+    let Some(content_len) = req
+        .headers
+        .get("content-length")
+        .and_then(|v| v.parse::<usize>().ok())
+    else {
+        write_response(
+            stream,
+            411,
+            "Length Required",
+            "application/json",
+            &[],
+            br#"{"error":"missing content-length"}"#,
+        )
+        .await;
+        return;
+    };
+    if content_len > MAX_WEB_UPLOAD_BYTES {
+        write_response(
+            stream,
+            413,
+            "Payload Too Large",
+            "application/json",
+            &[],
+            br#"{"error":"file exceeds the 50 MB upload limit"}"#,
+        )
+        .await;
+        return;
+    }
+    let name = sanitize_upload_name(query_param(&req.query, "name").as_deref().unwrap_or("file"));
+    let folder = hub
+        .home
+        .sessions()
+        .join(&host.id)
+        .join("uploads")
+        .join(crate::util::new_id());
+    if let Err(error) = crate::home::create_private_dir(&folder) {
+        let body = serde_json::to_vec(&json!({"error": error.to_string()})).unwrap_or_default();
+        write_response(
+            stream,
+            500,
+            "Internal Server Error",
+            "application/json",
+            &[],
+            &body,
+        )
+        .await;
+        return;
+    }
+    let target = folder.join(&name);
+    let mut file = match tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&target)
+        .await
+    {
+        Ok(f) => f,
+        Err(error) => {
+            let body = serde_json::to_vec(&json!({"error": error.to_string()})).unwrap_or_default();
+            write_response(
+                stream,
+                500,
+                "Internal Server Error",
+                "application/json",
+                &[],
+                &body,
+            )
+            .await;
+            return;
+        }
+    };
+
+    let mut written = 0usize;
+    let mut failed = false;
+    if !req.leftover.is_empty() {
+        let take = req.leftover.len().min(content_len);
+        if file.write_all(&req.leftover[..take]).await.is_err() {
+            failed = true;
+        } else {
+            written += take;
+        }
+    }
+    let mut buf = vec![0u8; 64 * 1024];
+    while !failed && written < content_len {
+        let remaining = content_len - written;
+        let max_read = buf.len().min(remaining);
+        match tokio::time::timeout(Duration::from_secs(60), stream.read(&mut buf[..max_read])).await
+        {
+            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => {
+                failed = true;
+                break;
+            }
+            Ok(Ok(n)) => {
+                if file.write_all(&buf[..n]).await.is_err() {
+                    failed = true;
+                    break;
+                }
+                written += n;
+            }
+        }
+    }
+    if failed || file.flush().await.is_err() {
+        drop(file);
+        let _ = tokio::fs::remove_file(&target).await;
+        let _ = tokio::fs::remove_dir(&folder).await;
+        write_response(
+            stream,
+            400,
+            "Bad Request",
+            "application/json",
+            &[],
+            br#"{"error":"upload did not complete"}"#,
+        )
+        .await;
+        return;
+    }
+
+    let payload = serde_json::to_vec(&json!({
+        "path": target,
+        "name": name,
+        "size": written,
+    }))
+    .unwrap_or_default();
+    write_response(
+        stream,
+        200,
+        "OK",
+        "application/json",
+        &[("cache-control", "no-store".into())],
+        &payload,
+    )
+    .await;
+}
+
+async fn handle_file_download<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    hub: &Arc<Hub>,
+    req: &HttpHead,
+    head_only: bool,
+) {
+    let Some(session_id) = query_param(&req.query, "session").filter(|s| !s.is_empty()) else {
+        write_response(
+            stream,
+            400,
+            "Bad Request",
+            "text/plain",
+            &[],
+            b"missing session",
+        )
+        .await;
+        return;
+    };
+    if !session_id
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-')
+    {
+        write_response(
+            stream,
+            400,
+            "Bad Request",
+            "text/plain",
+            &[],
+            b"invalid session",
+        )
+        .await;
+        return;
+    }
+    let Some(raw_path) =
+        query_param(&req.query, "path").filter(|p| !p.is_empty() && !p.contains('\0'))
+    else {
+        write_response(
+            stream,
+            400,
+            "Bad Request",
+            "text/plain",
+            &[],
+            b"missing path",
+        )
+        .await;
+        return;
+    };
+    let Ok(host) = hub.host(&session_id) else {
+        write_response(
+            stream,
+            404,
+            "Not Found",
+            "text/plain",
+            &[],
+            b"session not found",
+        )
+        .await;
+        return;
+    };
+    let cwd = host.info().cwd;
+    let candidate = super::files::resolve(&cwd, &raw_path);
+    let Ok(resolved) = std::fs::canonicalize(&candidate) else {
+        write_response(
+            stream,
+            404,
+            "Not Found",
+            "text/plain",
+            &[],
+            b"file not found",
+        )
+        .await;
+        return;
+    };
+    // Only allow files inside the session's workspace, uploads, or command outputs.
+    let session_dir = hub.home.sessions().join(&host.id);
+    let allowed_roots: Vec<PathBuf> = [
+        cwd,
+        session_dir.join("uploads"),
+        session_dir.join("outputs"),
+    ]
+    .into_iter()
+    .filter_map(|p| std::fs::canonicalize(p).ok())
+    .collect();
+    if !allowed_roots.iter().any(|root| resolved.starts_with(root)) {
+        write_response(
+            stream,
+            403,
+            "Forbidden",
+            "text/plain",
+            &[],
+            b"path not allowed",
+        )
+        .await;
+        return;
+    }
+    let Ok(meta) = tokio::fs::metadata(&resolved).await else {
+        write_response(
+            stream,
+            404,
+            "Not Found",
+            "text/plain",
+            &[],
+            b"file not found",
+        )
+        .await;
+        return;
+    };
+    if !meta.is_file() {
+        write_response(stream, 400, "Bad Request", "text/plain", &[], b"not a file").await;
+        return;
+    }
+
+    let inline = query_param(&req.query, "inline").as_deref() == Some("1");
+    let mime = mime_for(&resolved);
+    let file_name = resolved
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".into());
+    let disp_kind = if inline { "inline" } else { "attachment" };
+    let disposition = format!(
+        "{disp_kind}; filename=\"{}\"; filename*=UTF-8''{}",
+        ascii_filename(&file_name),
+        percent_encode_filename(&file_name)
+    );
+    let mut head = format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: {mime}\r\ncontent-length: {}\r\ncontent-disposition: {disposition}\r\ncache-control: private, no-store\r\nx-content-type-options: nosniff\r\nreferrer-policy: no-referrer\r\nconnection: close\r\n",
+        meta.len()
+    );
+    if inline && (mime.starts_with("text/html") || mime == "image/svg+xml") {
+        head.push_str("content-security-policy: sandbox\r\n");
+    }
+    head.push_str("\r\n");
+    if stream.write_all(head.as_bytes()).await.is_err() {
+        return;
+    }
+    if head_only {
+        let _ = stream.flush().await;
+        return;
+    }
+    let Ok(mut file) = tokio::fs::File::open(&resolved).await else {
+        return;
+    };
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        match file.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if stream.write_all(&buf[..n]).await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+    let _ = stream.flush().await;
 }
 
 /// Resolves the static web bundle root (`~/.iris/web`, `IRIS_WEB_DIR`, or dev `dist/renderer`).
@@ -609,19 +1090,37 @@ async fn serve_static<S: AsyncWrite + Unpin>(
 }
 
 fn mime_for(path: &Path) -> &'static str {
-    match path.extension().and_then(|e| e.to_str()).unwrap_or("") {
-        "html" => "text/html; charset=utf-8",
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "html" | "htm" => "text/html; charset=utf-8",
         "js" | "mjs" => "application/javascript; charset=utf-8",
         "css" => "text/css; charset=utf-8",
         "json" => "application/json; charset=utf-8",
+        "txt" | "log" | "md" | "csv" | "tsv" | "rs" | "py" | "ts" | "tsx" | "jsx" | "toml"
+        | "yaml" | "yml" => "text/plain; charset=utf-8",
+        "pdf" => "application/pdf",
         "svg" => "image/svg+xml",
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
         "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "avif" => "image/avif",
         "woff2" => "font/woff2",
         "woff" => "font/woff",
         "ttf" => "font/ttf",
         "ico" => "image/x-icon",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "zip" => "application/zip",
+        "gz" => "application/gzip",
         _ => "application/octet-stream",
     }
 }

@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::{self, UnboundedSender};
 
 use crate::control::{Control, TaskNotice};
@@ -149,11 +149,40 @@ enum Source {
     Agent(Box<AgentRecord>),
 }
 
+/// Metadata persisted for a running detachable background command so a new
+/// `irisd` binary can re-adopt it after an update restart without killing it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreservedTask {
+    pub session_id: String,
+    pub id: u32,
+    pub pid: i32,
+    pub pgid: i32,
+    pub start_time: u64,
+    pub command: String,
+    pub cwd: PathBuf,
+    pub log_path: PathBuf,
+    pub title: String,
+    #[serde(default)]
+    pub wake_on: Option<String>,
+    #[serde(default)]
+    pub keeps_running: bool,
+    #[serde(default)]
+    pub users: bool,
+    pub started_at: u64,
+    #[serde(default)]
+    pub read_offset: u64,
+    #[serde(default)]
+    pub requester: Option<String>,
+}
+
 struct Record {
     view: TaskView,
     source: Source,
     /// The user typed the command, so its end starts nothing.
     users: bool,
+    keeps_running: bool,
+    wake_on: Option<String>,
+    requester: Option<String>,
     stopped_by_user: bool,
     stopped_by_model: bool,
 }
@@ -179,6 +208,8 @@ pub struct Watch {
     pub wake_on: Option<String>,
     /// The user typed it.
     pub users: bool,
+    /// User who initiated the turn that launched this command.
+    pub requester: Option<String>,
 }
 
 pub struct Tasks {
@@ -351,6 +382,7 @@ impl Tasks {
                 .title
                 .filter(|title| !title.trim().is_empty())
                 .unwrap_or_else(|| first_line(&process.command));
+            let wake_on = watch.wake_on.filter(|pattern| !pattern.is_empty());
             inner.records.push(Record {
                 view: TaskView {
                     id: id.clone(),
@@ -359,26 +391,159 @@ impl Tasks {
                     state: State::Running,
                     status: None,
                     waited,
-                    started_at: util::unix_millis()
-                        .saturating_sub(process.elapsed().as_millis() as u64),
+                    started_at: process.started_at_ms,
                     ended_at: None,
                     agent_type: None,
                     step: None,
                 },
                 source: Source::Command(process.clone()),
                 users: watch.users,
+                keeps_running: watch.keeps_running,
+                wake_on: wake_on.clone(),
+                requester: watch.requester,
+                stopped_by_user: false,
+                stopped_by_model: false,
+            });
+            self.publish(&inner);
+            let tasks = self.clone();
+            tokio::spawn(async move {
+                tasks
+                    .watch_command(id, process, wake_on, waited, seen)
+                    .await;
+            });
+        }
+    }
+
+    /// Snapshot of running detachable background commands for persistence across
+    /// an update restart of `irisd`.
+    pub fn snapshot_preserved(&self, session_id: &str) -> Vec<PreservedTask> {
+        let inner = self.inner();
+        inner
+            .records
+            .iter()
+            .filter(|record| {
+                record.view.kind == Kind::Command && record.view.state == State::Running
+            })
+            .filter_map(|record| {
+                let Source::Command(process) = &record.source else {
+                    return None;
+                };
+                if !process.detachable || process.exit().is_some() {
+                    return None;
+                }
+                Some(PreservedTask {
+                    session_id: session_id.to_string(),
+                    id: process.id,
+                    pid: process.pid,
+                    pgid: process.group,
+                    start_time: process.start_time,
+                    command: process.command.clone(),
+                    cwd: process.cwd.clone(),
+                    log_path: process.log.clone(),
+                    title: record.view.title.clone(),
+                    wake_on: record.wake_on.clone(),
+                    keeps_running: record.keeps_running,
+                    users: record.users,
+                    started_at: record.view.started_at,
+                    read_offset: process.read_offset(),
+                    requester: record.requester.clone(),
+                })
+            })
+            .collect()
+    }
+
+    /// Re-attaches monitoring to a detached command that survived an irisd restart.
+    pub fn adopt_command(self: &Arc<Self>, process: Arc<Process>, saved: &PreservedTask) {
+        let waited = !saved.keeps_running && !saved.users;
+        let id = process.id.to_string();
+        process.mark_heard();
+        {
+            let mut inner = self.inner();
+            if inner.closed || inner.records.iter().any(|record| record.view.id == id) {
+                return;
+            }
+            inner.records.push(Record {
+                view: TaskView {
+                    id: id.clone(),
+                    kind: Kind::Command,
+                    title: saved.title.clone(),
+                    state: State::Running,
+                    status: None,
+                    waited,
+                    started_at: saved.started_at,
+                    ended_at: None,
+                    agent_type: None,
+                    step: None,
+                },
+                source: Source::Command(process.clone()),
+                users: saved.users,
+                keeps_running: saved.keeps_running,
+                wake_on: saved.wake_on.clone(),
+                requester: saved.requester.clone(),
                 stopped_by_user: false,
                 stopped_by_model: false,
             });
             self.publish(&inner);
         }
         let tasks = self.clone();
-        let pattern = watch.wake_on.filter(|pattern| !pattern.is_empty());
+        let pattern = saved.wake_on.clone().filter(|p| !p.is_empty());
+        let scanned = saved.read_offset;
         tokio::spawn(async move {
             tasks
-                .watch_command(id, process, pattern, waited, seen)
+                .watch_command(id, process, pattern, waited, scanned)
                 .await;
         });
+    }
+
+    /// Reports a preserved background command that already exited during the
+    /// daemon restart window so the session still receives its output.
+    pub fn record_ended_during_restart(&self, saved: &PreservedTask) {
+        let tail = read_log_tail(&saved.log_path, NOTICE_BYTES);
+        let id = saved.id.to_string();
+        let view = TaskView {
+            id: id.clone(),
+            kind: Kind::Command,
+            title: saved.title.clone(),
+            state: State::Done,
+            status: Some("ended during restart".to_string()),
+            waited: !saved.keeps_running && !saved.users,
+            started_at: saved.started_at,
+            ended_at: Some(util::unix_millis()),
+            agent_type: None,
+            step: None,
+        };
+        let text = format!(
+            "{}This background command finished while Iris was restarting.\n$ {}\nFull output: {}\nThe end of its output:\n{}\n</task>",
+            opening(&view),
+            clean(&saved.command),
+            saved.log_path.display(),
+            clean(if tail.trim().is_empty() {
+                "(no output)"
+            } else {
+                tail.trim_end()
+            }),
+        );
+        let wake = !saved.users;
+        self.control.notify(TaskNotice {
+            task: id,
+            text,
+            wake,
+            for_users: saved.requester.iter().cloned().collect(),
+        });
+    }
+
+    /// Running command ids (used by Requests state machine).
+    pub fn running_command_ids(&self) -> Vec<String> {
+        self.inner()
+            .records
+            .iter()
+            .filter(|record| {
+                record.view.kind == Kind::Command
+                    && record.view.state == State::Running
+                    && !record.users
+            })
+            .map(|record| record.view.id.clone())
+            .collect()
     }
 
     async fn watch_command(
@@ -435,14 +600,17 @@ impl Tasks {
             return;
         };
         let stopped = record.stopped_by_user || record.stopped_by_model;
+        let unknown_after_restart = process.exit_unknown() && !stopped;
         record.view.state = match code {
             _ if stopped => State::Stopped,
+            _ if unknown_after_restart => State::Done,
             Some(0) => State::Done,
             Some(1) if exit_one_is_normal(&process.command) => State::Done,
             _ => State::Failed,
         };
         record.view.status = Some(match code {
             _ if stopped => "stopped".to_string(),
+            _ if unknown_after_restart => "ended after restart".to_string(),
             Some(code) => format!("exit {code}"),
             None => "ended by a signal".to_string(),
         });
@@ -453,6 +621,8 @@ impl Tasks {
         if !record.stopped_by_model && (process.claim_exit() || record.stopped_by_user) {
             let who = if record.stopped_by_user {
                 "The user stopped this command from the Background tasks list: it did not end on its own. Do not start it again unless they ask.\n"
+            } else if unknown_after_restart {
+                "This background command survived an Iris restart and has now ended (exit code unavailable after re-adoption).\n"
             } else if record.users {
                 "A command the user ran has ended.\n"
             } else {
@@ -472,6 +642,7 @@ impl Tasks {
                 task: id.to_string(),
                 text,
                 wake,
+                for_users: record.requester.iter().cloned().collect(),
             });
         }
         trim(&mut inner);
@@ -495,6 +666,7 @@ impl Tasks {
             task: id.to_string(),
             text,
             wake: true,
+            for_users: record.requester.iter().cloned().collect(),
         });
     }
 
@@ -518,6 +690,7 @@ impl Tasks {
             task: id.to_string(),
             text,
             wake: true,
+            for_users: record.requester.iter().cloned().collect(),
         });
     }
 
@@ -596,6 +769,9 @@ impl Tasks {
             },
             source: Source::Agent(Box::new(record)),
             users: false,
+            keeps_running: false,
+            wake_on: None,
+            requester: None,
             stopped_by_user: false,
             stopped_by_model: false,
         });
@@ -670,6 +846,7 @@ impl Tasks {
             task: id.to_string(),
             text,
             wake: true,
+            for_users: record.requester.iter().cloned().collect(),
         });
     }
 
@@ -782,6 +959,7 @@ impl Tasks {
                 task: id.to_string(),
                 text,
                 wake: true,
+                for_users: record.requester.iter().cloned().collect(),
             });
         }
         trim(&mut inner);
@@ -827,6 +1005,30 @@ impl Tasks {
             }
         }
     }
+
+    /// Update restart: stops watching tasks without killing detached commands.
+    pub fn shut_down_preserving_commands(&self) {
+        let mut inner = self.inner();
+        inner.closed = true;
+        for record in &inner.records {
+            if let Source::Agent(agent) = &record.source {
+                agent.worker.shut_down();
+            }
+        }
+    }
+}
+
+fn read_log_tail(path: &std::path::Path, bytes: u64) -> String {
+    use std::io::{Read, Seek, SeekFrom};
+    let read = || -> std::io::Result<Vec<u8>> {
+        let mut file = std::fs::File::open(path)?;
+        let length = file.metadata()?.len();
+        file.seek(SeekFrom::Start(length.saturating_sub(bytes)))?;
+        let mut data = Vec::new();
+        file.read_to_end(&mut data)?;
+        Ok(data)
+    };
+    String::from_utf8_lossy(&read().unwrap_or_default()).into_owned()
 }
 
 fn list_of(inner: &Inner) -> TaskList {

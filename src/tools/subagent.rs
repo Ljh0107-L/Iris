@@ -28,9 +28,10 @@ use crate::thinking;
 use super::{CallContext, NOT_FOR_SUBAGENTS, Toolbox};
 
 /// Maximum running child sessions at once for one session tree.
-pub const MAX_RUNNING: usize = 12;
-/// Maximum nesting depth for child sessions (root is depth 0).
-pub const MAX_DEPTH: usize = 4;
+pub const MAX_RUNNING: usize = 32;
+/// Maximum nesting depth for child sessions (root is depth 0; 3 levels total:
+/// root → level-1 lead → level-2 worker).
+pub const MAX_DEPTH: usize = 2;
 /// Default reply budget for standalone fallback child sessions.
 const CHILD_REPLIES: u32 = 100;
 
@@ -48,7 +49,6 @@ const THINKING_FIELDS: [&str; 5] = [
 pub struct SpawnRequest {
     pub parent_id: String,
     pub title: String,
-    pub description: String,
     pub prompt: String,
     pub fork: bool,
     pub provider: Option<String>,
@@ -56,6 +56,8 @@ pub struct SpawnRequest {
     pub effort: Option<String>,
     /// True when the human triggered it from the UI Map.
     pub by_user: bool,
+    /// Display name of the user whose turn spawned this child session.
+    pub requester: Option<String>,
 }
 
 /// Summary returned to the caller immediately after spawning a child session.
@@ -80,17 +82,28 @@ pub trait SessionTree: Send + Sync {
     ) -> BoxFuture<'_, Result<String, String>>;
     fn stop(&self, parent_id: &str, id: &str) -> BoxFuture<'_, Result<String, String>>;
     fn list(&self, session_id: &str) -> String;
-    /// Updates a session's title and/or description. `caller_id` is the session
-    /// making the call; `id` may be the caller itself or a descendant.
+    /// Renames a session. `caller_id` is the session making the call; `id` may
+    /// be the caller itself or a descendant.
     fn update_meta(
         &self,
         caller_id: &str,
         id: &str,
-        title: Option<String>,
-        description: Option<String>,
+        title: String,
     ) -> BoxFuture<'_, Result<String, String>>;
     /// Stops and deletes a descendant session and its subtree.
     fn delete(&self, caller_id: &str, id: &str) -> BoxFuture<'_, Result<String, String>>;
+    /// Moves a descendant session under another parent within the root's tree.
+    fn reparent(
+        &self,
+        caller_id: &str,
+        id: &str,
+        new_parent_id: &str,
+        note: Option<String>,
+    ) -> BoxFuture<'_, Result<String, String>>;
+    /// Returns the live configured `(provider, model_id, display_name)` catalog.
+    fn configured_models(&self) -> Vec<(String, String, Option<String>)> {
+        Vec::new()
+    }
 }
 
 /// What a standalone child session inherits from its parent.
@@ -198,11 +211,8 @@ fn model_for(
 
 /// `spawn_session`: creates and starts a child session.
 pub async fn spawn(arguments: &Value, context: &CallContext) -> Result<String, String> {
-    let title = text(arguments, "title")
-        .or_else(|| text(arguments, "description"))
-        .ok_or("missing required string argument `title`")?;
+    let title = text(arguments, "title").ok_or("missing required string argument `title`")?;
     let prompt = needed(arguments, "prompt")?;
-    let description = text(arguments, "description").unwrap_or("").to_string();
     let fork = arguments["fork"].as_bool().unwrap_or(false);
     let asked_provider = text(arguments, "provider").map(str::to_string);
     let asked_model = text(arguments, "model").map(str::to_string);
@@ -220,13 +230,13 @@ pub async fn spawn(arguments: &Value, context: &CallContext) -> Result<String, S
             .spawn(SpawnRequest {
                 parent_id: parent.session_id.clone(),
                 title: title.to_string(),
-                description,
                 prompt: prompt.to_string(),
                 fork,
                 provider: asked_provider,
                 model: asked_model,
                 effort,
                 by_user: false,
+                requester: context.requester.clone(),
             })
             .await?;
         return Ok(format!(
@@ -383,7 +393,7 @@ pub fn list(context: &CallContext) -> String {
     toolbox.tasks.describe()
 }
 
-/// `update_session_meta`: rename or describe the current session or a descendant.
+/// `update_session_meta`: rename the current session or a descendant.
 pub async fn update_meta(arguments: &Value, context: &CallContext) -> Result<String, String> {
     let toolbox = &context.toolbox;
     let caller_id = toolbox
@@ -397,22 +407,16 @@ pub async fn update_meta(arguments: &Value, context: &CallContext) -> Result<Str
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| caller_id.clone());
-    let title = arguments["title"]
+    let title: String = arguments["title"]
         .as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| s.chars().take(120).collect::<String>());
-    let description = arguments["description"]
-        .as_str()
-        .map(|s| s.trim().chars().take(240).collect::<String>());
-    if title.is_none() && description.is_none() {
-        return Err("provide `title` and/or `description` to update".into());
-    }
+        .map(|s| s.chars().take(120).collect())
+        .ok_or("provide a non-empty `title` to update")?;
     let Some(tree) = toolbox.session_tree() else {
         return Err("session metadata is managed by the Iris daemon".into());
     };
-    tree.update_meta(&caller_id, &target_id, title, description)
-        .await
+    tree.update_meta(&caller_id, &target_id, title).await
 }
 
 /// `delete_session`: stop and delete a descendant session and its subtree.
@@ -428,6 +432,23 @@ pub async fn delete(arguments: &Value, context: &CallContext) -> Result<String, 
         return Err("sessions are managed by the Iris daemon".into());
     };
     tree.delete(&caller_id, id).await
+}
+
+/// `reparent_session`: root-only tree reorganization without interrupting running sessions.
+pub async fn reparent(arguments: &Value, context: &CallContext) -> Result<String, String> {
+    let id = needed(arguments, "id")?;
+    let new_parent_id = needed(arguments, "new_parent_id")?;
+    let note = text(arguments, "note").map(str::to_string);
+    let toolbox = &context.toolbox;
+    let caller_id = toolbox
+        .parent
+        .as_ref()
+        .map(|p| p.session_id.clone())
+        .ok_or("this session cannot reparent sessions")?;
+    let Some(tree) = toolbox.session_tree() else {
+        return Err("sessions are managed by the Iris daemon".into());
+    };
+    tree.reparent(&caller_id, id, new_parent_id, note).await
 }
 
 fn passed_on(tasks: &Tasks, id: &str, event: Event) -> Event {

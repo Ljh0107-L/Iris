@@ -13,7 +13,6 @@ let state = {
   webMode: isWebMode(),
   webHost: '',
   webVisitor: null,             // { id, name } in Web Share browser mode
-  watchOnly: false,             // read-only safety lock in Web mode
   shareOpen: false,
   shares: {},                   // host name -> ShareStatus
   presence: {},                 // host name (or '__local__' in Web mode) -> { active, host_label, online }
@@ -22,9 +21,22 @@ let state = {
   userHome: '',
   sessions: [],
   activeId: null,
-  view: 'new',                  // 'new' | 'session' | 'map'
+  view: 'new',                  // 'new' | 'session' | 'map' | 'requests'
   mapScope: 'all',              // 'current' | 'all'
   mapFocus: null,               // { rootId, nonce } to centre a tree on demand
+  requests: [],                 // multi-user async tracked requests
+  requestsScope: 'mine',        // 'mine' | 'everyone'
+  requestsFilter: 'running',    // 'running' | 'all'
+  requestsHost: 'All',          // 'All' | 'This Mac' | <ssh host>
+  mineOnlyChat: false,          // per-session All | Mine filter
+  flashEntry: null,             // { sessionId, entryId, nonce } for jump highlight
+  sideChatOpen: false,          // mutually exclusive with filePaneOpen and rightPanel
+  sideChatTab: 'ask',           // 'ask' | 'team'
+  sideQuote: null,              // { sessionId, sender, text }
+  sideAsks: {},                 // `${sessionId}::${user}` -> [{ id, role, text, quote?, streaming?, error? }]
+  teamHost: null,               // desktop non-session room selection: null ('__local__') or SSH host name
+  teamMessages: {},             // hostKey ('__local__' or host name) -> [{ id, sender, text, at, session_id?, session_title? }]
+  teamUnread: {},               // hostKey -> number
   sessionSheet: null,           // { kind: 'spawn', parentId, fork } | { kind: 'edit', id } | null
   transcripts: {},              // session id -> transcript
   sending: {},                  // session id -> true while a message is on its way
@@ -175,6 +187,12 @@ function go(entry) {
 export function openSession(id) {
   go({ view: 'session', activeId: id });
   if (!state.transcripts[id]?.loaded || state.transcripts[id]?.error) void loadSession(id);
+  if (state.sideChatOpen && state.sideChatTab === 'team') {
+    const sess = state.sessions.find(s => s.id === id);
+    const hostKey = teamHostKeyOf(state, sess);
+    set(s => ({ teamUnread: { ...s.teamUnread, [hostKey]: 0 } }));
+    void loadTeamChat(hostKey);
+  }
 }
 export function newSession() { go({ view: 'new', activeId: null }); }
 export function openMap({ scope, focusId } = {}) {
@@ -191,6 +209,193 @@ export function toggleMap() {
   }
 }
 export const setMapScope = mapScope => set({ mapScope, mapFocus: { rootId: null, nonce: Date.now() } });
+
+export const currentUserName = (s = state) => (s.webMode ? (s.webVisitor?.name || 'Guest') : 'Owner');
+export const sideAskKey = (sessionId, user = currentUserName()) => `${sessionId}::${user}`;
+
+export function openRequests({ scope, filter } = {}) {
+  set({
+    view: 'requests',
+    ...(scope ? { requestsScope: scope } : {}),
+    ...(filter ? { requestsFilter: filter } : {}),
+    settingsOpen: false,
+    sidebarPeek: false,
+  });
+  void loadRequests();
+}
+export function toggleRequests() {
+  if (state.view === 'requests') {
+    if (state.activeId && state.sessions.some(s => s.id === state.activeId)) openSession(state.activeId);
+    else newSession();
+  } else {
+    openRequests();
+  }
+}
+export const setRequestsScope = requestsScope => set({ requestsScope });
+export const setRequestsFilter = requestsFilter => set({ requestsFilter });
+export const setRequestsHost = requestsHost => set({ requestsHost });
+export const setMineOnlyChat = on => set({ mineOnlyChat: Boolean(on) });
+export const clearFlashEntry = () => set({ flashEntry: null });
+
+export async function loadRequests() {
+  try { set({ requests: await api('requests.list', {}) }); }
+  catch { /* ignore transient disconnect */ }
+}
+export async function resumeRequest(id) {
+  await api('requests.resume', { id });
+  void loadRequests();
+}
+export async function markRequestDone(id, summary) {
+  await api('requests.markDone', { id, ...(summary ? { summary } : {}) });
+  void loadRequests();
+}
+export async function markRequestRead(id) {
+  await api('requests.markRead', { id });
+  void loadRequests();
+}
+export async function dismissRequest(id) {
+  await api('requests.dismiss', { id });
+  set(s => ({ requests: s.requests.filter(r => r.id !== id) }));
+}
+export function jumpToRequestMessage(req) {
+  if (!req?.session_id) return;
+  const me = currentUserName();
+  if (req.status === 'done' && req.unread && (req.requester || 'Owner') === me) {
+    void markRequestRead(req.id).catch(() => {});
+  }
+  const targetEntry = req.answer_entry_id || req.prompt_entry_id || 0;
+  set({
+    mineOnlyChat: false,
+    flashEntry: targetEntry ? { sessionId: req.session_id, entryId: targetEntry, nonce: Date.now() } : null,
+  });
+  openSession(req.session_id);
+}
+
+// ---------------------------------------------------------------- Side Chat (Per-Session Ask + Host-Wide Team)
+export function teamHostKeyOf(s = state, session = null) {
+  if (s.webMode) return '__local__';
+  if (session) return session.host || '__local__';
+  if (s.view === 'session' && s.activeId) {
+    const active = s.sessions.find(x => x.id === s.activeId);
+    if (active) return active.host || '__local__';
+  }
+  const connected = s.ssh.hosts.filter(h => h.status === 'connected');
+  if (s.teamHost && (s.teamHost === '__local__' || connected.some(h => h.name === s.teamHost))) {
+    return s.teamHost;
+  }
+  return connected[0]?.name ?? '__local__';
+}
+
+export function totalTeamUnread(s = state) {
+  if (s.webMode) return s.teamUnread.__local__ ?? 0;
+  return Object.values(s.teamUnread).reduce((sum, n) => sum + (n || 0), 0);
+}
+
+export function setTeamHost(hostKey) {
+  const key = hostKey || '__local__';
+  set(s => ({
+    teamHost: key,
+    teamUnread: { ...s.teamUnread, [key]: 0 },
+  }));
+  void loadTeamChat(key);
+}
+
+export function setSideChatOpen(open, tab) {
+  const inSession = state.view === 'session' && Boolean(state.activeId);
+  const nextTab = tab ?? (inSession ? state.sideChatTab : 'team');
+  const hostKey = teamHostKeyOf(state);
+  const viewingTeam = Boolean(open) && (!inSession || nextTab === 'team');
+  set(s => ({
+    sideChatOpen: Boolean(open),
+    ...(open ? { filePaneOpen: false, filePaneMax: false, rightPanel: false, sideChatTab: nextTab } : {}),
+    ...(viewingTeam ? { teamUnread: { ...s.teamUnread, [hostKey]: 0 } } : {}),
+  }));
+  if (viewingTeam) void loadTeamChat(hostKey);
+}
+export function setSideChatTab(tab) {
+  const hostKey = teamHostKeyOf(state);
+  set(s => ({
+    sideChatTab: tab,
+    ...(tab === 'team' ? { teamUnread: { ...s.teamUnread, [hostKey]: 0 } } : {}),
+  }));
+  if (tab === 'team') void loadTeamChat(hostKey);
+}
+export function openSideChatAsk(sessionId, quote = null) {
+  set({
+    sideChatOpen: true,
+    sideChatTab: 'ask',
+    filePaneOpen: false,
+    filePaneMax: false,
+    rightPanel: false,
+    sideQuote: quote ? { sessionId, sender: quote.sender || '', text: String(quote.text || '').trim() } : null,
+  });
+}
+export const clearSideQuote = () => set({ sideQuote: null });
+export function clearSideAsk(sessionId) {
+  const key = sideAskKey(sessionId);
+  set(s => {
+    const next = { ...s.sideAsks };
+    delete next[key];
+    return { sideAsks: next, sideQuote: s.sideQuote?.sessionId === sessionId ? null : s.sideQuote };
+  });
+}
+export async function loadTeamChat(hostKey = teamHostKeyOf()) {
+  const key = hostKey || '__local__';
+  try {
+    const params = !state.webMode && key !== '__local__' ? { host: key } : {};
+    const list = await api('team.list', params);
+    set(s => ({ teamMessages: { ...s.teamMessages, [key]: list } }));
+    return list;
+  } catch { return []; }
+}
+export async function sendTeamMessage(hostKey, text, sessionId = null) {
+  const key = hostKey || '__local__';
+  const params = {
+    ...(!state.webMode && key !== '__local__' ? { host: key } : {}),
+    text,
+    ...(sessionId ? { session_id: sessionId } : {}),
+  };
+  const msg = await api('team.send', params);
+  set(s => {
+    const existing = s.teamMessages[key] ?? [];
+    if (existing.some(m => m.id === msg.id)) return {};
+    return { teamMessages: { ...s.teamMessages, [key]: [...existing, msg] } };
+  });
+  return msg;
+}
+export async function sendSideAsk(sessionId, question) {
+  const user = currentUserName();
+  const key = sideAskKey(sessionId, user);
+  const existing = state.sideAsks[key] ?? [];
+  const quote = state.sideQuote?.sessionId === sessionId ? state.sideQuote.text : '';
+  const history = existing
+    .filter(m => !m.error && m.text)
+    .map(m => ({ role: m.role === 'user' ? 'user' : 'assistant', text: m.text }));
+  const askId = `ask-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+  const userMsg = { id: `u-${askId}`, role: 'user', text: question, ...(quote ? { quote } : {}) };
+  const agentMsg = { id: askId, role: 'agent', text: '', streaming: true };
+  set(s => ({
+    sideQuote: s.sideQuote?.sessionId === sessionId ? null : s.sideQuote,
+    sideAsks: { ...s.sideAsks, [key]: [...(s.sideAsks[key] ?? []), userMsg, agentMsg] },
+  }));
+  try {
+    await api('side.ask', {
+      id: sessionId,
+      ask_id: askId,
+      question,
+      ...(quote ? { quote } : {}),
+      history,
+    });
+  } catch (error) {
+    set(s => ({
+      sideAsks: {
+        ...s.sideAsks,
+        [key]: (s.sideAsks[key] ?? []).map(m => m.id === askId ? { ...m, streaming: false, error: error.message } : m),
+      },
+    }));
+    throw error;
+  }
+}
 export const openSpawnSheet = (parentId, fork = false) => set({ sessionSheet: { kind: 'spawn', parentId, fork } });
 export const openEditSheet = id => set({ sessionSheet: { kind: 'edit', id } });
 export const closeSessionSheet = () => set({ sessionSheet: null });
@@ -200,7 +405,6 @@ export const toggleSidebar = () => set(s => s.sidebarAuto ? { sidebarPeek: !s.si
 export const setSidebarAuto = narrow => { if (narrow !== state.sidebarAuto) set({ sidebarAuto: narrow, sidebarPeek: false }); };
 export const openSettings = (open = true, tab) => { if (state.webMode && open) return; set({ settingsOpen: open, ...(tab ? { settingsTab: tab } : {}) }); };
 export const openShare = (open = true) => { if (state.webMode && open) return; set({ shareOpen: open }); };
-export const setWatchOnly = on => set({ watchOnly: Boolean(on) });
 export const logoutWeb = () => api('shell.logout').catch(report);
 
 // ---------------------------------------------------------------- drafts
@@ -268,8 +472,24 @@ async function sessionCommand(id, text) {
   return true;
 }
 
-/** Files attached in a conversation on a host are copied there first. */
+/** Files attached in Web mode or on an SSH host are uploaded to the session first. */
 async function carried(id, attachments) {
+  if (state.webMode) {
+    return Promise.all(attachments.map(async a => {
+      if (a.kind !== 'file' || !a.file) return a;
+      const url = `/api/files/upload?session=${encodeURIComponent(id)}&name=${encodeURIComponent(a.name || 'file')}`;
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'x-iris-web': '1' },
+        body: a.file,
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.path) {
+        throw new Error(data.error || `Could not upload ${a.name || 'file'} (HTTP ${res.status})`);
+      }
+      return { ...a, path: data.path };
+    }));
+  }
   if (!state.sessions.find(s => s.id === id)?.host) return attachments;
   return Promise.all(attachments.map(async a => a.kind === 'file' ? { ...a, path: (await api('files.upload', { id, path: a.path })).path } : a));
 }
@@ -533,8 +753,11 @@ async function hydrateRemoteShares() {
 
 async function readEverything() {
   const daemon = await api('hello', { protocol: 1 });
-  const sessions = await api('sessions.list');
-  set({ daemon, userHome: daemon.user_home, sessions, connection: { connected: true, message: '' } });
+  const [sessions, requests] = await Promise.all([
+    api('sessions.list'),
+    api('requests.list', {}).catch(() => []),
+  ]);
+  set({ daemon, userHome: daemon.user_home, sessions, requests, connection: { connected: true, message: '' } });
   await loadProviders();
   if (state.webMode) {
     try {
@@ -610,6 +833,64 @@ function receive({ channel, payload }) {
         'info',
         { label: 'Open', run: () => openSession(sessions[0]) },
       );
+    } else if (payload.event === 'requests' && Array.isArray(payload.data)) {
+      set({ requests: payload.data });
+    } else if (payload.event === 'request-done' && payload.data) {
+      const item = payload.data;
+      const me = currentUserName();
+      const mine = (item.requester || 'Owner') === me;
+      notify(
+        `${item.requester || 'Owner'} · ${item.title}`,
+        'info',
+        { label: 'View', run: () => openRequests({ scope: mine ? 'mine' : 'everyone', filter: 'all' }) },
+      );
+      if (typeof Notification !== 'undefined' && Notification.permission === 'granted' && document.hidden) {
+        try { new Notification(`Request done · ${item.title}`, { body: item.summary || '' }); } catch { /* ignore */ }
+      }
+    } else if (payload.event === 'team_chat' && payload.message) {
+      const hostKey = state.webMode ? '__local__' : (payload.host || '__local__');
+      const msg = payload.message;
+      const me = currentUserName();
+      const activeTeamHost = teamHostKeyOf(state);
+      const viewingTeam = state.sideChatOpen
+        && (state.view !== 'session' || state.sideChatTab === 'team')
+        && activeTeamHost === hostKey;
+      set(s => {
+        const prev = s.teamMessages[hostKey] ?? [];
+        if (prev.some(m => m.id === msg.id)) return {};
+        const unread = msg.sender !== me && !viewingTeam
+          ? { ...s.teamUnread, [hostKey]: (s.teamUnread[hostKey] ?? 0) + 1 }
+          : s.teamUnread;
+        return { teamMessages: { ...s.teamMessages, [hostKey]: [...prev, msg] }, teamUnread: unread };
+      });
+      if (msg.sender !== me && !viewingTeam && new RegExp(`@${me.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`, 'i').test(msg.text || '')) {
+        const label = hostKey === '__local__' ? (state.webHost || 'Team chat') : `${hostKey} team chat`;
+        notify(`${msg.sender} in ${label}`, 'info', {
+          label: 'Open',
+          run: () => {
+            if (!state.webMode && state.view !== 'session') setTeamHost(hostKey);
+            setSideChatOpen(true, 'team');
+          },
+        });
+      }
+    } else if (payload.event === 'side_ask' && payload.session && payload.ask_id) {
+      const key = sideAskKey(payload.session);
+      set(s => ({
+        sideAsks: {
+          ...s.sideAsks,
+          [key]: (s.sideAsks[key] ?? []).map(m => m.id === payload.ask_id ? { ...m, text: (m.text || '') + (payload.delta || '') } : m),
+        },
+      }));
+    } else if (payload.event === 'side_ask_done' && payload.session && payload.ask_id) {
+      const key = sideAskKey(payload.session);
+      set(s => ({
+        sideAsks: {
+          ...s.sideAsks,
+          [key]: (s.sideAsks[key] ?? []).map(m => m.id === payload.ask_id
+            ? { ...m, streaming: false, ...(payload.error ? { error: payload.error } : { text: payload.text ?? m.text }) }
+            : m),
+        },
+      }));
     } else if (payload.event === 'settings') set({ providers: payload.data });
     else if (payload.event === 'hosts') hostsChanged(payload.data);
   } else if (channel === 'connection') {
@@ -685,29 +966,42 @@ export function openFile(id, path, line = null) {
     active: shown,
     reveal: line ? { path: shown, line, at: Date.now() } : null,
   });
-  set({ filePaneOpen: true });
+  set({ filePaneOpen: true, rightPanel: false, sideChatOpen: false });
 }
 export function closeFile(id, path) {
   const files = filesOf(id);
   const tabs = files.tabs.filter(t => t !== path);
   setFiles(id, { tabs, active: files.active === path ? tabs.at(-1) ?? null : files.active });
 }
-export const setFilePaneOpen = open => set({ filePaneOpen: open, ...(open ? {} : { filePaneMax: false }) });
+export const setFilePaneOpen = open => set({
+  filePaneOpen: open,
+  ...(open ? { rightPanel: false, sideChatOpen: false } : { filePaneMax: false }),
+});
 /** What one turn changed, as diffs in the file pane. */
 export function openChanges(id, changes) {
   setFiles(id, { changes, active: null });
-  set({ filePaneOpen: true });
+  set({ filePaneOpen: true, rightPanel: false, sideChatOpen: false });
 }
 
-/** Saves a copy of a conversation's file where the person chooses. */
+/** Saves a copy of a conversation's file where the person chooses (native HTTP stream in Web mode). */
 export async function downloadFile(id, path) {
   const name = path.split('/').filter(Boolean).pop() ?? path;
   try {
+    if (state.webMode) {
+      const url = `/api/files/download?session=${encodeURIComponent(id)}&path=${encodeURIComponent(path)}`;
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = name || 'download';
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      notify(`Downloading ${name}`);
+      return name;
+    }
     const file = await api('files.bytes', { id, path });
     const saved = await api('shell.saveFile', { name: file.name ?? name, data: file.data });
     if (saved) {
-      if (state.webMode) notify(`Downloaded ${saved}`);
-      else notify(`Downloaded ${saved.split('/').pop()}`, 'info', { label: 'Show in Finder', run: () => api('shell.showInFolder', { path: saved }) });
+      notify(`Downloaded ${saved.split('/').pop()}`, 'info', { label: 'Show in Finder', run: () => api('shell.showInFolder', { path: saved }) });
     }
     return saved;
   } catch (error) {

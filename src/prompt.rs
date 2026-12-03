@@ -114,7 +114,9 @@ pub fn prompt_for(cwd: &Path, no_folder: bool, instructions: &str, codex: bool) 
          # Sessions and background tasks\n\
          Iris organizes delegated work as a tree of first-class sessions (visible in Map), while long-running shell commands run as background tasks.\n\
          - To run a command in the background, call exec_command with background set to true (for builds, test suites, downloads, servers, etc.). A command still running after its wait becomes a background task as well. {controls}\n\
-         - To delegate independent work, call spawn_session: it creates a child session with its own full conversation history (and may pick another configured provider/model or fork your context). Child sessions can spawn further child sessions (up to depth 4). Use send_session, stop_session, list_sessions, update_session_meta and delete_session to manage your session tree. Keep every session's title short and its description one line; call update_session_meta (on yourself or a descendant, even while it runs) once the session's scope is clear, and delete_session to remove obsolete descendant sessions.\n\
+         - To delegate independent work, call spawn_session: it creates a child session with its own full conversation history (and may pick another configured provider/model or fork your context). Child sessions can nest up to 3 levels total (depth 0 root → depth 1 lead → depth 2 worker). Use send_session, stop_session, list_sessions, update_session_meta and delete_session to manage your session tree. Keep every session's title short (a few words, readable on a Map card); call update_session_meta (on yourself or a descendant, even while it runs) once a session's scope is clear.\n\
+         - As the root session, you also have reparent_session to reorganize your tree without interrupting running sessions (for example, spawning a level-1 lead and moving existing running workers under it while staying within the 3-level limit).\n\
+         - You manage the lifecycle of your direct child sessions: once a child session has finished and reported back and needs no follow-up, or when an exploration branch is superseded or obsolete (especially during parallel experiments), call delete_session to clean it up and keep the session tree tidy.\n\
          - You are told automatically when a background command ends or a child session reports back (or if the user steps into or stops a child session). Never wait with sleep or poll in a loop: do other work, or end your turn and you will be started again.\n\
          - For a server or watcher set keeps_running, and wake_on to be told when it is ready.\n\
          - When the user interrupts you, background commands and child sessions keep running.\n\
@@ -124,6 +126,9 @@ pub fn prompt_for(cwd: &Path, no_folder: bool, instructions: &str, codex: bool) 
          \n\
          # Web Share\n\
          When the host owner asks to share this host's sessions over the web, inspect online visitors, lock/rotate the link, revoke a visitor, or stop sharing, call share_status, share_start, and share_manage. These tools are available only in owner-initiated turns (web visitors cannot invoke them).\n\
+         \n\
+         # Async Requests\n\
+         For long-running asynchronous work (delegated child sessions or background commands), teammates track status on the Requests board. Use track_request to update progress or link a child session/task, and call resolve_request with a concise summary as soon as the request is answered. Short questions answered immediately need no Request.\n\
          \n\
          # Environment\n\
          - Working directory: {cwd}\n\
@@ -152,6 +157,20 @@ pub fn prompt_for(cwd: &Path, no_folder: bool, instructions: &str, codex: bool) 
     prompt
 }
 
+/// Formats configured `(provider, id, display_name)` entries as markdown bullets.
+pub fn models_list_lines(models: &[(String, String, Option<String>)]) -> String {
+    let mut out = String::new();
+    for (provider, id, name) in models {
+        match name.as_deref().filter(|n| !n.is_empty() && *n != id) {
+            Some(name) => out.push_str(&format!(
+                "- provider: `{provider}`, model: `{id}` ({name})\n"
+            )),
+            None => out.push_str(&format!("- provider: `{provider}`, model: `{id}`\n")),
+        }
+    }
+    out
+}
+
 /// Lists the configured provider/model choices so an agent can pick another
 /// model when spawning a child session.
 pub fn models_section(models: &[(String, String, Option<String>)]) -> String {
@@ -161,13 +180,50 @@ pub fn models_section(models: &[(String, String, Option<String>)]) -> String {
     let mut out = String::from(
         "\n# Available models for spawn_session\n\nYou may pass `provider` and `model` to spawn_session to run a child session on any configured model:\n",
     );
-    for (provider, id, name) in models {
-        match name.as_deref().filter(|n| !n.is_empty() && *n != id) {
-            Some(name) => out.push_str(&format!(
-                "- provider: `{provider}`, model: `{id}` ({name})\n"
-            )),
-            None => out.push_str(&format!("- provider: `{provider}`, model: `{id}`\n")),
+    out.push_str(&models_list_lines(models));
+    out
+}
+
+/// Incremental notice appended to an existing session when configured models
+/// change, avoiding any mutation of the cached system prompt prefix.
+pub fn models_updated_notice(models: &[(String, String, Option<String>)]) -> String {
+    let mut out = String::from(
+        "<available_models_updated>\nThe configured models available for `spawn_session` have been updated. You may pass `provider` and `model` from this list:\n",
+    );
+    out.push_str(&models_list_lines(models));
+    out.push_str("</available_models_updated>");
+    out
+}
+
+/// Extracts the model entries embedded by `models_section` inside an existing
+/// session's system prompt, so unchanged setups emit no redundant update notice.
+pub fn parse_models_from_system(system: &str) -> Vec<(String, String, Option<String>)> {
+    let marker = "# Available models for spawn_session";
+    let Some(start) = system.find(marker) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in system[start + marker.len()..].lines() {
+        if line.starts_with("# ") {
+            break;
         }
+        let Some(rest) = line.strip_prefix("- provider: `") else {
+            continue;
+        };
+        let Some((provider, after_provider)) = rest.split_once("`, model: `") else {
+            continue;
+        };
+        let Some((model_id, tail)) = after_provider.split_once('`') else {
+            continue;
+        };
+        let name = tail
+            .trim()
+            .strip_prefix('(')
+            .and_then(|s| s.strip_suffix(')'))
+            .map(str::trim)
+            .filter(|n| !n.is_empty() && *n != model_id)
+            .map(str::to_string);
+        out.push((provider.to_string(), model_id.to_string(), name));
     }
     out
 }
@@ -187,11 +243,13 @@ mod tests {
                 "spawn_session",
                 "update_session_meta",
                 "delete_session",
+                "manage the lifecycle of your direct child sessions",
                 "# Scheduled wake-ups (Cron)",
                 "cron_create",
             ] {
                 assert!(prompt.contains(said), "{said}");
             }
+            assert!(!prompt.contains("description one line"));
             assert_eq!(prompt.contains("write_command"), !codex);
         }
     }

@@ -1,9 +1,9 @@
 // Icons: Lucide line icons, plus custom glyphs for filled stop square and file-type badges.
 import {
   Activity, Archive, ArrowDown, ArrowUp, ArrowUpRight, Braces, Check, ChevronDown, ChevronLeft, ChevronRight,
-  ChevronUp, CircleEllipsis, Clock, Code, Copy, Download, Ellipsis, ExternalLink, Eye, File, FileCode, FileDiff,
+  ChevronUp, CircleDot, CircleEllipsis, Clock, Code, Copy, Download, Ellipsis, ExternalLink, Eye, File, FileCode, FileDiff,
   FileImage, FileText, Folder, FolderOpen, FoldVertical, GitFork, Globe, History, KeyRound, Laptop, ListChecks,
-  ListTree, Lock, LockOpen, Maximize2, Menu, MessageCircleQuestion, MessageSquare, Minimize2, Moon, PanelLeft,
+  ListTree, Lock, LockOpen, Maximize2, Menu, MessageCircleQuestion, MessageSquare, MessagesSquare, Minimize2, Moon, PanelLeft,
   PanelRight, Pause, Pencil, Play, Plus, RefreshCw, Search, Server, Settings, SquareTerminal, StickyNote, Sun, Target,
   Terminal, Trash2, TriangleAlert, Unplug, WrapText, X,
 } from 'lucide-react';
@@ -17,7 +17,7 @@ const LUCIDE = {
   unplug: Unplug, question: MessageCircleQuestion, arrowDown: ArrowDown, fileText: FileText, fileCode: FileCode,
   fileImage: FileImage, listTree: ListTree, externalLink: ExternalLink, code: Code, fileAny: File, maximize:
   Maximize2, minimize: Minimize2, rewind: History, target: Target, fork: GitFork, fileDiff: FileDiff, terminalPanel:
-  SquareTerminal, download: Download, chat: MessageSquare, wrap: WrapText, braces: Braces, activity: Activity,
+  SquareTerminal, download: Download, chat: MessageSquare, sideChat: MessagesSquare, requests: CircleDot, wrap: WrapText, braces: Braces, activity: Activity,
   working: CircleEllipsis, clock: Clock, play: Play, pause: Pause, lock: Lock, unlock: LockOpen, eye: Eye, menu: Menu,
 };
 

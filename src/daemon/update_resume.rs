@@ -22,6 +22,7 @@ use crate::util;
 use super::hub::Hub;
 
 const MARKER_FILE: &str = "update-resume.json";
+const PRESERVED_TASKS_FILE: &str = "preserved-tasks.json";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResumeMarker {
@@ -40,6 +41,43 @@ pub struct ResumeMarker {
 
 fn marker_path(home: &Home) -> std::path::PathBuf {
     home.root().join(MARKER_FILE)
+}
+
+fn preserved_tasks_path(home: &Home) -> std::path::PathBuf {
+    home.run().join(PRESERVED_TASKS_FILE)
+}
+
+/// Whether an update-resume marker is present on disk (indicates an update restart).
+pub fn marker_exists(home: &Home) -> bool {
+    marker_path(home).is_file()
+}
+
+/// Persists running detachable background commands atomically so the replacement
+/// `irisd` binary can re-adopt them on startup.
+pub fn write_preserved_tasks(
+    home: &Home,
+    tasks: &[crate::tasks::PreservedTask],
+) -> Result<(), String> {
+    if tasks.is_empty() {
+        return Ok(());
+    }
+    home.ensure().map_err(|e| e.to_string())?;
+    let bytes = serde_json::to_vec_pretty(tasks).map_err(|e| e.to_string())?;
+    let path = preserved_tasks_path(home);
+    let draft = path.with_extension("json.tmp");
+    std::fs::write(&draft, bytes).map_err(|e| e.to_string())?;
+    std::fs::rename(&draft, &path).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Reads and removes the persisted background task list, if any.
+pub fn take_preserved_tasks(home: &Home) -> Vec<crate::tasks::PreservedTask> {
+    let path = preserved_tasks_path(home);
+    let Ok(bytes) = std::fs::read(&path) else {
+        return Vec::new();
+    };
+    let _ = std::fs::remove_file(&path);
+    serde_json::from_slice(&bytes).unwrap_or_default()
 }
 
 /// Builds a `ResumeMarker` payload ready to persist locally or on an SSH host.
@@ -98,23 +136,70 @@ pub fn resume_prompt(version: &str) -> String {
     )
 }
 
-/// Consumes the marker at daemon startup and resumes the listed sessions.
+/// Consumes the update-resume marker and any persisted background tasks at daemon
+/// startup: re-adopts surviving commands (and reports any that finished during
+/// the restart window), then resumes interrupted sessions.
 pub fn spawn_resume(hub: Arc<Hub>) {
-    let Some(marker) = take_marker(&hub.home) else {
+    let marker = take_marker(&hub.home);
+    let preserved = take_preserved_tasks(&hub.home);
+    if marker.is_none() && preserved.is_empty() {
         return;
-    };
-    hub.set_last_resume(marker.clone());
+    }
+    if let Some(m) = &marker {
+        hub.set_last_resume(m.clone());
+    }
     tokio::spawn(async move {
-        if marker.wait_for_configure {
+        let wait_for_configure = marker.as_ref().is_some_and(|m| m.wait_for_configure)
+            || (!preserved.is_empty()
+                && hub.config().map(|c| c.providers.is_empty()).unwrap_or(true));
+        if wait_for_configure {
             // Remote daemons may rely on in-memory credentials pushed via
             // `remote.configure`. Wait for that push (with a fallback timeout
             // in case the host has its own config.toml and the client drops).
             let _ = tokio::time::timeout(Duration::from_secs(15), hub.wait_configured()).await;
             sleep(Duration::from_millis(300)).await;
-        } else {
+        } else if marker.is_some() {
             // Let the new daemon's listeners and the connecting interface settle.
             sleep(Duration::from_millis(1200)).await;
+        } else {
+            sleep(Duration::from_millis(100)).await;
         }
+
+        // 1. Re-adopt preserved background commands first so resumed turns see them.
+        if !preserved.is_empty() {
+            let mut by_session: std::collections::BTreeMap<
+                String,
+                Vec<crate::tasks::PreservedTask>,
+            > = std::collections::BTreeMap::new();
+            for task in preserved {
+                by_session
+                    .entry(task.session_id.clone())
+                    .or_default()
+                    .push(task);
+            }
+            for (session_id, tasks) in by_session {
+                let host = match hub.loaded(&session_id) {
+                    Some(host) => host,
+                    None => match hub.host(&session_id) {
+                        Ok(host) => host,
+                        Err(error) => {
+                            eprintln!(
+                                "irisd: cannot open {session_id} to re-adopt background tasks: {error}"
+                            );
+                            continue;
+                        }
+                    },
+                };
+                if let Err(error) = host.adopt_tasks(tasks).await {
+                    eprintln!("irisd: cannot re-adopt background tasks for {session_id}: {error}");
+                }
+            }
+        }
+
+        // 2. Resume any sessions whose model turns were interrupted by the update.
+        let Some(marker) = marker else {
+            return;
+        };
         for session_id in &marker.sessions {
             let host = match hub.loaded(session_id) {
                 Some(host) => host,

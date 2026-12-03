@@ -59,6 +59,11 @@ enum Record {
     Tools {
         tools: Vec<ToolSpec>,
     },
+    /// Appended when configured models change so existing sessions learn about them
+    /// once without mutating their cached system prompt.
+    Models {
+        models: Vec<(String, String, Option<String>)>,
+    },
     Usage {
         protocol: Protocol,
         model: String,
@@ -153,6 +158,7 @@ struct Replay {
     stamps: Vec<Stamp>,
     next_id: u64,
     instructions: String,
+    known_models: Vec<(String, String, Option<String>)>,
     requests: u64,
     last_input_tokens: u64,
     spent: Spent,
@@ -175,6 +181,7 @@ impl Replay {
         let mut stamps: Vec<Stamp> = Vec::new();
         let mut next_id = 1;
         let mut instructions = String::new();
+        let mut known_models = Vec::new();
         let mut requests = 0;
         let mut last_input_tokens = 0;
         let mut spent = Spent::default();
@@ -197,6 +204,7 @@ impl Replay {
                         ));
                     }
                     instructions = found.instructions.clone();
+                    known_models = crate::prompt::parse_models_from_system(&found.system);
                     meta = Some(found);
                 }
                 Record::Entry { id, at, entry } => {
@@ -233,6 +241,7 @@ impl Replay {
                         found.tools = tools;
                     }
                 }
+                Record::Models { models } => known_models = models,
                 Record::Usage {
                     input,
                     cached,
@@ -257,6 +266,7 @@ impl Replay {
             stamps,
             next_id,
             instructions,
+            known_models,
             requests,
             last_input_tokens,
             spent,
@@ -315,6 +325,8 @@ pub struct Session {
     next_id: u64,
     /// The instruction files as the model last heard them.
     instructions: String,
+    /// The configured models as this session last heard them.
+    known_models: Vec<(String, String, Option<String>)>,
     /// Requests sent so far; new user-side entries carry this number.
     requests: u64,
     last_input_tokens: u64,
@@ -396,12 +408,14 @@ impl Session {
             .create_new(true)
             .mode(0o600)
             .open(record_path(home, &id))?;
+        let known_models = crate::prompt::parse_models_from_system(&meta.system);
         let mut session = Session {
             meta: meta.clone(),
             history: Vec::new(),
             stamps: Vec::new(),
             next_id: 1,
             instructions,
+            known_models,
             requests: 0,
             last_input_tokens: 0,
             file,
@@ -442,12 +456,14 @@ impl Session {
             .create_new(true)
             .mode(0o600)
             .open(agents.join(format!("{id}.jsonl")))?;
+        let known_models = crate::prompt::parse_models_from_system(&meta.system);
         let mut session = Session {
             meta: meta.clone(),
             history: Vec::new(),
             stamps: Vec::new(),
             next_id: 1,
             instructions: new.instructions,
+            known_models,
             requests: 0,
             last_input_tokens: 0,
             file,
@@ -489,6 +505,7 @@ impl Session {
             stamps: replay.stamps,
             next_id: replay.next_id,
             instructions: replay.instructions,
+            known_models: replay.known_models,
             requests: replay.requests,
             last_input_tokens: replay.last_input_tokens,
             file,
@@ -535,7 +552,13 @@ impl Session {
             line.push(b'\n');
             file.write_all(&line)
         };
+        let system_models = crate::prompt::parse_models_from_system(&meta.system);
         write(&Record::Meta(meta))?;
+        if !replay.known_models.is_empty() && replay.known_models != system_models {
+            write(&Record::Models {
+                models: replay.known_models,
+            })?;
+        }
         for (stamp, entry) in replay.stamps.iter().zip(replay.history).take(end) {
             write(&Record::Entry {
                 id: stamp.id,
@@ -571,7 +594,13 @@ impl Session {
             line.push(b'\n');
             file.write_all(&line)
         };
+        let system_models = crate::prompt::parse_models_from_system(&meta.system);
         write(&Record::Meta(meta))?;
+        if !replay.known_models.is_empty() && replay.known_models != system_models {
+            write(&Record::Models {
+                models: replay.known_models,
+            })?;
+        }
         let now = util::unix_millis();
         for (idx, entry) in history.into_iter().enumerate() {
             write(&Record::Entry {
@@ -632,6 +661,21 @@ impl Session {
 
     pub fn instructions(&self) -> &str {
         &self.instructions
+    }
+
+    pub fn known_models(&self) -> &[(String, String, Option<String>)] {
+        &self.known_models
+    }
+
+    pub fn set_known_models(
+        &mut self,
+        models: Vec<(String, String, Option<String>)>,
+    ) -> io::Result<()> {
+        self.write(&Record::Models {
+            models: models.clone(),
+        })?;
+        self.known_models = models;
+        Ok(())
     }
 
     pub fn last_input_tokens(&self) -> u64 {

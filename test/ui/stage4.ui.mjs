@@ -101,7 +101,7 @@ test('a child session tree, Map view, quiet timeline, and a goal that carries on
   const { provider } = w;
   await chooseProject(page);
 
-  provider.push([call('spawn_session', { title: 'Count the files', description: 'Counts project files', prompt: 'Count the files here.' })]);
+  provider.push([call('spawn_session', { title: 'Count the files', prompt: 'Count the files here.' })]);
   provider.push([text('A child session is counting.')]);
   provider.pushFor('You are a child session', [exec('ls | wc -l')]);
   provider.pushFor('You are a child session', [text('There are **no** files.')], { pauseAt: 'start' });
@@ -133,11 +133,10 @@ test('a child session tree, Map view, quiet timeline, and a goal that carries on
   assert.equal(await composer(page).count(), 1);
   await shots(page, 'stage4-child-session');
 
-  // Edit title and description via the header Edit button.
+  // Edit title via the header Edit button.
   await page.getByRole('button', { name: 'Edit session' }).click();
   const editDialog = page.getByRole('dialog', { name: 'Edit session' });
   await editDialog.getByRole('textbox', { name: 'Session title' }).fill('File Counter');
-  await editDialog.getByRole('textbox', { name: 'Session description' }).fill('Counts workspace files');
   await editDialog.getByRole('button', { name: /Save/ }).click();
   await editDialog.waitFor({ state: 'detached' });
   await page.locator('.title-button', { hasText: 'File Counter' }).waitFor();
@@ -145,6 +144,37 @@ test('a child session tree, Map view, quiet timeline, and a goal that carries on
   // Navigate back to root via breadcrumb.
   await page.getByRole('navigation', { name: 'Session path' }).getByRole('button', { name: 'how many files?' }).click();
   await seen(page, 'A child session is counting.');
+
+  // Open Requests canvas from sidebar: kernel fallback auto-tracked the running child request.
+  await page.locator('.sidebar-nav').getByRole('button', { name: 'Requests' }).click();
+  const reqCanvas = page.getByRole('region', { name: 'Requests' });
+  await reqCanvas.waitFor();
+  const reqCard = reqCanvas.locator('.req-node', { hasText: 'how many files?' });
+  await reqCard.waitFor();
+  await shots(page, 'stage4-requests');
+  await reqCard.click();
+  const drawer = page.getByRole('dialog', { name: 'Request details' });
+  await drawer.waitFor();
+  await drawer.getByRole('button', { name: /Open in chat/ }).click();
+  await drawer.waitFor({ state: 'detached' });
+  await seen(page, 'A child session is counting.');
+
+  // Open Side Chat: Ask aside (read-only) + Team human chat (0 token).
+  provider.pushFor('Read-only side question', [text('Side answer without touching main.')]);
+  await page.getByRole('button', { name: 'Side Chat' }).click();
+  const sidePane = page.getByRole('complementary', { name: 'Side Chat' });
+  await sidePane.waitFor();
+  assert.equal(await sidePane.getByRole('button', { name: /Send to main/i }).count(), 0);
+  await sidePane.getByLabel('Ask aside').fill('Quick side check?');
+  await sidePane.getByLabel('Ask aside').press('Enter');
+  await sidePane.getByText('Side answer without touching main.').waitFor();
+  await shots(page, 'stage4-side-chat');
+  await sidePane.getByRole('tab', { name: 'Team' }).click();
+  await sidePane.getByLabel('Message team').fill('@Owner looks good');
+  await sidePane.getByLabel('Message team').press('Enter');
+  await sidePane.getByText('@Owner').waitFor();
+  await sidePane.getByRole('button', { name: 'Close Side Chat' }).click();
+  await sidePane.waitFor({ state: 'detached' });
 
   // Release the child: its report arrives as a quiet timeline row and wakes the parent.
   provider.push([text('The child session found none.')]);

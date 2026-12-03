@@ -39,10 +39,14 @@ function useListing(sessionId, rel, open, version) {
   return state;
 }
 
-// Saves the file to this Mac; the button spins while the file is transferred.
+export const webFileUrl = (sessionId, path, inline = true) =>
+  `/api/files/download?session=${encodeURIComponent(sessionId)}&path=${encodeURIComponent(path)}${inline ? '&inline=1' : ''}`;
+
+// Saves the file to this Mac (or streams it via HTTP in Web mode).
 export function DownloadButton({ sessionId, path, className = 'tool-button', label }) {
+  const webMode = useStore(s => s.webMode);
   const [busy, setBusy] = useState(false);
-  return <button className={className} disabled={busy} title="Download to this Mac" aria-label={`Download ${path.split('/').pop()}`}
+  return <button className={className} disabled={busy} title={webMode ? 'Download' : 'Download to this Mac'} aria-label={`Download ${path.split('/').pop()}`}
     onClick={async e => { e.stopPropagation(); setBusy(true); try { await downloadFile(sessionId, path); } finally { setBusy(false); } }}>
     {busy ? <Spinner size={13} /> : <Icon name="download" size={15} />}{label}
   </button>;
@@ -169,6 +173,7 @@ function DirectoryPreview({ sessionId, listing, onOpen }) {
 }
 
 function Preview({ sessionId, path, toolsDone, manualVersion, reveal }) {
+  const webMode = useStore(s => s.webMode);
   const [file, setFile] = useState(null);
   const [dirListing, setDirListing] = useState(null);
   const [error, setError] = useState(null);
@@ -252,8 +257,8 @@ function Preview({ sessionId, path, toolsDone, manualVersion, reveal }) {
         {error && <div className="fp-empty error"><Icon name="alert" size={15} /> {error}</div>}
         {!error && !file && !dirListing && <div className="fp-empty"><Spinner /></div>}
         {dirListing && <DirectoryPreview sessionId={sessionId} listing={dirListing} onOpen={target => openFile(sessionId, target)} />}
-        {file?.kind === 'image' && (file.dataUrl ? <div className="fp-image"><ImagePreview src={file.dataUrl} alt={parts.at(-1)} /></div> : <div className="fp-empty">Image too large to preview · {sizeLabel(file.size)}</div>)}
-        {file?.kind === 'pdf' && (file.dataUrl ? <PdfPreview dataUrl={file.dataUrl} name={parts.at(-1)} /> : <div className="fp-empty">PDF too large to preview · {sizeLabel(file.size)} (32 MB limit)</div>)}
+        {file?.kind === 'image' && ((file.dataUrl || webMode) ? <div className="fp-image"><ImagePreview src={file.dataUrl || webFileUrl(sessionId, file.path ?? path, true)} alt={parts.at(-1)} /></div> : <div className="fp-empty">Image too large to preview · {sizeLabel(file.size)}</div>)}
+        {file?.kind === 'pdf' && (webMode ? <iframe className="fp-pdf" src={webFileUrl(sessionId, file.path ?? path, true)} title={`PDF: ${parts.at(-1)}`} /> : file.dataUrl ? <PdfPreview dataUrl={file.dataUrl} name={parts.at(-1)} /> : <div className="fp-empty">PDF too large to preview · {sizeLabel(file.size)} (32 MB limit)</div>)}
         {file?.kind === 'binary' && <div className="fp-empty"><Icon name="fileAny" size={16} /> Binary file · {sizeLabel(file.size)}</div>}
         {file?.kind === 'text' && (rendered ? <div className="fp-markdown"><Markdown text={file.content} sessionId={sessionId} documentPath={file.path ?? path} refreshKey={refreshKey} /></div>
           : <CodeView view={codeView} ext={ext} line={reveal?.line} lineAt={reveal?.at} />)}

@@ -1,9 +1,9 @@
 import { Fragment, createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Icon } from './Icons.jsx';
 import { FileContextMenu, Markdown, Spinner, fileBadgeKind, looksLikePath, pointAnchor } from './ui.jsx';
-import { changesOf, commandNews, displayBlocks, estimateTokens, failureTitle, formatTokens, listsAtTurnEnd, newsLabel, reportOf, retainWorkKeys, toolStates, toolSummary } from './transcript.js';
+import { changesOf, commandNews, displayBlocks, estimateTokens, failureTitle, formatTokens, listsAtTurnEnd, newsLabel, partitionTurnsForUser, reportOf, retainWorkKeys, toolStates, toolSummary } from './transcript.js';
 import { sessionStateOf } from './session-tree.js';
-import { api, compactSession, editMessage, lastActivityAt, notify, onFollowRequest, openChanges, openSession, openSettings, stopSession, useStore } from './store.js';
+import { api, clearFlashEntry, compactSession, currentUserName, editMessage, lastActivityAt, notify, onFollowRequest, openChanges, openSession, openSettings, openSideChatAsk, stopSession, useStore } from './store.js';
 import { VirtualHistory } from './VirtualHistory.jsx';
 import { historyBookmark, restoreHistoryBookmark } from './history-scroll.js';
 import { ImagePreview } from './ImagePreview.jsx';
@@ -139,18 +139,21 @@ export function describeCall(call) {
     case 'web_fetch': return { verb: 'Fetched', subject: urlLabel(a.url), title: a.url };
     case 'grep_files': return { verb: 'Searched', subject: a.pattern ?? '', title: a.path || undefined };
     case 'glob_files': return { verb: 'Found files', subject: a.pattern ?? '', title: a.path || undefined };
-    case 'spawn_session': return { verb: a.fork ? 'Forked' : 'Spawned', subject: firstWords(a.title || a.description) };
+    case 'spawn_session': return { verb: a.fork ? 'Forked' : 'Spawned', subject: firstWords(a.title) };
     case 'send_session': return { verb: 'Messaged session', subject: `${a.id ?? ''}`, title: a.message };
     case 'stop_session': return { verb: 'Stopped session', subject: `${a.id ?? ''}` };
     case 'list_sessions': return { verb: 'Checked', subject: 'session tree' };
-    case 'update_session_meta': return { verb: 'Updated', subject: firstWords(a.title || a.description || a.id) || 'session details' };
+    case 'update_session_meta': return { verb: 'Renamed', subject: firstWords(a.title || a.id) || 'session' };
     case 'delete_session': return { verb: 'Deleted session', subject: `${a.id ?? ''}` };
+    case 'reparent_session': return { verb: 'Moved session', subject: `${a.id ?? ''}` };
     case 'cron_create': return { verb: 'Scheduled', subject: firstWords(a.name || a.schedule) };
     case 'cron_list': return { verb: 'Checked', subject: 'schedules' };
     case 'cron_delete': return { verb: 'Deleted', subject: `schedule ${a.id ?? ''}` };
     case 'share_status': return { verb: 'Checked', subject: 'Web Share' };
     case 'share_start': return { verb: 'Started', subject: 'Web Share' };
     case 'share_manage': return { verb: 'Updated', subject: `Web Share (${a.action ?? 'manage'})` };
+    case 'track_request': return { verb: a.id ? 'Updated request' : 'Tracked request', subject: firstWords(a.title || a.id) || 'async task' };
+    case 'resolve_request': return { verb: a.status === 'cancelled' ? 'Cancelled request' : 'Resolved request', subject: firstWords(a.id || a.summary) };
     case 'spawn_agent': return { verb: 'Spawned', subject: firstWords(a.description) };
     case 'update_plan': return { verb: 'Updated', subject: 'the task list' };
     case 'skill': return { verb: 'Used skill', subject: a.name ?? 'skill' };
@@ -471,15 +474,20 @@ function TodoCard({ call, live }) {
   );
 }
 
-// Under each finished reply: copy, and the files this turn changed (opens the change review).
+// Under each finished reply: copy, ask aside, and the files this turn changed (opens the change review).
 function TurnFooter({ text, changes, sessionId, last }) {
   const [copied, setCopied] = useState(false);
   const totals = useMemo(() => (changes ?? []).map(changeStats).reduce((t, c) => ({ added: t.added + c.added, removed: t.removed + c.removed }), { added: 0, removed: 0 }), [changes]);
   if (!text && !changes?.length) return null;
   return (
     <div className={`turn-foot ${last ? 'last' : ''}`}>
-      {text && <button className="turn-action" aria-label="Copy reply" title={copied ? 'Copied' : 'Copy'} onClick={() => { navigator.clipboard.writeText(text); setCopied(true); setTimeout(() => setCopied(false), 1200); }}>
+      {text && <button className="turn-action" aria-label="Copy reply" title={copied ? 'Copied' : 'Copy'} onClick={() => { void copyText(text); setCopied(true); setTimeout(() => setCopied(false), 1200); }}>
         <Icon name={copied ? 'check' : 'copy'} size={14} /></button>}
+      {text && sessionId && (
+        <button type="button" className="turn-aside-btn" aria-label="Ask aside" title="Ask aside in Side Chat" onClick={() => openSideChatAsk(sessionId, { sender: 'Iris', text })}>
+          Ask aside
+        </button>
+      )}
       {changes?.length > 0 && <button className="changes-pill" onClick={() => openChanges(sessionId, changes)}>
         <Icon name="fileDiff" size={14} />{changes.length === 1 ? changes[0].path.split('/').pop() : `${changes.length} files changed`}
         <span className="plus">+{totals.added}</span><span className="minus">−{totals.removed}</span>
@@ -566,8 +574,7 @@ function UserMessage({ block, sessionId, editable }) {
   const [editing, setEditing] = useState(false);
   const [rewinding, setRewinding] = useState(false);
   const [copied, setCopied] = useState(false);
-  const watchOnly = useStore(s => s.watchOnly);
-  const canEdit = editable && !watchOnly;
+  const canEdit = editable;
   const { onFileContextMenu } = useContext(DisclosureContext) ?? {};
   if (editing) {
     return (
@@ -589,6 +596,7 @@ function UserMessage({ block, sessionId, editable }) {
         {block.text && <div className="user-bubble"><UserText text={block.text} /></div>}
         <div className="user-actions">
           <button className="turn-action" aria-label="Copy message" title={copied ? 'Copied' : 'Copy'} onClick={() => { void copyText(block.text); setCopied(true); setTimeout(() => setCopied(false), 1200); }}><Icon name={copied ? 'check' : 'copy'} size={14} /></button>
+          {sessionId && block.text && <button type="button" className="turn-aside-btn" aria-label="Ask aside" title="Ask aside in Side Chat" onClick={() => openSideChatAsk(sessionId, { sender: block.sender || 'User', text: block.text })}>Ask aside</button>}
           {canEdit && <button className="turn-action" aria-label="Edit message" title="Edit" onClick={() => setEditing(true)}><Icon name="edit" size={14} /></button>}
           {canEdit && <button className="turn-action" aria-label="Go back to here" title="Go back to before this message" onClick={() => setRewinding(true)}><Icon name="rewind" size={14} /></button>}
         </div>
@@ -641,8 +649,8 @@ function SessionSpawnRow({ call, tool }) {
     : child ? sessionStateOf(child)
     : !tool || tool.status === 'running' ? 'running'
     : 'idle';
-  const title = child?.title || a.title || a.description || 'Child session';
-  const preview = a.description && a.description !== title ? a.description : firstLine(a.prompt);
+  const title = child?.title || a.title || 'Child session';
+  const preview = firstLine(a.prompt);
   return (
     <div className={`tl-item ${open ? 'open' : ''} ${failedToStart ? 'failed' : ''}`} data-tool-id={call.id}>
       <div className="tl-row">
@@ -929,12 +937,53 @@ export function Transcript({ session, transcript, readOnly = false, onOpenFile }
   const tools = useMemo(() => toolStates(transcript), [transcript.entries, transcript.tools]);
   const blocks = useMemo(() => retainWorkKeys(committed.current.sessionId === session?.id ? committed.current.blocks : [], listsAtTurnEnd(displayBlocks(transcript, tools))), [transcript, tools, session?.id]);
   useLayoutEffect(() => { committed.current = { sessionId: session?.id, blocks }; }, [blocks, session?.id]);
+
+  // All | Mine personal turn filtering & jump-to-message flash highlight.
+  const mineOnlyChat = useStore(s => !readOnly && s.mineOnlyChat);
+  const webMode = useStore(s => s.webMode);
+  const webVisitor = useStore(s => s.webVisitor);
+  const currentUser = currentUserName({ webMode, webVisitor });
+  const requests = useStore(s => s.requests);
+  const flashEntry = useStore(s => (!readOnly && s.flashEntry?.sessionId === session?.id ? s.flashEntry : null));
+  const [expandedCollapsed, setExpandedCollapsed] = useState(() => new Set());
+  useEffect(() => { setExpandedCollapsed(new Set()); }, [session?.id, mineOnlyChat]);
+
+  const sessionRequests = useMemo(
+    () => (session?.id ? requests.filter(r => r.session_id === session.id || r.linked_session_id === session.id) : []),
+    [requests, session?.id],
+  );
+  const shownBlocks = useMemo(
+    () => (mineOnlyChat ? partitionTurnsForUser(blocks, currentUser, sessionRequests, expandedCollapsed) : blocks),
+    [mineOnlyChat, blocks, currentUser, sessionRequests, expandedCollapsed],
+  );
+
+  useEffect(() => {
+    if (!flashEntry || !transcript.loaded) return;
+    const target = shownBlocks.find(b => b.entryId === flashEntry.entryId)
+      ?? shownBlocks.findLast(b => b.entryId && b.entryId <= flashEntry.entryId)
+      ?? shownBlocks.at(-1);
+    if (!target) { clearFlashEntry(); return; }
+    pauseFollowing();
+    let timer = 0;
+    const raf = requestAnimationFrame(() => {
+      const row = [...document.querySelectorAll('.session-main .transcript-inner > .history-virtual-row')]
+        .find(el => el.dataset.historyKey === target.key);
+      if (row) {
+        row.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        row.classList.add('msg-flash');
+        timer = setTimeout(() => row.classList.remove('msg-flash'), 2200);
+      }
+      clearFlashEntry();
+    });
+    return () => { cancelAnimationFrame(raf); clearTimeout(timer); };
+  }, [flashEntry?.nonce, transcript.loaded, shownBlocks, pauseFollowing]);
+
   useLayoutEffect(() => {
     if (readOnly || !session?.id) return;
-    const entry = { blocks, tools };
+    const entry = { blocks: shownBlocks, tools };
     transcriptBlocks.set(session.id, entry);
     return () => { if (transcriptBlocks.get(session.id) === entry) transcriptBlocks.delete(session.id); };
-  }, [blocks, tools, session?.id, readOnly]);
+  }, [shownBlocks, tools, session?.id, readOnly]);
   const lastUsage = blocks.findLast(b => b.kind === 'usage');
   const lastOpen = blocks.findLastIndex(b => (b.kind === 'user' && !b.steer) || b.kind === 'goal' || b.opens);
   const currentList = blocks.findLast((b, i) => b.kind === 'todos' && i > lastOpen);
@@ -1035,8 +1084,23 @@ export function Transcript({ session, transcript, readOnly = false, onOpenFile }
       }}>
       <div className="transcript-inner">
         {transcript.error && <div className="block-error"><Icon name="alert" size={15} /> {transcript.error}</div>}
-        <VirtualHistory items={blocks} scroller={scroller} onMeasure={retainPosition} renderItem={block => {
+        <VirtualHistory items={shownBlocks} scroller={scroller} onMeasure={retainPosition} renderItem={block => {
           switch (block.kind) {
+            case 'collapsed_turns': return (
+              <div key={block.key} className="collapsed-turns-bar">
+                <span>
+                  {block.turnCount} {block.turnCount === 1 ? 'turn' : 'turns'}
+                  {block.senders?.length ? ` from ${block.senders.join(', ')}` : ' from others'}
+                </span>
+                <button
+                  type="button"
+                  className="collapsed-turns-btn"
+                  onClick={() => setExpandedCollapsed(prev => new Set([...prev, block.key]))}
+                >
+                  Show
+                </button>
+              </div>
+            );
             case 'user': return <UserMessage key={block.key} block={block} sessionId={session?.id} editable={!readOnly && !!session && !transcript.running && !block.steer && !block.text.startsWith('/')} />;
             case 'cron_fire': return <CronFireRow key={block.key} block={block} />;
             case 'update_restart': return <UpdateRestartRow key={block.key} block={block} />;

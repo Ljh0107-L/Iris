@@ -8,7 +8,7 @@ use std::time::Duration;
 use iris::message::Protocol;
 use serde_json::json;
 use support::daemon::World;
-use support::script::{Point, reply, text};
+use support::script::{Point, call, reply, text};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn update_marker_resumes_the_interrupted_session_after_daemon_restart() {
@@ -182,5 +182,226 @@ async fn remote_update_marker_waits_for_configure_before_resuming() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert!(resumed, "remote resume did not run after remote.configure");
+    assert_eq!(world.server.violations(), Vec::<String>::new());
+}
+
+async fn wait_pid(path: &std::path::Path) -> i32 {
+    for _ in 0..200 {
+        if let Ok(raw) = std::fs::read_to_string(path)
+            && let Ok(pid) = raw.trim().parse::<i32>()
+        {
+            return pid;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("pid file {} was not written in time", path.display());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn background_task_survives_update_restart_and_wakes_session_on_wake_on_and_exit() {
+    let mut world = World::new(Protocol::Anthropic).await;
+    let mut client = world.client().await;
+    let info = client
+        .call("sessions.create", json!({"cwd": world.project()}))
+        .await;
+    let id = info["id"].as_str().unwrap().to_string();
+    client.call("session.open", json!({"id": id})).await;
+    client.drop_pending();
+
+    // Launch a non-interactive background command that outlives the daemon restart,
+    // emits a wake_on marker after the new daemon boots, then prints final output and exits.
+    world.server.push(reply(vec![call(
+        "exec_command",
+        json!({
+            "command": "echo $$ > bg.pid; echo started; while [ ! -f go_marker ]; do sleep 0.05; done; echo READY_MARKER; while [ ! -f go_done ]; do sleep 0.05; done; echo ALL_DONE",
+            "description": "Long worker",
+            "background": true,
+            "wake_on": "READY_MARKER"
+        }),
+    )]));
+    world
+        .server
+        .push(reply(vec![text("Launched background worker.")]));
+    // Subsequent wake turns after restart (wake_on match + completion).
+    world
+        .server
+        .push(reply(vec![text("Saw wake_on marker after restart.")]));
+    world
+        .server
+        .push(reply(vec![text("Saw completion after restart.")]));
+
+    client
+        .call("session.send", json!({"id": id, "text": "start worker"}))
+        .await;
+    let pid = wait_pid(&world.path("project/bg.pid")).await;
+    // Wait for Turn 1 to finish before restarting.
+    for _ in 0..200 {
+        let live = client.call("session.open", json!({"id": id})).await["live"].clone();
+        if live["running"] == false
+            && live["entries"]
+                .to_string()
+                .contains("Launched background worker.")
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    drop(client);
+
+    // Update restart: shutdown with preserve_tasks=true leaves the process alive!
+    world.stop_preserving_tasks().await;
+    assert_eq!(
+        unsafe { libc::kill(pid, 0) },
+        0,
+        "detached background command must survive update shutdown"
+    );
+
+    // Start the new daemon: it re-adopts the PID, tails the log, hits wake_on, and reports exit.
+    world.start().await;
+    let mut client = world.client().await;
+
+    std::fs::write(world.path("project/go_marker"), b"1").unwrap();
+    let mut saw_marker = false;
+    for _ in 0..200 {
+        let live = client.call("session.open", json!({"id": id})).await["live"].clone();
+        let all = live["entries"].to_string();
+        if all.contains("The text you asked to watch for appeared:")
+            && all.contains("Saw wake_on marker after restart.")
+            && live["running"] == false
+        {
+            saw_marker = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(saw_marker, "re-adopted task did not deliver wake_on marker");
+
+    std::fs::write(world.path("project/go_done"), b"1").unwrap();
+    let mut saw_done = false;
+    for _ in 0..200 {
+        let live = client.call("session.open", json!({"id": id})).await["live"].clone();
+        let all = live["entries"].to_string();
+        if all.contains("Saw completion after restart.")
+            && all.contains("survived an Iris restart")
+            && live["running"] == false
+        {
+            saw_done = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(saw_done, "re-adopted task did not wake session on exit");
+    assert_eq!(world.server.violations(), Vec::<String>::new());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn background_task_finishing_during_restart_window_reports_on_boot_while_normal_quit_kills() {
+    let mut world = World::new(Protocol::Anthropic).await;
+    let mut client = world.client().await;
+    let info = client
+        .call("sessions.create", json!({"cwd": world.project()}))
+        .await;
+    let id = info["id"].as_str().unwrap().to_string();
+    client.call("session.open", json!({"id": id})).await;
+    client.drop_pending();
+
+    world.server.push(reply(vec![call(
+        "exec_command",
+        json!({
+            "command": "echo $$ > short.pid; while [ ! -f allow_finish ]; do sleep 0.05; done; echo FINISHED_IN_WINDOW",
+            "description": "Short worker",
+            "background": true
+        }),
+    )]));
+    world
+        .server
+        .push(reply(vec![text("Started short worker.")]));
+    world
+        .server
+        .push(reply(vec![text("Got window completion report.")]));
+
+    client
+        .call("session.send", json!({"id": id, "text": "run short"}))
+        .await;
+    let pid = wait_pid(&world.path("project/short.pid")).await;
+    for _ in 0..200 {
+        let live = client.call("session.open", json!({"id": id})).await["live"].clone();
+        if live["running"] == false
+            && live["entries"]
+                .to_string()
+                .contains("Started short worker.")
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    drop(client);
+
+    // Stop preserving tasks, then let the process finish strictly inside the restart window.
+    world.stop_preserving_tasks().await;
+    assert_eq!(
+        unsafe { libc::kill(pid, 0) },
+        0,
+        "short worker should still be alive when preserve-tasks shutdown completes"
+    );
+    std::fs::write(world.path("project/allow_finish"), b"1").unwrap();
+    for _ in 0..100 {
+        if unsafe { libc::kill(pid, 0) } != 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_ne!(
+        unsafe { libc::kill(pid, 0) },
+        0,
+        "short worker should have exited before new daemon boot"
+    );
+
+    // Boot new irisd: it must still report the task's output and wake the session.
+    world.start().await;
+    let mut client = world.client().await;
+    let mut reported = false;
+    for _ in 0..150 {
+        let live = client.call("session.open", json!({"id": id})).await["live"].clone();
+        let all = live["entries"].to_string();
+        if all.contains("Got window completion report.")
+            && all.contains("while Iris was restarting")
+            && live["running"] == false
+        {
+            reported = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        reported,
+        "task that exited during restart window was not reported"
+    );
+
+    // Conversely, a plain shutdown (Cmd+Q without preserve_tasks) still kills local commands.
+    world.server.push(reply(vec![call(
+        "exec_command",
+        json!({"command": "echo $$ > plain.pid; sleep 60", "background": true}),
+    )]));
+    world.server.push(reply(vec![text("Started long sleep.")]));
+    client
+        .call("session.send", json!({"id": id, "text": "sleep"}))
+        .await;
+    let plain_pid = wait_pid(&world.path("project/plain.pid")).await;
+    for _ in 0..200 {
+        let live = client.call("session.open", json!({"id": id})).await["live"].clone();
+        if live["running"] == false && live["entries"].to_string().contains("Started long sleep.") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    drop(client);
+    world.stop().await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_ne!(
+        unsafe { libc::kill(plain_pid, 0) },
+        0,
+        "plain shutdown must kill local background commands"
+    );
     assert_eq!(world.server.violations(), Vec::<String>::new());
 }

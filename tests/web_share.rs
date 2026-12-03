@@ -518,3 +518,173 @@ async fn web_share_self_signed_https() {
 
     owner.call("share.stop", json!({})).await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn web_share_http_file_upload_and_streaming_download() {
+    let world = World::new(Protocol::Anthropic).await;
+    let mut owner = world.client().await;
+    let session = owner
+        .call("sessions.create", json!({"cwd": world.project()}))
+        .await;
+    let session_id = session["id"].as_str().unwrap().to_string();
+
+    // Plant a project file to download inline & as attachment.
+    let proj_file = world.path("project/report.html");
+    std::fs::write(&proj_file, "<h1>Hello Web</h1>").unwrap();
+
+    let started = owner
+        .call("share.start", json!({"mode": "addr", "port": "0"}))
+        .await;
+    let port = started["port"].as_u64().unwrap() as u16;
+    let token = extract_token(started["url"].as_str().unwrap());
+    let origin = format!("http://127.0.0.1:{port}");
+    let http = reqwest::Client::new();
+
+    // 1. Unauthenticated upload/download are rejected with 401.
+    let unauth_up = http
+        .post(format!(
+            "{origin}/api/files/upload?session={session_id}&name=a.bin"
+        ))
+        .header("x-iris-web", "1")
+        .body(vec![1u8, 2, 3])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth_up.status(), 401);
+
+    let unauth_dl = http
+        .get(format!(
+            "{origin}/api/files/download?session={session_id}&path=report.html"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth_dl.status(), 401);
+
+    // Redeem invite as Alice.
+    let redeem = post_redeem(&http, &origin, &token, "Alice").await;
+    assert_eq!(redeem.status(), 200);
+    let cookie = extract_cookie(&redeem);
+
+    // 2. Upload without X-Iris-Web: 1 or cross-origin is refused with 403.
+    let missing_hdr = http
+        .post(format!(
+            "{origin}/api/files/upload?session={session_id}&name=a.bin"
+        ))
+        .header("cookie", &cookie)
+        .header("origin", &origin)
+        .body(vec![1u8, 2, 3])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_hdr.status(), 403);
+
+    let cross_origin = http
+        .post(format!(
+            "{origin}/api/files/upload?session={session_id}&name=a.bin"
+        ))
+        .header("cookie", &cookie)
+        .header("x-iris-web", "1")
+        .header("origin", "https://evil.example.com")
+        .body(vec![1u8, 2, 3])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross_origin.status(), 403);
+
+    // 3. Valid binary upload (including traversal characters in name -> sanitized).
+    let payload: Vec<u8> = (0..128_000).map(|i| (i % 251) as u8).collect();
+    let up = http
+        .post(format!(
+            "{origin}/api/files/upload?session={session_id}&name=..%2F..%2Fsample.bin"
+        ))
+        .header("cookie", &cookie)
+        .header("x-iris-web", "1")
+        .header("origin", &origin)
+        .body(payload.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(up.status(), 200);
+    let uploaded = resp_json(up).await;
+    let uploaded_path = uploaded["path"].as_str().unwrap();
+    assert_eq!(uploaded["name"], "sample.bin");
+    assert_eq!(uploaded["size"], payload.len());
+    assert!(uploaded_path.contains("/uploads/"));
+    assert_eq!(std::fs::read(uploaded_path).unwrap(), payload);
+
+    // 4. Streaming download of the uploaded file returns exact bytes + attachment disposition.
+    let dl_up = http
+        .get(format!(
+            "{origin}/api/files/download?session={session_id}&path={}",
+            uploaded_path.replace('/', "%2F")
+        ))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dl_up.status(), 200);
+    let disp = dl_up
+        .headers()
+        .get("content-disposition")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(disp.starts_with("attachment;"), "{disp}");
+    assert_eq!(dl_up.bytes().await.unwrap().as_ref(), payload.as_slice());
+
+    // 5. Inline preview of project HTML returns inline disposition + sandbox CSP + right MIME.
+    let dl_inline = http
+        .get(format!(
+            "{origin}/api/files/download?session={session_id}&path=report.html&inline=1"
+        ))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dl_inline.status(), 200);
+    assert!(
+        dl_inline
+            .headers()
+            .get("content-type")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("text/html")
+    );
+    assert!(
+        dl_inline
+            .headers()
+            .get("content-disposition")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("inline;")
+    );
+    assert_eq!(
+        dl_inline
+            .headers()
+            .get("content-security-policy")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "sandbox"
+    );
+    assert_eq!(dl_inline.text().await.unwrap(), "<h1>Hello Web</h1>");
+
+    // 6. Path traversal outside session workspace/uploads/outputs is rejected with 403.
+    let share_json = world.path("data/share.json");
+    let escape = http
+        .get(format!(
+            "{origin}/api/files/download?session={session_id}&path={}",
+            share_json.display().to_string().replace('/', "%2F")
+        ))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(escape.status(), 403);
+
+    owner.call("share.stop", json!({})).await;
+}

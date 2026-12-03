@@ -27,7 +27,9 @@ use super::cron::CronStore;
 use super::host::{Host, lock};
 use super::info::{self, Info};
 use super::remote::Remotes;
+use super::requests::RequestStore;
 use super::share::{ShareManager, WebVisitor};
+use super::side_chat::SideChatStore;
 use super::terminal;
 
 struct Client {
@@ -101,14 +103,20 @@ pub struct Hub {
     pub pushed: Mutex<Option<Pushed>>,
     /// Persistent Agent-created cron schedules.
     pub crons: Arc<CronStore>,
+    /// Persistent multi-user async Request state machine.
+    pub requests: Arc<RequestStore>,
     /// Whole-host Web Share state, auth, rate-limiting and live presence.
     pub share: Arc<ShareManager>,
+    /// Side Chat (Team chat persistence & read-only Ask aside).
+    pub side_chat: Arc<SideChatStore>,
     /// The update-resume marker consumed by this daemon at startup (for the UI toast).
     last_resume: Mutex<Option<super::update_resume::ResumeMarker>>,
     /// Flips to true once `remote.configure` has delivered pushed settings.
     configured: tokio::sync::watch::Sender<bool>,
     /// The checksum of the program this daemon started from.
     pub build: String,
+    /// Set by `shutdown(preserve_tasks: true)` so detached background commands survive exit.
+    pub preserve_tasks: std::sync::atomic::AtomicBool,
     /// Cancelled when the daemon should exit.
     pub shutdown: CancellationToken,
 }
@@ -116,6 +124,7 @@ pub struct Hub {
 impl Hub {
     pub fn new(home: Home) -> Arc<Hub> {
         let crons = CronStore::load(&home);
+        let requests = RequestStore::load(&home);
         let share = ShareManager::load(&home);
         let (configured, _) = tokio::sync::watch::channel(false);
         Arc::new(Hub {
@@ -127,13 +136,16 @@ impl Hub {
             remotes: Remotes::default(),
             pushed: Mutex::default(),
             crons,
+            requests,
             share,
+            side_chat: Arc::new(SideChatStore::default()),
             last_resume: Mutex::default(),
             configured,
             build: std::env::current_exe()
                 .and_then(std::fs::read)
                 .map(|bytes| super::remote::checksum(&bytes))
                 .unwrap_or_default(),
+            preserve_tasks: std::sync::atomic::AtomicBool::new(false),
             shutdown: CancellationToken::new(),
         })
     }
@@ -256,6 +268,24 @@ impl Hub {
         }
     }
 
+    /// Broadcasts only to connected web visitors, never to desktop owner clients.
+    pub fn broadcast_visitors(&self, message: &Value) {
+        let text = message.to_string();
+        for client in lock(&self.clients).values() {
+            if client.visitor.is_some() {
+                let _ = client.out.send(text.clone());
+            }
+        }
+    }
+
+    pub fn requests_changed(self: &Arc<Self>) {
+        // Desktop owners see local + SSH-remote requests; web visitors see only this host.
+        let owner_msg = json!({"event": "requests", "data": self.requests.list_json(self, true)});
+        let web_msg = json!({"event": "requests", "data": self.requests.list_json(self, false)});
+        self.broadcast_owners(&owner_msg);
+        self.broadcast_visitors(&web_msg);
+    }
+
     /// The host of a session, loading it on first use.
     pub fn host(self: &Arc<Self>, id: &str) -> Result<Arc<Host>, String> {
         let mut hosts = lock(&self.hosts);
@@ -293,11 +323,15 @@ impl Hub {
     }
 
     /// All configured `(provider, model_id, display_name)` entries, for the
-    /// system prompt's model list.
+    /// system prompt's model list and live change detection.
     pub fn configured_models(&self) -> Vec<(String, String, Option<String>)> {
         let Ok(config) = self.config() else {
             return Vec::new();
         };
+        Self::models_from_config(&config)
+    }
+
+    fn models_from_config(config: &Config) -> Vec<(String, String, Option<String>)> {
         let mut out = Vec::new();
         for (provider_name, provider) in &config.providers {
             if provider.models.is_empty() {
@@ -309,7 +343,10 @@ impl Hub {
                     out.push((
                         provider_name.clone(),
                         model.id.clone(),
-                        model.name.clone().filter(|n| !n.is_empty()),
+                        model
+                            .name
+                            .clone()
+                            .filter(|n| !n.is_empty() && n != &model.id),
                     ));
                 }
             }
@@ -418,7 +455,8 @@ impl Hub {
     }
 
     /// Resolves `(provider, model, thinking, speed)` for spawning a child session,
-    /// allowing cross-provider and cross-model delegation.
+    /// allowing cross-provider and cross-model delegation with case-insensitive
+    /// matching and full configured model hints on mismatch.
     fn resolve_spawn_target(
         &self,
         parent: &Info,
@@ -427,73 +465,144 @@ impl Hub {
         asked_effort: Option<&str>,
     ) -> Result<(Target, String, String), String> {
         let config = self.config()?;
-        let provider_name = match (asked_provider, asked_model) {
-            (Some(p), _) => {
-                if !config.providers.contains_key(p) {
-                    let available: Vec<&str> =
-                        config.providers.keys().map(String::as_str).collect();
-                    return Err(format!(
-                        "unknown provider `{p}`. Configured providers: {}",
-                        available.join(", ")
-                    ));
-                }
-                p.to_string()
+        let all_models = Self::models_from_config(&config);
+        let all_models_hint = || {
+            let lines = prompt::models_list_lines(&all_models);
+            if lines.is_empty() {
+                "(none configured)".to_string()
+            } else {
+                lines.trim_end().to_string()
+            }
+        };
+
+        let (provider_name, resolved_model) = match (asked_provider, asked_model) {
+            (Some(p), asked_model) => {
+                let matched_provider = if config.providers.contains_key(p) {
+                    p.to_string()
+                } else {
+                    let ci: Vec<&String> = config
+                        .providers
+                        .keys()
+                        .filter(|k| k.eq_ignore_ascii_case(p))
+                        .collect();
+                    if ci.len() == 1 {
+                        ci[0].clone()
+                    } else {
+                        return Err(format!(
+                            "unknown provider `{p}`. All configured models:\n{}",
+                            all_models_hint()
+                        ));
+                    }
+                };
+                let (_, found) = config.provider(Some(&matched_provider))?;
+                let model = match asked_model {
+                    Some(m) => {
+                        let provider_models: Vec<(String, Option<String>)> = if found
+                            .models
+                            .is_empty()
+                        {
+                            if found.model.is_empty() {
+                                Vec::new()
+                            } else {
+                                vec![(found.model.clone(), None)]
+                            }
+                        } else {
+                            found
+                                .models
+                                .iter()
+                                .map(|item| {
+                                    (item.id.clone(), item.name.clone().filter(|n| !n.is_empty()))
+                                })
+                                .collect()
+                        };
+                        let exact: Vec<&str> = provider_models
+                            .iter()
+                            .filter(|(id, name)| id == m || name.as_deref() == Some(m))
+                            .map(|(id, _)| id.as_str())
+                            .collect();
+                        if exact.len() == 1 {
+                            exact[0].to_string()
+                        } else if !exact.is_empty() {
+                            return Err(format!(
+                                "model `{m}` is ambiguous in provider `{matched_provider}`. All configured models:\n{}",
+                                all_models_hint()
+                            ));
+                        } else {
+                            let ci: Vec<&str> = provider_models
+                                .iter()
+                                .filter(|(id, name)| {
+                                    id.eq_ignore_ascii_case(m)
+                                        || name
+                                            .as_deref()
+                                            .is_some_and(|n| n.eq_ignore_ascii_case(m))
+                                })
+                                .map(|(id, _)| id.as_str())
+                                .collect();
+                            if ci.len() == 1 {
+                                ci[0].to_string()
+                            } else if provider_models.is_empty() {
+                                m.to_string()
+                            } else {
+                                return Err(format!(
+                                    "provider `{matched_provider}` has no model `{m}`. All configured models:\n{}",
+                                    all_models_hint()
+                                ));
+                            }
+                        }
+                    }
+                    None if matched_provider != parent.provider => found.model.clone(),
+                    None => parent.model.clone(),
+                };
+                (matched_provider, model)
             }
             (None, Some(m)) => {
-                // Prefer the parent's provider if it has this model; otherwise look
-                // across all configured providers for a matching model id or name.
-                let parent_has = config.providers.get(&parent.provider).is_some_and(|p| {
-                    p.model == m
-                        || p.listed(m).is_some()
-                        || p.models.iter().any(|item| item.name.as_deref() == Some(m))
-                });
-                if parent_has {
-                    parent.provider.clone()
+                // First look for exact matches across all configured providers, then
+                // fall back to case-insensitive matching on model ID or display name.
+                let exact: Vec<&(String, String, Option<String>)> = all_models
+                    .iter()
+                    .filter(|(_, id, name)| id == m || name.as_deref() == Some(m))
+                    .collect();
+                let candidates = if !exact.is_empty() {
+                    exact
                 } else {
-                    let matches: Vec<&str> = config
-                        .providers
+                    all_models
                         .iter()
-                        .filter(|(_, p)| {
-                            p.model == m
-                                || p.listed(m).is_some()
-                                || p.models.iter().any(|item| item.name.as_deref() == Some(m))
+                        .filter(|(_, id, name)| {
+                            id.eq_ignore_ascii_case(m)
+                                || name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(m))
                         })
-                        .map(|(name, _)| name.as_str())
+                        .collect()
+                };
+                if candidates.len() == 1 {
+                    (candidates[0].0.clone(), candidates[0].1.clone())
+                } else if candidates.len() > 1 {
+                    let parent_matches: Vec<_> = candidates
+                        .iter()
+                        .filter(|(p, _, _)| p == &parent.provider)
                         .collect();
-                    if matches.len() == 1 {
-                        matches[0].to_string()
+                    if parent_matches.len() == 1 {
+                        (parent_matches[0].0.clone(), parent_matches[0].1.clone())
                     } else {
-                        parent.provider.clone()
+                        let matched_providers: Vec<&str> =
+                            candidates.iter().map(|(p, _, _)| p.as_str()).collect();
+                        return Err(format!(
+                            "model `{m}` matches multiple providers ({}). Pass `provider` explicitly. All configured models:\n{}",
+                            matched_providers.join(", "),
+                            all_models_hint()
+                        ));
                     }
+                } else {
+                    return Err(format!(
+                        "unknown model `{m}`. All configured models:\n{}",
+                        all_models_hint()
+                    ));
                 }
             }
-            (None, None) => parent.provider.clone(),
+            (None, None) => (parent.provider.clone(), parent.model.clone()),
         };
 
         let (_, mut found) = config.provider(Some(&provider_name))?;
         let switching_provider = provider_name != parent.provider;
-        let resolved_model = match asked_model {
-            Some(m) => {
-                if let Some(listed) = found
-                    .models
-                    .iter()
-                    .find(|item| item.id == m || item.name.as_deref() == Some(m))
-                {
-                    listed.id.clone()
-                } else if found.models.is_empty() || found.model == m {
-                    m.to_string()
-                } else {
-                    let listed: Vec<&str> =
-                        found.models.iter().map(|item| item.id.as_str()).collect();
-                    return Err(format!(
-                        "provider `{provider_name}` has no model `{m}`. Available models: {}",
-                        listed.join(", ")
-                    ));
-                }
-            }
-            None if switching_provider => found.model.clone(),
-            None => parent.model.clone(),
-        };
         if !resolved_model.is_empty() {
             found.select(&resolved_model);
         }
@@ -568,8 +677,6 @@ impl Hub {
         } else {
             ("Child session".to_string(), false)
         };
-        let description: String = req.description.trim().chars().take(240).collect();
-
         let (child_id, created_ms) = if req.fork {
             let snapshot = parent_host.sent_snapshot();
             let id = match snapshot {
@@ -620,11 +727,15 @@ impl Hub {
         };
 
         let now = crate::util::unix_millis();
+        let child_requester = req
+            .requester
+            .clone()
+            .or_else(|| parent_info.requester.clone());
         let info = Info {
             id: child_id.clone(),
             parent_id: Some(parent_info.id.clone()),
             title: title.clone(),
-            description,
+            description: String::new(),
             renamed,
             created: created_ms,
             updated: now,
@@ -636,6 +747,7 @@ impl Hub {
             speed,
             archived: false,
             forked_from: req.fork.then(|| parent_info.id.clone()),
+            requester: child_requester.clone(),
             goal: None,
         };
         info::save(&self.home, &info).map_err(|error| error.to_string())?;
@@ -667,6 +779,7 @@ impl Hub {
                     task: format!("session:{}", info.id),
                     text: notice_text,
                     wake: false,
+                    for_users: info.requester.iter().cloned().collect(),
                 },
             );
         }
@@ -678,9 +791,13 @@ impl Hub {
             } else {
                 prompt_trimmed.to_string()
             };
-            child_host
-                .send_internal(Outgoing::from(first), false)
-                .await?;
+            let mut outgoing = Outgoing::from(first);
+            if let Some(req_name) = child_requester
+                && req_name != "Owner"
+            {
+                outgoing.sender = Some(req_name);
+            }
+            child_host.send_internal(outgoing, false).await?;
         }
 
         Ok(info)
@@ -746,15 +863,13 @@ impl Hub {
         Ok(format!("Stopped child session {id}."))
     }
 
-    /// Updates a session's title/description from an Agent tool call. The caller
-    /// may rename itself or any strict descendant; running sessions are not
-    /// interrupted.
+    /// Updates a session's title from an Agent tool call. The caller may rename
+    /// itself or any strict descendant; running sessions are not interrupted.
     pub async fn update_session_meta(
         self: &Arc<Self>,
         caller_id: &str,
         id: &str,
-        title: Option<String>,
-        description: Option<String>,
+        title: String,
     ) -> Result<String, String> {
         let infos = self.all_infos();
         if !infos.contains_key(id) {
@@ -768,22 +883,13 @@ impl Hub {
         let host = self.host(id)?;
         let updated = host
             .update_info(|info| {
-                if let Some(title) = &title {
-                    info.title = title.chars().take(120).collect();
-                    info.renamed = true;
-                }
-                if let Some(description) = &description {
-                    info.description = description.chars().take(240).collect();
-                }
+                info.title = title.chars().take(120).collect();
+                info.renamed = true;
             })
             .map(|_| host.info())?;
         Ok(format!(
-            "Updated session `{id}`: title \"{}\"{}",
-            updated.title,
-            description
-                .as_ref()
-                .map(|d| format!(", description \"{}\"", d))
-                .unwrap_or_default()
+            "Updated session `{id}`: title \"{}\"",
+            updated.title
         ))
     }
 
@@ -873,11 +979,167 @@ impl Hub {
                     task: format!("session:{}", info.id),
                     text,
                     wake: true,
+                    for_users: info.requester.iter().cloned().collect(),
                 },
             );
         }
         self.sessions_changed();
+        if self.requests.reconcile(self) {
+            self.requests_changed();
+        }
         Ok((removed_root, count))
+    }
+
+    /// Maximum relative height of the subtree rooted at `node` (0 for a leaf).
+    fn subtree_height(infos: &HashMap<String, Info>, node: &str) -> usize {
+        let mut children_map: HashMap<&str, Vec<&str>> = HashMap::new();
+        for info in infos.values() {
+            if let Some(parent) = info.parent_id.as_deref() {
+                children_map
+                    .entry(parent)
+                    .or_default()
+                    .push(info.id.as_str());
+            }
+        }
+        fn depth_of<'a>(
+            id: &'a str,
+            children_map: &HashMap<&'a str, Vec<&'a str>>,
+            seen: &mut HashSet<&'a str>,
+        ) -> usize {
+            if !seen.insert(id) {
+                return 0;
+            }
+            let max_child = children_map
+                .get(id)
+                .map(|kids| {
+                    kids.iter()
+                        .map(|kid| 1 + depth_of(kid, children_map, seen))
+                        .max()
+                        .unwrap_or(0)
+                })
+                .unwrap_or(0);
+            seen.remove(id);
+            max_child
+        }
+        let mut seen = HashSet::new();
+        depth_of(node, &children_map, &mut seen)
+    }
+
+    /// Root-only tree reorganization: moves `id` under `new_parent_id` without
+    /// stopping or interrupting `id`, verifying ownership, acyclicity, and the
+    /// 3-level (`MAX_DEPTH == 2`) depth limit.
+    pub async fn reparent_session(
+        self: &Arc<Self>,
+        caller_id: &str,
+        id: &str,
+        new_parent_id: &str,
+        note: Option<String>,
+    ) -> Result<String, String> {
+        let infos = self.all_infos();
+        let caller = infos
+            .get(caller_id)
+            .ok_or_else(|| format!("there is no session with id `{caller_id}`"))?;
+        if caller.parent_id.is_some() {
+            return Err("only the root session may call reparent_session".into());
+        }
+        if id == caller_id {
+            return Err("cannot reparent the root session itself".into());
+        }
+        if !infos.contains_key(id) {
+            return Err(format!("there is no session with id `{id}`"));
+        }
+        if !Self::is_descendant(&infos, caller_id, id) {
+            return Err(format!(
+                "session `{id}` is not a descendant of this root session"
+            ));
+        }
+        if !infos.contains_key(new_parent_id) {
+            return Err(format!("there is no session with id `{new_parent_id}`"));
+        }
+        if new_parent_id != caller_id && !Self::is_descendant(&infos, caller_id, new_parent_id) {
+            return Err(format!(
+                "target parent `{new_parent_id}` is not in this session tree"
+            ));
+        }
+        if new_parent_id == id || Self::is_descendant(&infos, id, new_parent_id) {
+            return Err(format!(
+                "cannot reparent `{id}` under itself or one of its own descendants (`{new_parent_id}`)"
+            ));
+        }
+        let (_, new_parent_depth) = Self::root_and_depth(&infos, new_parent_id);
+        let moved_height = Self::subtree_height(&infos, id);
+        if new_parent_depth + 1 + moved_height > MAX_DEPTH {
+            return Err(format!(
+                "reparenting `{id}` under `{new_parent_id}` would reach depth {}, exceeding the maximum tree depth ({MAX_DEPTH}, 3 levels total: root → level-1 lead → level-2 worker)",
+                new_parent_depth + 1 + moved_height
+            ));
+        }
+
+        let old_parent_id = infos[id].parent_id.clone();
+        if old_parent_id.as_deref() == Some(new_parent_id) {
+            return Ok(format!(
+                "Session `{id}` is already under `{new_parent_id}`."
+            ));
+        }
+
+        let target_host = self.host(id)?;
+        target_host.update_info(|info| {
+            info.parent_id = Some(new_parent_id.to_string());
+        })?;
+        let moved_info = target_host.info();
+        let moved_title = if moved_info.title.is_empty() {
+            "Untitled"
+        } else {
+            moved_info.title.as_str()
+        };
+
+        // Notify the new parent (when not root) to take ownership of this child.
+        if new_parent_id != caller_id {
+            let summary = format!(
+                "Root session reassigned child session \"{moved_title}\" ({id}) under you. Its future reports will arrive here automatically."
+            );
+            let text = format_session_event(
+                &moved_info,
+                "reparented",
+                "agent",
+                &summary,
+                None,
+                note.as_deref(),
+            );
+            self.notify_parent(
+                new_parent_id,
+                TaskNotice {
+                    task: format!("reparent:{id}"),
+                    text,
+                    wake: false,
+                    for_users: moved_info.requester.iter().cloned().collect(),
+                },
+            );
+        }
+
+        // Notify the previous parent (when not root) passively that the child moved out.
+        if let Some(old_pid) = old_parent_id.as_deref()
+            && old_pid != caller_id
+        {
+            let summary = format!(
+                "Root session moved child session \"{moved_title}\" ({id}) out from under you to `{new_parent_id}`."
+            );
+            let text =
+                format_session_event(&moved_info, "reparented", "agent", &summary, None, None);
+            self.notify_parent(
+                old_pid,
+                TaskNotice {
+                    task: format!("reparent:{id}"),
+                    text,
+                    wake: false,
+                    for_users: moved_info.requester.iter().cloned().collect(),
+                },
+            );
+        }
+
+        Ok(format!(
+            "Moved session `{id}` (\"{moved_title}\") under `{new_parent_id}` without interrupting it."
+        ))
     }
 
     /// Deletes a strict descendant session on behalf of an Agent tool call.
@@ -961,13 +1223,8 @@ impl Hub {
             } else {
                 &info.title
             };
-            let desc = if info.description.is_empty() {
-                String::new()
-            } else {
-                format!(" — {}", info.description)
-            };
             lines.push(format!(
-                "{indent}- {id}{marker} [{state}] \"{title}\" ({}/{}){desc}",
+                "{indent}- {id}{marker} [{state}] \"{title}\" ({}/{})",
                 info.provider, info.model
             ));
             if let Some(children) = children_map.get(&id) {
@@ -1150,16 +1407,12 @@ impl SessionTree for HubTree {
         &self,
         caller_id: &str,
         id: &str,
-        title: Option<String>,
-        description: Option<String>,
+        title: String,
     ) -> BoxFuture<'_, Result<String, String>> {
         let hub = self.0.clone();
         let caller_id = caller_id.to_string();
         let id = id.to_string();
-        Box::pin(async move {
-            hub.update_session_meta(&caller_id, &id, title, description)
-                .await
-        })
+        Box::pin(async move { hub.update_session_meta(&caller_id, &id, title).await })
     }
 
     fn delete(&self, caller_id: &str, id: &str) -> BoxFuture<'_, Result<String, String>> {
@@ -1167,6 +1420,27 @@ impl SessionTree for HubTree {
         let caller_id = caller_id.to_string();
         let id = id.to_string();
         Box::pin(async move { hub.delete_descendant(&caller_id, &id).await })
+    }
+
+    fn reparent(
+        &self,
+        caller_id: &str,
+        id: &str,
+        new_parent_id: &str,
+        note: Option<String>,
+    ) -> BoxFuture<'_, Result<String, String>> {
+        let hub = self.0.clone();
+        let caller_id = caller_id.to_string();
+        let id = id.to_string();
+        let new_parent_id = new_parent_id.to_string();
+        Box::pin(async move {
+            hub.reparent_session(&caller_id, &id, &new_parent_id, note)
+                .await
+        })
+    }
+
+    fn configured_models(&self) -> Vec<(String, String, Option<String>)> {
+        self.0.configured_models()
     }
 }
 

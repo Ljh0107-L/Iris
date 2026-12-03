@@ -16,7 +16,7 @@ use super::remote::{self, SEPARATOR};
 use super::ssh;
 
 /// Methods without a conversation that can still be asked of a host.
-const ASK_A_HOST: [&str; 16] = [
+const ASK_A_HOST: [&str; 18] = [
     "sessions.create",
     "sessions.spawn",
     "files.search",
@@ -33,6 +33,8 @@ const ASK_A_HOST: [&str; 16] = [
     "share.revoke",
     "presence.get",
     "presence.update",
+    "team.list",
+    "team.send",
 ];
 const MAX_UPLOAD_BYTES: u64 = 20 * 1024 * 1024;
 const MAX_FOLDERS: usize = 1000;
@@ -72,6 +74,9 @@ pub async fn route(
     let Some(host) = host else {
         return Ok(false);
     };
+    if hub.web_visitor(client).is_some() {
+        return Err("web visitors may only access this host".into());
+    }
     if let Some(object) = params.as_object_mut() {
         object.remove("host");
     }

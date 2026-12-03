@@ -150,7 +150,18 @@ function userBlock(id, at, entry) {
   if (forked) text = forked[1];
   const attached = ATTACHED.exec(text);
   if (attached) { files = attached[1].trim().split('\n').map(line => line.replace(/^- /, '')); text = text.slice(0, attached.index); }
-  return { kind: 'user', key: `u${id}`, text, files, images: (entry.images ?? []).map(i => ({ data: i.data, mimeType: i.media_type })), entryId: id, at, ...(entry.kind === 'steer' ? { steer: true } : {}), ...(entry.sender ? { sender: entry.sender } : {}) };
+  return {
+    kind: 'user',
+    key: `u${id}`,
+    text,
+    files,
+    images: (entry.images ?? []).map(i => ({ data: i.data, mimeType: i.media_type })),
+    entryId: id,
+    at,
+    ...(entry.kind === 'steer' ? { steer: true } : {}),
+    ...(entry.sender ? { sender: entry.sender } : {}),
+    ...(entry.for_users?.length ? { forUsers: entry.for_users } : {}),
+  };
 }
 
 // Calls with a card or timeline row of their own instead of a folded step.
@@ -214,6 +225,7 @@ export function newsLabel(news) {
       removed: 'Removed',
       spawned: 'Spawned',
       intervened: 'Stepped into',
+      reparented: 'Reassigned',
     }[eventKind] ?? 'From';
   }
   if (kind === 'subagent') return { running: 'Checking on child', done: 'From', failed: 'Failed', stopped: 'Stopped' }[state];
@@ -231,11 +243,20 @@ export function displayBlocks(t, tools = toolStates(t)) {
   let group = null;
   const flush = () => { if (group) { blocks.push(group); group = null; } };
   const push = block => { flush(); blocks.push(block); };
-  let turn = { key: 'start', texts: [], calls: [] };
+  let turn = { key: 'start', texts: [], calls: [], entryId: null, forUsers: [] };
   const closeTurn = ongoing => {
     const changes = changesOf([{ role: 'assistant', content: turn.calls }], tools);
     const text = turn.texts.join('\n\n').trim();
-    if (!ongoing && (text || changes.length)) blocks.push({ kind: 'usage', key: `usage:${turn.key}`, text, changes });
+    if (!ongoing && (text || changes.length)) {
+      blocks.push({
+        kind: 'usage',
+        key: `usage:${turn.key}`,
+        text,
+        changes,
+        ...(turn.entryId ? { entryId: turn.entryId } : {}),
+        ...(turn.forUsers.length ? { forUsers: [...turn.forUsers] } : {}),
+      });
+    }
   };
   const notes = [...t.notes];
   const notesUpTo = id => {
@@ -265,33 +286,37 @@ export function displayBlocks(t, tools = toolStates(t)) {
         flush();
         // News that arrived at rest starts a turn of its own.
         const opens = wasOver;
-        if (opens) { closeTurn(false); turn = { key: id, texts: [], calls: [] }; }
+        if (opens) { closeTurn(false); turn = { key: id, texts: [], calls: [], entryId: null, forUsers: [] }; }
         over = false;
-        parseNews(entry.text).forEach((news, i) => push({ kind: 'news', key: `news${id}-${i}`, news, ...(opens && !i ? { opens } : {}) }));
+        const forUsers = entry.for_users?.length ? entry.for_users : undefined;
+        parseNews(entry.text).forEach((news, i) => push({ kind: 'news', key: `news${id}-${i}`, entryId: id, news, ...(opens && !i ? { opens } : {}), ...(forUsers ? { forUsers } : {}) }));
       } else if (entry.kind === 'input' || entry.kind === 'steer') {
         flush();
-        if (entry.kind === 'input') { closeTurn(false); turn = { key: id, texts: [], calls: [] }; }
+        if (entry.kind === 'input') { closeTurn(false); turn = { key: id, texts: [], calls: [], entryId: null, forUsers: [] }; }
         push(userBlock(id, at, entry));
       } else if (entry.kind === 'shell') {
-        flush(); closeTurn(false); turn = { key: id, texts: [], calls: [] };
-        push({ kind: 'shell', key: `s${id}`, ...shellRun(entry.text) });
+        flush(); closeTurn(false); turn = { key: id, texts: [], calls: [], entryId: null, forUsers: [] };
+        push({ kind: 'shell', key: `s${id}`, entryId: id, ...shellRun(entry.text) });
       } else if (entry.kind === 'interrupted') push({ kind: 'notice', key: `i${id}`, text: 'Interrupted' });
       else if (entry.kind === 'summary') {
-        flush(); closeTurn(false); turn = { key: id, texts: [], calls: [] };
-        push({ kind: 'compaction', key: `c${id}`, summary: entry.text });
+        flush(); closeTurn(false); turn = { key: id, texts: [], calls: [], entryId: null, forUsers: [] };
+        push({ kind: 'compaction', key: `c${id}`, entryId: id, summary: entry.text });
       } else if (entry.kind === 'goal') {
-        flush(); closeTurn(false); turn = { key: id, texts: [], calls: [] };
+        flush(); closeTurn(false); turn = { key: id, texts: [], calls: [], entryId: null, forUsers: [] };
         const label = entry.text.startsWith('The goal is not marked reached') ? 'Goal, next round' : entry.text.startsWith('Resume working') ? 'Goal resumed' : 'Goal';
-        push({ kind: 'goal', key: `goal${id}`, label, objective: /<goal>\n([\s\S]*?)\n<\/goal>/.exec(entry.text)?.[1] ?? entry.text });
+        push({ kind: 'goal', key: `goal${id}`, entryId: id, label, objective: /<goal>\n([\s\S]*?)\n<\/goal>/.exec(entry.text)?.[1] ?? entry.text });
       } else if (/instruction files (changed|were removed)/.test(entry.text)) push({ kind: 'notice', key: `m${id}`, text: 'Project instructions changed' });
     } else if (entry.role === 'assistant') {
+      const assistantFor = entry.for_users?.length ? entry.for_users : [];
+      for (const u of assistantFor) if (!turn.forUsers.includes(u)) turn.forUsers.push(u);
       entry.blocks.forEach((block, i) => {
         if (block.type === 'text') {
           if (!block.text.trim()) return;
           turn.texts.push(block.text);
-          push({ kind: 'text', key: `t${id}-${i}`, text: block.text });
+          turn.entryId = id;
+          push({ kind: 'text', key: `t${id}-${i}`, entryId: id, text: block.text, ...(assistantFor.length ? { forUsers: assistantFor } : {}) });
         } else if (block.type === 'thinking') {
-          if (block.text.trim()) push({ kind: 'thinking', key: `k${id}-${i}`, text: block.text.trim() });
+          if (block.text.trim()) push({ kind: 'thinking', key: `k${id}-${i}`, entryId: id, text: block.text.trim() });
         } else if (block.type === 'tool_call') addCall(`${id}-${i}`, toCall(block.id, block.name, partialArguments(block.arguments)));
       });
     }
@@ -474,4 +499,100 @@ export function changesOf(messages, tools = {}) {
     }
   }
   return [...byPath.values()];
+}
+
+const isTurnStart = block =>
+  (block.kind === 'user' && !block.steer)
+  || block.opens === true
+  || block.kind === 'goal'
+  || block.kind === 'shell'
+  || block.kind === 'cron_fire'
+  || block.kind === 'update_restart'
+  || block.kind === 'compaction';
+
+/**
+ * Groups display blocks into turns and collapses consecutive turns that do not
+ * belong to `currentUser` into inline expandable summary rows for the `All | Mine`
+ * personal view. Async wake turns carry `forUsers` inherited from their originating
+ * child session or background command, and `resolve_request` replies attribute to
+ * the resolved request's requester.
+ */
+export function partitionTurnsForUser(blocks, currentUser, sessionRequests = [], expandedKeys = new Set()) {
+  if (!blocks.length) return blocks;
+  const reqByEntry = new Map();
+  for (const r of sessionRequests) {
+    if (!r?.requester) continue;
+    if (r.prompt_entry_id) {
+      const list = reqByEntry.get(r.prompt_entry_id) ?? [];
+      list.push(r.requester);
+      reqByEntry.set(r.prompt_entry_id, list);
+    }
+    if (r.answer_entry_id) {
+      const list = reqByEntry.get(r.answer_entry_id) ?? [];
+      list.push(r.requester);
+      reqByEntry.set(r.answer_entry_id, list);
+    }
+  }
+
+  const turns = [];
+  let current = null;
+  const flush = () => {
+    if (current && current.blocks.length) turns.push(current);
+    current = null;
+  };
+
+  for (const block of blocks) {
+    if (!current || isTurnStart(block)) {
+      flush();
+      current = { key: block.key, blocks: [], owners: new Set(), alwaysKeep: block.kind === 'compaction' };
+    }
+    current.blocks.push(block);
+    if (block.kind === 'user') {
+      current.owners.add(block.sender || 'Owner');
+    }
+    if (Array.isArray(block.forUsers)) {
+      for (const u of block.forUsers) if (u) current.owners.add(u);
+    }
+    if (block.entryId && reqByEntry.has(block.entryId)) {
+      for (const u of reqByEntry.get(block.entryId)) current.owners.add(u);
+    }
+  }
+  flush();
+
+  const out = [];
+  let hiddenRun = [];
+  const flushHidden = () => {
+    if (!hiddenRun.length) return;
+    const key = `collapsed:${hiddenRun[0].key}`;
+    const allBlocks = hiddenRun.flatMap(t => t.blocks);
+    if (expandedKeys.has(key)) {
+      out.push(...allBlocks);
+    } else {
+      const senders = [];
+      for (const t of hiddenRun) {
+        for (const u of t.owners) {
+          if (u && u !== currentUser && !senders.includes(u)) senders.push(u);
+        }
+      }
+      out.push({
+        kind: 'collapsed_turns',
+        key,
+        turnCount: hiddenRun.length,
+        senders,
+      });
+    }
+    hiddenRun = [];
+  };
+
+  for (const turn of turns) {
+    const mine = turn.alwaysKeep || turn.owners.has(currentUser);
+    if (mine) {
+      flushHidden();
+      out.push(...turn.blocks);
+    } else {
+      hiddenRun.push(turn);
+    }
+  }
+  flushHidden();
+  return out;
 }

@@ -39,6 +39,7 @@ fn fixture() -> Fixture {
             events,
             from: None,
             from_web: false,
+            requester: None,
         },
     }
 }

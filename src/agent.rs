@@ -104,6 +104,10 @@ pub struct Agent {
     turn_calls: usize,
     /// True when the active turn was initiated or steered by a shared web visitor.
     turn_from_web: bool,
+    /// User display name attributed to the active turn ("Owner" or web visitor name).
+    turn_requester: Option<String>,
+    /// Requesters whose Requests were resolved during this turn (tagged on reply).
+    turn_resolved_for: Vec<String>,
     /// Consecutive failed automatic compactions; the breaker pauses auto-compact.
     compact_failures: u32,
     /// Of the request just made, until its reply is stored.
@@ -231,6 +235,8 @@ impl Agent {
             from,
             turn_calls: 0,
             turn_from_web: false,
+            turn_requester: None,
+            turn_resolved_for: Vec::new(),
             compact_failures: 0,
             metrics: None,
         })
@@ -462,6 +468,7 @@ impl Agent {
             events: self.events.clone(),
             from: None,
             from_web: false,
+            requester: Some("Owner".into()),
         };
         let output = tools::run_user_command(&command, &id, &context).await;
         self.emit(Event::ToolEnd {
@@ -496,13 +503,35 @@ impl Agent {
         if notices.is_empty() {
             return Ok(());
         }
-        self.append_user(tasks::message(&notices), UserKind::Task, Vec::new())
+        let mut for_users: Vec<String> = Vec::new();
+        for notice in &notices {
+            for user in &notice.for_users {
+                if !user.is_empty() && !for_users.contains(user) {
+                    for_users.push(user.clone());
+                }
+            }
+        }
+        if self.turn_requester.is_none() && for_users.len() == 1 {
+            self.turn_requester = Some(for_users[0].clone());
+        }
+        self.append_user_full(
+            tasks::message(&notices),
+            UserKind::Task,
+            Vec::new(),
+            None,
+            for_users,
+        )
     }
 
     fn start_turn(&mut self, message: Option<Outgoing>) -> Result<(), String> {
         self.turn_from_web = false;
+        self.turn_requester = None;
+        self.turn_resolved_for.clear();
+        let _ = self.toolbox.take_resolved_for();
         self.check_instructions()?;
+        self.check_models()?;
         let Some(message) = message else {
+            self.push_open_requests_hint()?;
             return Ok(());
         };
         if message.from_web {
@@ -514,12 +543,57 @@ impl Agent {
         } else {
             UserKind::Input
         };
-        self.append_user_with_sender(message.text, kind, message.images, message.sender)?;
+        let req_user = message.sender.clone().unwrap_or_else(|| "Owner".into());
+        if kind == UserKind::Input {
+            self.turn_requester = Some(req_user.clone());
+        }
+        let for_users = if kind == UserKind::Input {
+            vec![req_user]
+        } else {
+            Vec::new()
+        };
+        self.append_user_full(
+            message.text,
+            kind,
+            message.images,
+            message.sender,
+            for_users,
+        )?;
         if kind == UserKind::Input {
             self.push_skill_hint(&text)?;
         }
+        self.push_open_requests_hint()?;
         self.emit(Event::UserDelivered { text, kind });
         Ok(())
+    }
+
+    /// Appends a brief reminder of open tracked Requests at the start of a turn
+    /// so long-running collaborative work is never forgotten after busy turns.
+    fn push_open_requests_hint(&mut self) -> Result<(), String> {
+        let Some(service) = self.toolbox.request_service() else {
+            return Ok(());
+        };
+        let open = service.open_for_session(self.session.id());
+        if open.is_empty() {
+            return Ok(());
+        }
+        let mut lines = Vec::with_capacity(open.len().min(5));
+        for item in open.iter().take(5) {
+            let extra = if !item.pause_reason.is_empty() {
+                format!(" — {}", item.pause_reason)
+            } else {
+                String::new()
+            };
+            lines.push(format!(
+                "- {} ({}, for {}): {}{}",
+                item.id, item.status, item.requester, item.title, extra
+            ));
+        }
+        let note = format!(
+            "[Open tracked requests — call resolve_request(id, summary) when done, or track_request to update:]\n{}",
+            lines.join("\n")
+        );
+        self.append_user(note, UserKind::Notice, Vec::new())
     }
 
     /// Surface the few skills matching the new message, so a smaller model
@@ -536,6 +610,28 @@ impl Agent {
             hint.push_str(&format!("\n- {}: {}", skill.name, skill.description));
         }
         self.append_user(hint, UserKind::Notice, Vec::new())?;
+        Ok(())
+    }
+
+    /// When configured models change, appends a one-time `<available_models_updated>`
+    /// notice without touching the cached system prompt prefix.
+    fn check_models(&mut self) -> Result<(), String> {
+        let Some(tree) = self.toolbox.session_tree() else {
+            return Ok(());
+        };
+        let current = tree.configured_models();
+        let known = self.session.known_models();
+        if current == known {
+            return Ok(());
+        }
+        // Single-model setups omit the section at creation time; avoid emitting
+        // noise until multiple models exist or a previously multi-model list changed.
+        if known.is_empty() && current.len() <= 1 {
+            return Ok(());
+        }
+        let note = crate::prompt::models_updated_notice(&current);
+        self.append_user(note, UserKind::Notice, Vec::new())?;
+        self.session.set_known_models(current).map_err(storage)?;
         Ok(())
     }
 
@@ -576,15 +672,16 @@ impl Agent {
         kind: UserKind,
         images: Vec<Image>,
     ) -> Result<(), String> {
-        self.append_user_with_sender(text, kind, images, None)
+        self.append_user_full(text, kind, images, None, Vec::new())
     }
 
-    fn append_user_with_sender(
+    fn append_user_full(
         &mut self,
         text: String,
         kind: UserKind,
         images: Vec<Image>,
         sender: Option<String>,
+        for_users: Vec<String>,
     ) -> Result<(), String> {
         let batch = self.session.batch();
         self.append(Entry::User {
@@ -593,6 +690,7 @@ impl Agent {
             batch,
             images,
             sender,
+            for_users,
         })
     }
 
@@ -602,11 +700,14 @@ impl Agent {
                 self.turn_from_web = true;
             }
             let text = message.text.clone();
-            self.append_user_with_sender(
+            let req_user = message.sender.clone().unwrap_or_else(|| "Owner".into());
+            self.turn_requester = Some(req_user.clone());
+            self.append_user_full(
                 message.text,
                 UserKind::Steer,
                 message.images,
                 message.sender,
+                vec![req_user],
             )?;
             self.emit(Event::UserDelivered {
                 text,
@@ -902,11 +1003,17 @@ impl Agent {
                 stop,
                 interrupted,
                 metrics,
+                for_users: self.turn_resolved_for.clone(),
             }))?;
         }
         let count = calls.len();
         self.turn_calls += count;
         let results = runner.finish(calls).await;
+        for user in self.toolbox.take_resolved_for() {
+            if !self.turn_resolved_for.contains(&user) {
+                self.turn_resolved_for.push(user);
+            }
+        }
         for (protocol, model, usage) in self.toolbox.take_spending() {
             self.session
                 .record_usage(protocol, &model, usage, false)
@@ -934,6 +1041,7 @@ impl Agent {
             events: self.events.clone(),
             from: self.from.clone(),
             from_web: self.turn_from_web,
+            requester: self.turn_requester.clone(),
         }
     }
 
@@ -1034,6 +1142,26 @@ impl Agent {
         self.emit(Event::CompactStart);
         let result = self.summarize(stop).await.and_then(|summary| {
             let instructions = self.session.instructions();
+            let open_requests = self
+                .toolbox
+                .request_service()
+                .map(|svc| {
+                    svc.open_for_session(self.session.id())
+                        .into_iter()
+                        .map(|r| {
+                            let extra = if !r.pause_reason.is_empty() {
+                                format!(" — {}", r.pause_reason)
+                            } else {
+                                String::new()
+                            };
+                            format!(
+                                "[{}] ({}, by {}) {}{}",
+                                r.id, r.status, r.requester, r.title, extra
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
             let entry = compact::summary_entry(
                 self.session.history(),
                 &summary,
@@ -1041,6 +1169,7 @@ impl Agent {
                     instructions: (instructions != self.session.meta.instructions)
                         .then_some(instructions),
                     tasks: self.toolbox.tasks.running_lines(),
+                    open_requests,
                     goal: self
                         .control
                         .goal()
@@ -1081,6 +1210,7 @@ impl Agent {
                 batch,
                 images: Vec::new(),
                 sender: None,
+                for_users: Vec::new(),
             };
             // Normally the request only appends to what was already sent.
             let history = match text_budget {

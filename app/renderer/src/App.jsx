@@ -8,6 +8,8 @@ import { Transcript, transcriptBlocks } from './Conversation.jsx';
 import { RightPanel, Speed, contextOf } from './RightPanel.jsx';
 import { RunningPill } from './TasksUI.jsx';
 import { SessionMap } from './SessionMap.jsx';
+import { RequestsView } from './RequestsView.jsx';
+import { SideChatPane } from './SideChatPane.jsx';
 import { SessionSheets } from './SessionSheets.jsx';
 import { SettingsPage } from './Settings.jsx';
 import { ShareModal } from './ShareModal.jsx';
@@ -21,6 +23,7 @@ import {
   api,
   bootstrap,
   closeConfirm,
+  currentUserName,
   dismissNotice,
   getState,
   isSelfPresence,
@@ -38,14 +41,17 @@ import {
   sendMessage,
   set as setStore,
   setFilePaneOpen,
+  setMineOnlyChat,
+  setSideChatOpen,
   setSidebarAuto,
-  setWatchOnly,
   sidebarShown,
   startSession,
   stopSession,
   syncPresence,
+  teamHostKeyOf,
   toggleMap,
   toggleSidebar,
+  totalTeamUnread,
   useStore,
 } from './store.js';
 
@@ -77,7 +83,6 @@ function NewSessionView() {
   const configError = useStore(s => s.configError);
   const home = useStore(s => s.daemon?.home);
   const webMode = useStore(s => s.webMode);
-  const watchOnly = useStore(s => s.watchOnly);
   const ready = providers.length > 0 && !configError;
   return (
     <div className="new-session">
@@ -100,7 +105,7 @@ function NewSessionView() {
         <div className="dock new-session-dock">
           <div className="composer-shell">
             <NewSessionTrayHead />
-            <Composer draftKey="new" cwd={cwd} host={host} autoFocus disabled={!ready || watchOnly} placeholder={watchOnly ? 'Watch mode — click Watch to send messages' : 'Ask anything, @ to mention, / for actions'} onSubmit={startSession} footer={<ComposerBar />} />
+            <Composer draftKey="new" cwd={cwd} host={host} autoFocus disabled={!ready} placeholder="Ask anything, @ to mention, / for actions" onSubmit={startSession} footer={<ComposerBar />} />
           </div>
         </div>
       </div>
@@ -262,8 +267,8 @@ function SessionView({ session }) {
   const transcript = useStore(s => s.transcripts[session.id]) ?? emptyTranscript();
   const rightPanel = useStore(s => s.rightPanel);
   const filePaneOpen = useStore(s => s.filePaneOpen);
+  const sideChatOpen = useStore(s => s.sideChatOpen);
   const terminalOpen = useStore(s => s.terminalOpen);
-  const watchOnly = useStore(s => s.watchOnly);
   const filePaneMax = useStore(s => s.filePaneMax) && filePaneOpen;
   useEffect(() => {
     const onOpen = e => openFile(session.id, e.detail);
@@ -280,8 +285,7 @@ function SessionView({ session }) {
   useEffect(() => { if (findRequest) { setFindOpen(true); setStore({ findRequest: null }); } }, [findRequest]);
   useEscapeStops(session.id, transcript.running || transcript.compacting);
   const pending = transcript.queue.steers.length + transcript.queue.followups.length;
-  const placeholder = watchOnly ? 'Watch mode — click Watch to send messages'
-    : session.offline ? `Waiting for ${session.host}`
+  const placeholder = session.offline ? `Waiting for ${session.host}`
     : transcript.asks.length ? 'Answer above, or type what to do instead'
     : transcript.running ? '↵ to send now · ⇥ to queue · esc to stop' : 'Ask anything, @ to mention, / for actions';
   const empty = transcript.loaded && !transcript.entries.length && !transcript.reply && !transcript.running && !transcript.error && !transcript.notes.length;
@@ -297,13 +301,15 @@ function SessionView({ session }) {
             {session.host && <HostBanner name={session.host} />}
             <GoalBar sessionId={session.id} goal={transcript.goal} />
             <TypingBar session={session} />
-            <Composer sessionId={session.id} draftKey={session.id} key={session.id} running={transcript.running && !session.offline && !watchOnly} pending={pending} autoFocus placeholder={placeholder}
-              disabled={!!session.offline || watchOnly} onSubmit={(text, options) => sendMessage(session.id, text, options)} footer={<ComposerBar session={session} />} />
+            <Composer sessionId={session.id} draftKey={session.id} key={session.id} running={transcript.running && !session.offline} pending={pending} autoFocus placeholder={placeholder}
+              disabled={!!session.offline} onSubmit={(text, options) => sendMessage(session.id, text, options)} footer={<ComposerBar session={session} />} />
           </div>
         </div>
         {terminalOpen && <TerminalPanel session={session} />}
       </div>
-      {filePaneOpen ? <FilePane key={session.id} session={session} /> : rightPanel && <RightPanel session={session} />}
+      {filePaneOpen ? <FilePane key={session.id} session={session} />
+        : sideChatOpen ? <SideChatPane key={`side-${session.id}`} session={session} />
+        : rightPanel && <RightPanel session={session} />}
     </div>
   );
 }
@@ -314,8 +320,9 @@ function ContextPill({ session }) {
   const spent = useStore(s => s.transcripts[session.id]?.spent);
   const rightPanel = useStore(s => s.rightPanel);
   const filePaneOpen = useStore(s => s.filePaneOpen);
+  const sideChatOpen = useStore(s => s.sideChatOpen);
   const context = contextOf(reported);
-  if ((rightPanel && !filePaneOpen) || !context) return null;
+  if ((rightPanel && !filePaneOpen && !sideChatOpen) || !context) return null;
   const percent = Math.round(context.percent);
   return (
     <Trigger width={290} placement="bottom-end" label="Context and token usage" className="header-pill context-pill" title={`Context: ${context.label}`}
@@ -334,15 +341,35 @@ function Header({ session, view }) {
   const sessions = useStore(s => s.sessions);
   const rightPanel = useStore(s => s.rightPanel);
   const filePaneOpen = useStore(s => s.filePaneOpen);
+  const sideChatOpen = useStore(s => s.sideChatOpen);
   const terminalOpen = useStore(s => s.terminalOpen);
   const webMode = useStore(s => s.webMode);
-  const watchOnly = useStore(s => s.watchOnly);
-  const detailsShown = rightPanel && !filePaneOpen;
+  const webVisitor = useStore(s => s.webVisitor);
+  const mineOnlyChat = useStore(s => s.mineOnlyChat);
+  const presence = useStore(s => s.presence);
+  const requests = useStore(s => s.requests);
+  const entries = useStore(s => (session ? s.transcripts[session.id]?.entries : null));
+  const teamUnread = useStore(s => (session ? (s.teamUnread[teamHostKeyOf(s, session)] ?? 0) : totalTeamUnread(s)));
+  const hasRemoteHost = useStore(s => s.ssh.hosts.some(h => h.status === 'connected'));
+  const showWelcomeTeam = webMode || hasRemoteHost || teamUnread > 0 || sideChatOpen;
+  const detailsShown = rightPanel && !filePaneOpen && !sideChatOpen;
   const sidebar = useStore(sidebarShown);
   const anchor = useRef(null);
   const [menu, setMenu] = useState(false);
   const [renaming, setRenaming] = useState(false);
   const [title, setTitle] = useState('');
+
+  const showMineSwitch = useMemo(() => {
+    if (!session) return false;
+    if (webMode || mineOnlyChat) return true;
+    const me = currentUserName({ webMode, webVisitor });
+    const hostKey = presenceHostKey({ webMode }, session);
+    if (presenceEntriesForHost({ presence }, hostKey).length > 1) return true;
+    if (entries?.some(e => e.entry?.role === 'user' && ((e.entry.sender && e.entry.sender !== me) || (e.entry.for_users ?? []).some(u => u && u !== me)))) {
+      return true;
+    }
+    return requests.some(r => r.session_id === session.id && (r.requester || 'Owner') !== me);
+  }, [session, webMode, webVisitor, mineOnlyChat, presence, entries, requests]);
 
   const chain = useMemo(() => {
     if (!session) return [];
@@ -350,7 +377,7 @@ function Header({ session, view }) {
     return index.pathTo(session.id);
   }, [sessions, session?.id]);
 
-  if (view === 'map') {
+  if (view === 'map' || view === 'requests') {
     if (sidebar) return null;
     return (
       <div className="map-floating-sidebar-btn no-drag">
@@ -406,7 +433,7 @@ function Header({ session, view }) {
               className="title-button no-drag"
               onClick={() => setMenu(m => !m)}
               aria-expanded={menu}
-              title={session.description ? `${name} — ${session.description}` : name}
+              title={name}
             >
               <span>{name}</span>
               <Icon name="chevronDown" size={12} />
@@ -418,17 +445,27 @@ function Header({ session, view }) {
         </Popover>
         <div className="main-tools no-drag">
           <PresencePill session={session} />
-          {webMode && (
-            <button
-              type="button"
-              className={`header-pill head-action-pill watch-pill ${watchOnly ? 'on' : ''}`}
-              onClick={() => setWatchOnly(!watchOnly)}
-              aria-pressed={watchOnly}
-              title={watchOnly ? 'Watch mode on (read-only)' : 'Switch to Watch mode (read-only)'}
-            >
-              <Icon name="eye" size={14} />
-              <span>Watch</span>
-            </button>
+          {showMineSwitch && (
+            <div className="head-seg" role="tablist" aria-label="Message filter">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={!mineOnlyChat}
+                className={!mineOnlyChat ? 'on' : ''}
+                onClick={() => setMineOnlyChat(false)}
+              >
+                All
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={mineOnlyChat}
+                className={mineOnlyChat ? 'on' : ''}
+                onClick={() => setMineOnlyChat(true)}
+              >
+                Mine
+              </button>
+            </div>
           )}
           <RunningPill session={session} />
           <ContextPill session={session} />
@@ -437,7 +474,7 @@ function Header({ session, view }) {
             className="header-pill head-action-pill hide-mobile"
             onClick={() => openEditSheet(session.id)}
             aria-label="Edit session"
-            title="Edit title and description"
+            title="Edit title"
           >
             <Icon name="edit" size={13} />
             <span>Edit</span>
@@ -452,23 +489,39 @@ function Header({ session, view }) {
             <Icon name="map" size={14} />
             <span>Map</span>
           </button>
-          <button className={`tool-button hide-mobile ${terminalOpen ? 'on' : ''}`} onClick={() => setStore({ terminalOpen: !terminalOpen })} aria-label="Terminal" aria-pressed={terminalOpen} title="Terminal (⌃`)"><Icon name="terminalPanel" size={16} /></button>
-          <button className={`tool-button hide-mobile ${filePaneOpen ? 'on' : ''}`} onClick={() => setFilePaneOpen(!filePaneOpen)} aria-label="Files" aria-pressed={filePaneOpen} title="Files"><Icon name="folder" size={16} /></button>
-          <button className={`tool-button ${detailsShown ? 'on' : ''}`} onClick={() => setStore({ rightPanel: !detailsShown, filePaneOpen: false, filePaneMax: false })} aria-label="Conversation details" aria-pressed={detailsShown} title="Conversation details"><Icon name="panel" size={16} /></button>
-        </div>
-      </> : webMode ? (
-        <div className="main-tools no-drag">
-          <PresencePill session={null} />
           <button
             type="button"
-            className={`header-pill head-action-pill watch-pill ${watchOnly ? 'on' : ''}`}
-            onClick={() => setWatchOnly(!watchOnly)}
-            aria-pressed={watchOnly}
-            title={watchOnly ? 'Watch mode on (read-only)' : 'Switch to Watch mode (read-only)'}
+            className={`header-pill head-action-pill side-chat-pill ${sideChatOpen ? 'on' : teamUnread > 0 ? 'unread' : ''}`}
+            onClick={() => setSideChatOpen(!sideChatOpen)}
+            aria-label="Side Chat"
+            aria-pressed={sideChatOpen}
+            title="Side Chat (Ask aside & Team chat)"
           >
-            <Icon name="eye" size={14} />
-            <span>Watch</span>
+            <Icon name="sideChat" size={14} />
+            <span>Side Chat</span>
+            {!sideChatOpen && teamUnread > 0 && <span className="side-chat-badge">{teamUnread}</span>}
           </button>
+          <button className={`tool-button hide-mobile ${terminalOpen ? 'on' : ''}`} onClick={() => setStore({ terminalOpen: !terminalOpen })} aria-label="Terminal" aria-pressed={terminalOpen} title="Terminal (⌃`)"><Icon name="terminalPanel" size={16} /></button>
+          <button className={`tool-button hide-mobile ${filePaneOpen ? 'on' : ''}`} onClick={() => setFilePaneOpen(!filePaneOpen)} aria-label="Files" aria-pressed={filePaneOpen} title="Files"><Icon name="folder" size={16} /></button>
+          <button className={`tool-button ${detailsShown ? 'on' : ''}`} onClick={() => setStore({ rightPanel: !detailsShown, filePaneOpen: false, filePaneMax: false, sideChatOpen: false })} aria-label="Conversation details" aria-pressed={detailsShown} title="Conversation details"><Icon name="panel" size={16} /></button>
+        </div>
+      </> : (webMode || showWelcomeTeam) ? (
+        <div className="main-tools no-drag">
+          {webMode && <PresencePill session={null} />}
+          {showWelcomeTeam && (
+            <button
+              type="button"
+              className={`header-pill head-action-pill side-chat-pill ${sideChatOpen ? 'on' : teamUnread > 0 ? 'unread' : ''}`}
+              onClick={() => setSideChatOpen(!sideChatOpen, 'team')}
+              aria-label="Team Chat"
+              aria-pressed={sideChatOpen}
+              title="Team Chat"
+            >
+              <Icon name="sideChat" size={14} />
+              <span>Team</span>
+              {!sideChatOpen && teamUnread > 0 && <span className="side-chat-badge">{teamUnread}</span>}
+            </button>
+          )}
         </div>
       ) : null}
     </header>
@@ -485,7 +538,8 @@ export function App() {
   const sidebar = useStore(sidebarShown);
   useEffect(() => { bootstrap().catch(e => notify(e.message, 'error')); }, []);
   const width = useWindowWidth();
-  const sideOpen = useStore(s => s.view === 'session' && (s.rightPanel || s.filePaneOpen));
+  const sideChatOpen = useStore(s => s.sideChatOpen);
+  const sideOpen = useStore(s => s.sideChatOpen || (s.view === 'session' && (s.rightPanel || s.filePaneOpen)));
   const peek = useStore(s => s.sidebarAuto && s.sidebarPeek);
   useEffect(() => setSidebarAuto(width < (sideOpen ? 1180 : 860)), [width, sideOpen]);
   useEffect(() => {
@@ -517,7 +571,9 @@ export function App() {
   }, [ready, view, activeId, webMode, hostsShareKey, sharesActiveKey]);
   useEffect(() => {
     const base = webMode && webHost ? `Iris · ${webHost}` : 'Iris';
-    document.title = view === 'map' ? `${base} — Map` : (session?.title || base);
+    document.title = view === 'map' ? `${base} — Map`
+      : view === 'requests' ? `${base} — Requests`
+      : (session?.title || base);
   }, [view, session?.title, webMode, webHost]);
   const connection = useStore(s => s.connection);
   if (!ready) return <div className="app loading">{!connection.connected && <div className="block-error">{connection.message}</div>}</div>;
@@ -528,9 +584,11 @@ export function App() {
       <main className="main">
         <Header session={session} view={view} />
         {view === 'map' ? <SessionMap />
+          : view === 'requests' ? <RequestsView />
           : session ? <SessionView key={session.id} session={session} />
           : <NewSessionView />}
       </main>
+      {view !== 'session' && sideChatOpen && <SideChatPane session={null} />}
       {settingsOpen && <SettingsPage />}
       <ShareModal />
       <SessionSheets />

@@ -255,7 +255,6 @@ fn common() -> Vec<ToolSpec> {
             SPAWN_SESSION,
             json!({
                 "title": {"type": "string", "description": "Short name for the child session (a few words, in the user's language)."},
-                "description": {"type": "string", "description": "One-line summary of what this child session is responsible for."},
                 "prompt": {"type": "string", "description": "The full task message to send to the child session, including what to report back."},
                 "fork": {"type": "boolean", "description": "When true, copies this session's conversation history so the child starts with your context and shares prompt cache. Default false."},
                 "provider": {"type": "string", "description": "Optional provider name from Available models; defaults to this session's provider."},
@@ -281,19 +280,18 @@ fn common() -> Vec<ToolSpec> {
         ),
         spec(
             "list_sessions",
-            "List the sessions in the current session tree (ids, parent_ids, titles, descriptions, models and states).",
+            "List the sessions in the current session tree (ids, parent_ids, titles, models and states).",
             json!({}),
             &[],
         ),
         spec(
             "update_session_meta",
-            "Rename a session and/or set its one-line description. With no `id` it updates THIS session; with an `id` it updates that session, which must be this session or a descendant in your tree. Safe to call on a session that is currently running: it only changes the title/description shown in the sidebar and Map and never interrupts the turn. Keep titles short (a few words, readable on a Map card) and put scope/goal in the description. Use it when a spawned session's work becomes clear, including the running children you delegated.",
+            "Rename a session. With no `id` it renames THIS session; with an `id` it renames that session, which must be this session or a descendant in your tree. Safe to call on a session that is currently running: it only changes the title shown in the sidebar and Map and never interrupts the turn. Keep titles short (a few words, readable on a Map card). Use it when a spawned session's work becomes clear, including the running children you delegated.",
             json!({
                 "id": {"type": "string", "description": "Session id to update; omit for the current session."},
                 "title": {"type": "string", "description": "New short title (at most 120 characters)."},
-                "description": {"type": "string", "description": "One-line summary of the session's purpose (at most 240 characters). Pass \"\" to clear."},
             }),
-            &[],
+            &["title"],
         ),
         spec(
             "delete_session",
@@ -302,6 +300,16 @@ fn common() -> Vec<ToolSpec> {
                 "id": {"type": "string", "description": "Descendant session id to delete (from list_sessions or spawn_session)."},
             }),
             &["id"],
+        ),
+        spec(
+            "reparent_session",
+            "Root session only: move an existing descendant session under a new parent within your tree without stopping or interrupting it. Subsequent reports from the moved session automatically route to its new parent. The resulting tree must stay within 3 levels (root → level-1 lead → level-2 worker; max depth 2).",
+            json!({
+                "id": {"type": "string", "description": "Descendant session id to move."},
+                "new_parent_id": {"type": "string", "description": "Target parent session id within this tree (may be the root itself or a level-1 lead)."},
+                "note": {"type": "string", "description": "Optional one-line handoff note delivered to the new parent."},
+            }),
+            &["id", "new_parent_id"],
         ),
         spec(
             "cron_create",
@@ -338,7 +346,7 @@ fn common() -> Vec<ToolSpec> {
 /// In daemon mode, child sessions are full first-class sessions that can nest.
 pub const NOT_FOR_SUBAGENTS: [&str; 2] = ["ask_user", "update_goal"];
 
-const SPAWN_SESSION: &str = "Create and start a child session in the background. Every child is a full first-class session (there are no agent types): it has its own persistent history, full tool access, can spawn further child sessions (up to depth 4), and can run on any configured provider/model.
+const SPAWN_SESSION: &str = "Create and start a child session in the background. Every child is a full first-class session (there are no agent types): it has its own persistent history, full tool access, can spawn further child sessions up to 3 levels total (depth 0 root → depth 1 lead → depth 2 worker), and can run on any configured provider/model.
 
 You get its session id immediately; its final reply arrives later as a session report (starting a new turn if you have ended yours). Never poll or wait with sleep: carry on with independent work, or end your turn.
 
@@ -354,6 +362,7 @@ pub fn specs_for(toolset: Toolset) -> Vec<ToolSpec> {
     };
     specs.extend(common());
     specs.extend(super::share::specs());
+    specs.extend(super::requests::specs());
     specs
 }
 

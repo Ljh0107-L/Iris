@@ -8,7 +8,7 @@ use std::time::Duration;
 use iris::message::Protocol;
 use serde_json::{Value, json};
 use support::daemon::{Client, World};
-use support::script::{call, reply, text};
+use support::script::{Point, call, reply, text};
 
 async fn start(client: &mut Client, world: &World) -> String {
     let info = client
@@ -44,7 +44,7 @@ async fn agent_can_rename_itself_and_descendant_sessions() {
     let child = client
         .call(
             "sessions.spawn",
-            json!({"parent_id": root, "title": "Worker 2 · Parser / Pass 2", "description": "long auto summary"}),
+            json!({"parent_id": root, "title": "Worker 2 · Parser / Pass 2"}),
         )
         .await;
     let child_id = child["id"].as_str().unwrap().to_string();
@@ -56,19 +56,14 @@ async fn agent_can_rename_itself_and_descendant_sessions() {
     client.drop_pending();
 
     // Turn 1: rename this session (no id). Turn 2: rename the descendant.
-    // Turn 3: clear the descendant's description with "".
-    // Turn 4: attempt the unrelated session -> tool error, then the model replies.
+    // Turn 3: attempt the unrelated session -> tool error, then the model replies.
     world.server.push(reply(vec![call(
         "update_session_meta",
-        json!({"title": "Workspace", "description": "The main orchestration session"}),
+        json!({"title": "Workspace"}),
     )]));
     world.server.push(reply(vec![call(
         "update_session_meta",
-        json!({"id": child_id, "title": "Worker 2 · Parser", "description": "parser pass 2"}),
-    )]));
-    world.server.push(reply(vec![call(
-        "update_session_meta",
-        json!({"id": child_id, "description": ""}),
+        json!({"id": child_id, "title": "Worker 2 · Parser"}),
     )]));
     world.server.push(reply(vec![call(
         "update_session_meta",
@@ -94,14 +89,13 @@ async fn agent_can_rename_itself_and_descendant_sessions() {
     let list = list_sessions(&mut client).await;
     let root_info = find(&list, &root);
     assert_eq!(root_info["title"], "Workspace");
-    assert_eq!(root_info["description"], "The main orchestration session");
     assert_eq!(root_info["renamed"], true);
 
-    // The descendant rename and explicit empty description clear both land.
+    // The descendant rename lands.
     for _ in 0..200 {
         let list = list_sessions(&mut client).await;
         let info = find(&list, &child_id);
-        if info["title"] == "Worker 2 · Parser" && info["description"] == "" {
+        if info["title"] == "Worker 2 · Parser" {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -109,7 +103,6 @@ async fn agent_can_rename_itself_and_descendant_sessions() {
     let list = list_sessions(&mut client).await;
     let child_info = find(&list, &child_id);
     assert_eq!(child_info["title"], "Worker 2 · Parser");
-    assert_eq!(child_info["description"], "");
     assert_eq!(child_info["parent_id"], root);
 
     // The unrelated session is untouched by the rejected call.
@@ -294,6 +287,7 @@ async fn older_session_receives_newly_added_builtin_tools_after_reopen() {
     for expected in [
         "update_session_meta",
         "delete_session",
+        "reparent_session",
         "cron_create",
         "cron_list",
         "cron_delete",
@@ -303,5 +297,207 @@ async fn older_session_receives_newly_added_builtin_tools_after_reopen() {
             "missing upgraded tool `{expected}` in {sent_tools:?}"
         );
     }
+    assert_eq!(world.server.violations(), Vec::<String>::new());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn root_can_reparent_running_worker_and_depth_limit_and_permissions_are_enforced() {
+    let world = World::new(Protocol::Anthropic).await;
+    let mut client = world.client().await;
+    let root = start(&mut client, &world).await;
+
+    // Create a running worker under root (paused mid-reply) and an idle level-1 lead under root.
+    world.server.push_for(
+        "Worker task",
+        reply(vec![text("Worker finished intact.")]).pause_at(Point::Text),
+    );
+    let worker = client
+        .call(
+            "sessions.spawn",
+            json!({"parent_id": root, "title": "Running Worker", "prompt": "Worker task"}),
+        )
+        .await;
+    let worker_id = worker["id"].as_str().unwrap().to_string();
+    world.server.wait_paused(1).await;
+
+    let lead = client
+        .call(
+            "sessions.spawn",
+            json!({"parent_id": root, "title": "Team Lead"}),
+        )
+        .await;
+    let lead_id = lead["id"].as_str().unwrap().to_string();
+
+    // Create a second level-1 lead with a level-2 grandchild to test depth > 2 and cycle rejections.
+    let lead2 = client
+        .call(
+            "sessions.spawn",
+            json!({"parent_id": root, "title": "Lead 2"}),
+        )
+        .await;
+    let lead2_id = lead2["id"].as_str().unwrap().to_string();
+    let leaf = client
+        .call(
+            "sessions.spawn",
+            json!({"parent_id": lead2_id, "title": "Depth 2 Leaf"}),
+        )
+        .await;
+    let leaf_id = leaf["id"].as_str().unwrap().to_string();
+
+    // Depth-2 leaf cannot spawn a depth-3 child (3-level limit: root=0, lead=1, worker=2).
+    let too_deep = client
+        .request(
+            "sessions.spawn",
+            json!({"parent_id": leaf_id, "title": "Depth 3 Denied"}),
+        )
+        .await;
+    assert!(too_deep.is_err(), "depth 3 spawn must be rejected");
+    assert!(
+        too_deep
+            .unwrap_err()
+            .contains("maximum session nesting depth (2)"),
+        "expected depth limit error"
+    );
+
+    // Root executes:
+    // 1. Reparent running worker under `lead` (valid, lossless)
+    // 2. Attempt cycle: reparent `lead2` under its own child `leaf` -> error
+    // 3. Attempt exceeding max depth: reparent `lead2` (which has child `leaf`) under `lead` -> depth 3 -> error
+    // 4. Attempt reparenting under depth-2 `leaf` -> depth 3 -> error
+    world.server.push(reply(vec![
+        call(
+            "reparent_session",
+            json!({"id": worker_id, "new_parent_id": lead_id, "note": "Take over running worker"}),
+        ),
+        call(
+            "reparent_session",
+            json!({"id": lead2_id, "new_parent_id": leaf_id}),
+        ),
+        call(
+            "reparent_session",
+            json!({"id": lead2_id, "new_parent_id": lead_id}),
+        ),
+        call(
+            "reparent_session",
+            json!({"id": worker_id, "new_parent_id": leaf_id}),
+        ),
+    ]));
+    world.server.push(reply(vec![text("Reorganized.")]));
+    // When the moved worker finishes, its report wakes `lead` (NOT `root`), and lead replies.
+    world.server.push_for(
+        "Take over running worker",
+        reply(vec![text("Lead received worker report.")]),
+    );
+    world.server.push_for(
+        "Lead received worker report",
+        reply(vec![text("Root heard from lead.")]),
+    );
+
+    client
+        .call(
+            "session.send",
+            json!({"id": root, "text": "reorganize tree"}),
+        )
+        .await;
+
+    // Wait for root's turn to finish and verify worker was reparented while still running.
+    for _ in 0..200 {
+        let live = client.call("session.open", json!({"id": root})).await["live"].clone();
+        if live["running"] == false
+            && live["entries"]
+                .as_array()
+                .is_some_and(|e| e.iter().any(|r| r["entry"]["role"] == "tool_result"))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let list = list_sessions(&mut client).await;
+    let moved = find(&list, &worker_id);
+    assert_eq!(moved["parent_id"], lead_id, "worker parent_id updated");
+    assert_eq!(
+        moved["running"], true,
+        "worker stayed running uninterrupted"
+    );
+
+    // Verify invalid reparent attempts returned tool errors.
+    let root_entries = client.call("session.open", json!({"id": root})).await["live"]["entries"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let errors: Vec<String> = root_entries
+        .iter()
+        .filter(|e| e["entry"]["role"] == "tool_result" && e["entry"]["is_error"] == true)
+        .map(|e| e["entry"]["output"].as_str().unwrap_or("").to_string())
+        .collect();
+    assert_eq!(
+        errors.len(),
+        3,
+        "expected 3 rejected reparent calls: {errors:?}"
+    );
+    assert!(errors[0].contains("own descendants"), "{errors:?}");
+    assert!(errors[1].contains("maximum tree depth"), "{errors:?}");
+    assert!(errors[2].contains("maximum tree depth"), "{errors:?}");
+
+    // Release the running worker: its report must arrive at `lead` (along with handoff note).
+    world.server.release();
+    let mut lead_got_report = false;
+    for _ in 0..200 {
+        let lead_live = client.call("session.open", json!({"id": lead_id})).await["live"].clone();
+        let entries_str = lead_live["entries"].to_string();
+        if entries_str.contains("Worker finished intact.")
+            && entries_str.contains("Take over running worker")
+            && lead_live["running"] == false
+        {
+            lead_got_report = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert!(
+        lead_got_report,
+        "new parent lead did not receive reparent handoff + worker report"
+    );
+
+    // Non-root session calling reparent_session must be rejected.
+    world.server.push_for(
+        "try reparenting as non-root",
+        reply(vec![call(
+            "reparent_session",
+            json!({"id": worker_id, "new_parent_id": root}),
+        )]),
+    );
+    world.server.push_for(
+        "only the root session",
+        reply(vec![text("Denied as expected.")]),
+    );
+    world.server.push_fallback(reply(vec![text("ok")]));
+    client
+        .call(
+            "session.send",
+            json!({"id": lead_id, "text": "try reparenting as non-root"}),
+        )
+        .await;
+    let mut non_root_rejected = false;
+    for _ in 0..200 {
+        let lead_live = client.call("session.open", json!({"id": lead_id})).await["live"].clone();
+        if lead_live["entries"].as_array().unwrap().iter().any(|e| {
+            e["entry"]["role"] == "tool_result"
+                && e["entry"]["is_error"] == true
+                && e["entry"]["output"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("only the root session")
+        }) {
+            non_root_rejected = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert!(
+        non_root_rejected,
+        "non-root reparent_session was not rejected"
+    );
     assert_eq!(world.server.violations(), Vec::<String>::new());
 }

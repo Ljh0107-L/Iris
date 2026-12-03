@@ -21,7 +21,7 @@ pub const MAX_WAKES: u32 = 20;
 pub const WAKE_WINDOW: Duration = Duration::from_secs(60);
 
 /// News of a background task, for the model.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct TaskNotice {
     /// The task's id. A newer notice about it replaces an undelivered one.
     pub task: String,
@@ -29,6 +29,8 @@ pub struct TaskNotice {
     /// Whether it starts a turn when none is running. Otherwise it waits for
     /// the next one.
     pub wake: bool,
+    /// Requesters attributed to this task/child event (merged into wake turn `for_users`).
+    pub for_users: Vec<String>,
 }
 
 #[derive(Default)]
@@ -256,6 +258,11 @@ impl Control {
             existing.text.push_str("\n\n");
             existing.text.push_str(&notice.text);
             existing.wake |= notice.wake;
+            for user in notice.for_users {
+                if !existing.for_users.contains(&user) {
+                    existing.for_users.push(user);
+                }
+            }
         } else {
             state.notices.retain(|old| old.task != notice.task);
             state.notices.push(notice);
@@ -524,6 +531,7 @@ mod tests {
             task: "1".into(),
             text: "ended".into(),
             wake: true,
+            ..TaskNotice::default()
         }
     }
 
@@ -558,6 +566,7 @@ mod tests {
                 task: format!("session:child-{i}"),
                 text: format!("report {i}"),
                 wake: true,
+                ..TaskNotice::default()
             });
             assert!(
                 control.begin_wake_at(start + Duration::from_secs(i * 5)),
@@ -583,11 +592,13 @@ mod tests {
             task: "session:child-1".into(),
             text: "first report".into(),
             wake: true,
+            ..TaskNotice::default()
         });
         control.notify(TaskNotice {
             task: "session:child-1".into(),
             text: "user intervened".into(),
             wake: false,
+            ..TaskNotice::default()
         });
         let notices = control.take_notices();
         assert_eq!(notices.len(), 1);

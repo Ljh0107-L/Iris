@@ -105,7 +105,6 @@ fn bg(command: &str) -> support::script::Part {
 fn spawn(extra: Value) -> support::script::Part {
     let mut arguments = json!({
         "title": "Make a file",
-        "description": "Creates sub.txt",
         "prompt": "Create sub.txt and say so."
     });
     for (key, value) in extra.as_object().unwrap() {
@@ -314,7 +313,6 @@ async fn a_child_session_is_first_class_and_reports_back() {
         .find(|s| s["parent_id"] == id)
         .expect("child session listed");
     assert_eq!(child_info["title"], "Make a file");
-    assert_eq!(child_info["description"], "Creates sub.txt");
     let child_id = child_info["id"].as_str().unwrap();
 
     // Opening the child directly shows its full persisted conversation.
@@ -502,7 +500,6 @@ async fn human_intervention_and_manual_map_operations_notify_parent() {
             json!({
                 "parent_id": root_id,
                 "title": "Manual Worker",
-                "description": "Spawned from Map",
                 "prompt": "Do initial check."
             }),
         )
@@ -510,22 +507,20 @@ async fn human_intervention_and_manual_map_operations_notify_parent() {
     let child_id = child["id"].as_str().unwrap().to_string();
     assert_eq!(child["parent_id"], root_id);
     assert_eq!(child["title"], "Manual Worker");
-    assert_eq!(child["description"], "Spawned from Map");
 
     let live = settle(&mut client, &world, &root_id, 2).await;
     let news = said(&live, "task");
     assert_eq!(news.len(), 1, "{news:?}");
     assert!(news[0].contains("Initial child work done."));
 
-    // 2. Human updates title and description via session.updateMeta.
+    // 2. Human updates title via session.updateMeta.
     let updated = client
         .call(
             "session.updateMeta",
-            json!({"id": child_id, "title": "Renamed Worker", "description": "Updated desc"}),
+            json!({"id": child_id, "title": "Renamed Worker"}),
         )
         .await;
     assert_eq!(updated["title"], "Renamed Worker");
-    assert_eq!(updated["description"], "Updated desc");
 
     // 3. Two-phase parent notification on human intervention in child session:
     // While child is mid-turn (paused), root must NOT wake yet.
@@ -792,4 +787,133 @@ async fn a_stop_is_told_even_when_the_model_was_reading_the_command() {
     }
     assert_eq!(news.len(), 1, "{news:?}");
     assert!(news[0].contains("The user stopped this command"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn existing_session_sees_added_models_without_mutating_system_prompt() {
+    let world = World::new(Protocol::Anthropic).await;
+    let mut client = world.client().await;
+    let root_id = start(&mut client, &world).await;
+
+    // Turn 1: single provider only — no <available_models_updated> notice.
+    world.server.push(reply(vec![text("Turn 1 ok.")]));
+    send(&mut client, &root_id, "first turn").await;
+    settle(&mut client, &world, &root_id, 1).await;
+    let first_body = world.server.bodies()[0].clone();
+    let first_system = first_body["system"].clone();
+    assert!(
+        !first_body["messages"]
+            .to_string()
+            .contains("<available_models_updated>")
+    );
+
+    // Add a second provider after the session was already created.
+    let url = format!("{}/v1", world.server.url);
+    client
+        .call(
+            "providers.save",
+            json!({
+                "name": "secondary",
+                "protocol": "anthropic",
+                "base_url": url,
+                "model": "nova-pro-id",
+                "models": [{"id": "nova-pro-id", "name": "Nova Pro"}],
+                "api_key": "test-key"
+            }),
+        )
+        .await;
+
+    // Turn 2: system prompt prefix stays byte-identical (KV-cache safe), while a
+    // one-time <available_models_updated> notice informs the session.
+    world.server.push(reply(vec![text("Turn 2 ok.")]));
+    send(&mut client, &root_id, "second turn").await;
+    settle(&mut client, &world, &root_id, 2).await;
+    let second_body = world.server.bodies()[1].clone();
+    assert_eq!(second_body["system"], first_system);
+    let second_msgs = second_body["messages"].to_string();
+    assert!(
+        second_msgs.contains("<available_models_updated>")
+            && second_msgs.contains("nova-pro-id")
+            && second_msgs.contains("Nova Pro"),
+        "{second_msgs}"
+    );
+
+    // Turn 3: no further model changes -> notice is NOT emitted a second time.
+    world.server.push(reply(vec![text("Turn 3 ok.")]));
+    send(&mut client, &root_id, "third turn").await;
+    settle(&mut client, &world, &root_id, 3).await;
+    let third_msgs = world.server.bodies()[2]["messages"].to_string();
+    assert_eq!(
+        third_msgs.matches("<available_models_updated>").count(),
+        1,
+        "notice should only be emitted once per change: {third_msgs}"
+    );
+    assert_eq!(world.server.violations(), Vec::<String>::new());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn spawn_session_matches_models_case_insensitively_across_providers_and_lists_all_on_mismatch()
+ {
+    let world = World::new(Protocol::Anthropic).await;
+    let mut client = world.client().await;
+    let url = format!("{}/v1", world.server.url);
+    client
+        .call(
+            "providers.save",
+            json!({
+                "name": "secondary",
+                "protocol": "anthropic",
+                "base_url": url,
+                "model": "nova-pro-id",
+                "models": [{"id": "nova-pro-id", "name": "Nova Pro"}],
+                "api_key": "test-key"
+            }),
+        )
+        .await;
+
+    let root_id = start(&mut client, &world).await;
+    // 1) Unknown model returns all configured provider / model id / display names.
+    // 2) Case-insensitive display-name match across providers without specifying provider.
+    world.server.push(reply(vec![call(
+        "spawn_session",
+        json!({"title": "Bad", "prompt": "check", "model": "does-not-exist"}),
+    )]));
+    world.server.push(reply(vec![call(
+        "spawn_session",
+        json!({"title": "Matched", "prompt": "run check", "model": "nova pro"}),
+    )]));
+    world.server.push(reply(vec![text("Spawned after retry.")]));
+    world.server.push(reply(vec![text("Got report.")]));
+    world
+        .server
+        .push_for(CHILD, reply(vec![text("Nova Pro finished.")]));
+
+    send(&mut client, &root_id, "try spawning").await;
+    let live = settle(&mut client, &world, &root_id, 5).await;
+    let res = outputs(&live);
+    assert!(res[0].1, "unknown model must return tool error");
+    assert!(
+        res[0].0.contains("secondary")
+            && res[0].0.contains("nova-pro-id")
+            && res[0].0.contains("Nova Pro")
+            && res[0].0.contains("fake"),
+        "error must list all configured models: {}",
+        res[0].0
+    );
+    assert!(
+        !res[1].1,
+        "case-insensitive cross-provider match failed: {}",
+        res[1].0
+    );
+
+    let listed = client.call("sessions.list", json!({})).await;
+    let child = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["parent_id"] == root_id)
+        .expect("child created");
+    assert_eq!(child["provider"], "secondary");
+    assert_eq!(child["model"], "nova-pro-id");
+    assert_eq!(world.server.violations(), Vec::<String>::new());
 }
