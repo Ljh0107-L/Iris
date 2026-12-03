@@ -81,6 +81,8 @@ args = ["-y", "some-mcp-server"]
 # retry_base_ms = 500
 # retry_max_ms = 32000
 # idle_timeout_ms = 300000
+# first_token_timeout_ms = 0      # 0 = 自动分段首包超时（普通 45s / 流式深度思考 75s / 隐藏思考 300s）
+# stream_idle_timeout_ms = 0      # 0 = 自动流内卡顿超时（普通 45s / 深度思考 90s）
 # tool_output_chars = 30000
 ```
 

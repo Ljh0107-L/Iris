@@ -522,3 +522,199 @@ async fn switching_protocols_keeps_the_conversation() {
         }
     }
 }
+
+async fn drain_http_request(socket: &mut tokio::net::TcpStream) {
+    use tokio::io::AsyncReadExt;
+    let mut data = Vec::new();
+    let mut buf = [0u8; 8192];
+    let header_end = loop {
+        if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        match socket.read(&mut buf).await {
+            Ok(0) | Err(_) => return,
+            Ok(n) => data.extend_from_slice(&buf[..n]),
+        }
+    };
+    let head = String::from_utf8_lossy(&data[..header_end]);
+    let content_len: usize = head
+        .lines()
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.eq_ignore_ascii_case("content-length")
+                .then(|| v.trim().parse().ok())
+                .flatten()
+        })
+        .unwrap_or(0);
+    let mut have = data.len().saturating_sub(header_end + 4);
+    while have < content_len {
+        match socket.read(&mut buf).await {
+            Ok(0) | Err(_) => return,
+            Ok(n) => have += n,
+        }
+    }
+}
+
+#[tokio::test]
+async fn ping_only_stream_times_out_and_retries_without_zero_usage() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let connections = Arc::new(AtomicUsize::new(0));
+    let conn_counter = connections.clone();
+
+    let server_task = tokio::spawn(async move {
+        for attempt in 0..2 {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            conn_counter.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                drain_http_request(&mut socket).await;
+                let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n";
+                if socket.write_all(head.as_bytes()).await.is_err() {
+                    return;
+                }
+                if attempt == 0 {
+                    // Emit a zero-usage message_start, then keep sending SSE comments and
+                    // Anthropic ping events faster than first_token_timeout_ms forever.
+                    let start = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"usage\":{\"input_tokens\":0,\"output_tokens\":0}}}\n\n";
+                    let _ = socket.write_all(start.as_bytes()).await;
+                    let _ = socket.flush().await;
+                    for _ in 0..60 {
+                        tokio::time::sleep(Duration::from_millis(40)).await;
+                        let ping = ": keepalive\n\nevent: ping\ndata: {\"type\":\"ping\"}\n\n";
+                        if socket.write_all(ping.as_bytes()).await.is_err() {
+                            break;
+                        }
+                        let _ = socket.flush().await;
+                    }
+                } else {
+                    let body = concat!(
+                        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m2\",\"usage\":{\"input_tokens\":42,\"output_tokens\":0}}}\n\n",
+                        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"recovered\"}}\n\n",
+                        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":7}}\n\n",
+                        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+                    );
+                    let _ = socket.write_all(body.as_bytes()).await;
+                    let _ = socket.flush().await;
+                    let _ = socket.shutdown().await;
+                }
+            });
+        }
+    });
+
+    let mut harness = Harness::with(Protocol::Anthropic, |provider, limits| {
+        provider.base_url = format!("http://{addr}/v1");
+        limits.first_token_timeout_ms = 220;
+        limits.idle_timeout_ms = 5_000;
+        limits.retry_base_ms = 10;
+    })
+    .await;
+
+    let started = Instant::now();
+    harness.run("hello").await;
+    let elapsed = started.elapsed();
+    server_task.abort();
+
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "SSE comments/pings must not extend first_token_timeout_ms (took {elapsed:?})"
+    );
+    assert_eq!(
+        connections.load(Ordering::SeqCst),
+        2,
+        "retry must use a fresh TCP connection"
+    );
+    assert_eq!(retries(&harness), 1);
+    assert_eq!(streamed_text(&harness), "recovered");
+    assert_eq!(replies(&harness).len(), 1);
+
+    // Verify zero-usage aborted message_start did not emit any 0/0 usage event.
+    let usages: Vec<(u64, u64)> = harness
+        .seen
+        .iter()
+        .filter_map(|e| match e {
+            Event::Usage { input, output, .. } => Some((*input, *output)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(usages, vec![(42, 7)]);
+}
+
+#[tokio::test]
+async fn mid_stream_ping_stall_times_out_at_stream_idle() {
+    use std::time::{Duration, Instant};
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server_task = tokio::spawn(async move {
+        let Ok((mut socket, _)) = listener.accept().await else {
+            return;
+        };
+        drain_http_request(&mut socket).await;
+        let head = concat!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n",
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}\n\n",
+            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        );
+        if socket.write_all(head.as_bytes()).await.is_err() {
+            return;
+        }
+        let _ = socket.flush().await;
+        for _ in 0..60 {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let ping = ": keepalive\n\nevent: ping\ndata: {\"type\":\"ping\"}\n\n";
+            if socket.write_all(ping.as_bytes()).await.is_err() {
+                break;
+            }
+            let _ = socket.flush().await;
+        }
+    });
+
+    let mut harness = Harness::with(Protocol::Anthropic, |provider, limits| {
+        provider.base_url = format!("http://{addr}/v1");
+        limits.first_token_timeout_ms = 4_000;
+        limits.stream_idle_timeout_ms = 220;
+        limits.idle_timeout_ms = 8_000;
+    })
+    .await;
+
+    let started = Instant::now();
+    harness.run("hello").await;
+    let elapsed = started.elapsed();
+    server_task.abort();
+
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "mid-stream stall should time out at stream_idle_timeout_ms, not first_token_timeout_ms (took {elapsed:?})"
+    );
+    assert_eq!(streamed_text(&harness), "partial");
+    assert_eq!(replies(&harness).len(), 1);
+    let notices: Vec<&str> = harness
+        .seen
+        .iter()
+        .filter_map(|e| match e {
+            Event::Notice { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        notices
+            .iter()
+            .any(|n| n.contains("incomplete") && n.contains("stalled")),
+        "expected incomplete-reply notice after mid-stream stall: {notices:?}"
+    );
+}

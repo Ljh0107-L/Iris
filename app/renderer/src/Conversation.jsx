@@ -3,7 +3,7 @@ import { Icon } from './Icons.jsx';
 import { FileContextMenu, Markdown, Spinner, fileBadgeKind, looksLikePath, pointAnchor } from './ui.jsx';
 import { changesOf, commandNews, displayBlocks, estimateTokens, failureTitle, formatTokens, listsAtTurnEnd, newsLabel, partitionTurnsForUser, reportOf, retainWorkKeys, toolStates, toolSummary } from './transcript.js';
 import { sessionStateOf } from './session-tree.js';
-import { api, clearFlashEntry, compactSession, currentUserName, editMessage, lastActivityAt, notify, onFollowRequest, openChanges, openSession, openSettings, openSideChatAsk, stopSession, useStore } from './store.js';
+import { api, clearFlashEntry, compactSession, currentUserName, editMessage, lastActivityAt, notify, onFollowRequest, openChanges, openSession, openSettings, stopSession, useStore } from './store.js';
 import { VirtualHistory } from './VirtualHistory.jsx';
 import { historyBookmark, restoreHistoryBookmark } from './history-scroll.js';
 import { ImagePreview } from './ImagePreview.jsx';
@@ -474,21 +474,16 @@ function TodoCard({ call, live }) {
   );
 }
 
-// Under each finished reply: copy, ask aside, and the files this turn changed (opens the change review).
+// Under each finished reply: copy and the files this turn changed (opens the change review).
 function TurnFooter({ text, changes, sessionId, last }) {
   const [copied, setCopied] = useState(false);
   const totals = useMemo(() => (changes ?? []).map(changeStats).reduce((t, c) => ({ added: t.added + c.added, removed: t.removed + c.removed }), { added: 0, removed: 0 }), [changes]);
   if (!text && !changes?.length) return null;
   return (
     <div className={`turn-foot ${last ? 'last' : ''}`}>
-      {text && <button className="turn-action" aria-label="Copy reply" title={copied ? 'Copied' : 'Copy'} onClick={() => { void copyText(text); setCopied(true); setTimeout(() => setCopied(false), 1200); }}>
+      {text && <button type="button" className="turn-action" aria-label="Copy reply" title={copied ? 'Copied' : 'Copy'} onClick={() => { void copyText(text); setCopied(true); setTimeout(() => setCopied(false), 1200); }}>
         <Icon name={copied ? 'check' : 'copy'} size={14} /></button>}
-      {text && sessionId && (
-        <button type="button" className="turn-aside-btn" aria-label="Ask aside" title="Ask aside in Side Chat" onClick={() => openSideChatAsk(sessionId, { sender: 'Iris', text })}>
-          Ask aside
-        </button>
-      )}
-      {changes?.length > 0 && <button className="changes-pill" onClick={() => openChanges(sessionId, changes)}>
+      {changes?.length > 0 && <button type="button" className="changes-pill" onClick={() => openChanges(sessionId, changes)}>
         <Icon name="fileDiff" size={14} />{changes.length === 1 ? changes[0].path.split('/').pop() : `${changes.length} files changed`}
         <span className="plus">+{totals.added}</span><span className="minus">−{totals.removed}</span>
       </button>}
@@ -595,10 +590,9 @@ function UserMessage({ block, sessionId, editable }) {
         {block.files?.length > 0 && <div className="user-files">{block.files.map(path => <button key={path} className="attachment file" title={path} onClick={() => window.dispatchEvent(new CustomEvent('iris:open-file', { detail: path }))} onContextMenu={e => onFileContextMenu?.(e, path)}><Icon name="fileAny" size={15} /><span>{path.split('/').pop()}</span></button>)}</div>}
         {block.text && <div className="user-bubble"><UserText text={block.text} /></div>}
         <div className="user-actions">
-          <button className="turn-action" aria-label="Copy message" title={copied ? 'Copied' : 'Copy'} onClick={() => { void copyText(block.text); setCopied(true); setTimeout(() => setCopied(false), 1200); }}><Icon name={copied ? 'check' : 'copy'} size={14} /></button>
-          {sessionId && block.text && <button type="button" className="turn-aside-btn" aria-label="Ask aside" title="Ask aside in Side Chat" onClick={() => openSideChatAsk(sessionId, { sender: block.sender || 'User', text: block.text })}>Ask aside</button>}
-          {canEdit && <button className="turn-action" aria-label="Edit message" title="Edit" onClick={() => setEditing(true)}><Icon name="edit" size={14} /></button>}
-          {canEdit && <button className="turn-action" aria-label="Go back to here" title="Go back to before this message" onClick={() => setRewinding(true)}><Icon name="rewind" size={14} /></button>}
+          <button type="button" className="turn-action" aria-label="Copy message" title={copied ? 'Copied' : 'Copy'} onClick={() => { void copyText(block.text); setCopied(true); setTimeout(() => setCopied(false), 1200); }}><Icon name={copied ? 'check' : 'copy'} size={14} /></button>
+          {canEdit && <button type="button" className="turn-action" aria-label="Edit message" title="Edit" onClick={() => setEditing(true)}><Icon name="edit" size={14} /></button>}
+          {canEdit && <button type="button" className="turn-action" aria-label="Go back to here" title="Go back to before this message" onClick={() => setRewinding(true)}><Icon name="rewind" size={14} /></button>}
         </div>
       </div>
       {rewinding && <RewindDialog sessionId={sessionId} block={block} onClose={() => setRewinding(false)} />}

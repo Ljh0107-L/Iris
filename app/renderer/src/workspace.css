@@ -843,7 +843,7 @@ body.window-inactive .nav-item:not(:hover):not(:focus-visible) .nav-shortcut { o
   color: var(--text);
   box-shadow: none;
 }
-.user-actions, .user-actions .turn-action { height: 22px; }
+.user-actions { height: 26px; }
 .user-row:focus-within .user-actions { opacity: 1; }
 
 /* Assistant Markdown: 15px on a 22px line, same brightness as the UI text */

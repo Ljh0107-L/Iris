@@ -1135,12 +1135,6 @@ pre.news-body { padding: 8px 10px; border-radius: 8px; background: var(--code-bl
   font-size: 14px; font-variant-numeric: tabular-nums;
 }
 
-.turn-aside-btn {
-  height: 28px; padding: 0 10px; border-radius: 7px; font-size: 14px; color: var(--muted);
-  white-space: nowrap; transition: background .12s, color .12s;
-}
-.turn-aside-btn:hover { background: var(--row-hover); color: var(--text); }
-
 .collapsed-turns-bar {
   display: flex; align-items: center; justify-content: space-between; gap: 12px;
   padding: 8px 14px; border-radius: 10px; font-size: 14px; color: var(--muted);

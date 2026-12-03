@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.4.2
+
+Streaming stall protection, connection hygiene, and cleaner message action rows:
+
+- **Faster recovery from stalled model requests & SSE keepalive immunity**: replaced the single 5-minute idle timer with progress-based phased deadlines (`first_token_timeout_ms` and `stream_idle_timeout_ms`, configurable under `[limits]`). Standard turns now detect first-token stalls in **45 s** (doubling on retries up to `idle_timeout_ms`), heavy streamed-thinking turns in **75 s**, while heavy hidden-reasoning models retain the full `idle_timeout_ms` ceiling; once output starts, mid-stream stalls trigger in **45 s** (or **90 s** under heavy thinking). SSE `: keepalive` comments, `event: ping`, and empty `message_start` frames no longer reset the stall timer.
+- **TCP keepalive, idle pool hygiene & fresh retry sockets**: enabled 15 s TCP keepalive and 30 s idle pool expiration on outbound HTTP clients, and rebuilt the HTTP client on transient retry so retried requests always open a fresh TCP/TLS connection instead of reusing a wedged socket.
+- **Prevent zero-token aborted frames from zeroing context usage**: `AnthropicParser` and `Agent` now ignore all-zero usage records from aborted `message_start` frames so context window meters and `usage.jsonl` stay accurate.
+- **Cleaner message footers & aligned action icons**: removed the inline *Ask aside* text button below user bubbles and assistant replies (the topbar *Side Chat* button remains), and unified `.user-actions` / `.turn-action` / `.code-copy` alignment (`26×26` centered square icons flush with the bubble edge).
+
 ## 1.4.1
 
 Hotfix for Web Share auto-restore, Requests noise/GC & Map-style cards, and canvas layout polish:

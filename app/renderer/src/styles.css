@@ -228,7 +228,7 @@ code, pre, kbd { font-family: var(--mono); }
 @keyframes pulse { 50% { opacity: .25; } }
 .markdown .code-block { margin: 8px 0 14px; border: 0.5px solid var(--border); border-radius: 12px; overflow: hidden; background: #1c1c1c; }
 .markdown .code-head { display: flex; align-items: center; justify-content: space-between; height: 32px; padding: 0 6px 0 14px; background: rgba(255, 255, 255, .035); border-bottom: 0.5px solid var(--hairline); font: 14px var(--mono); color: var(--muted); user-select: none; }
-.markdown .code-copy { height: 24px; padding: 0 9px; border-radius: 6px; font: 14px -apple-system, sans-serif; color: var(--muted); transition: background .12s, color .12s; }
+.markdown .code-copy { display: inline-flex; align-items: center; justify-content: center; height: 24px; padding: 0 9px; border-radius: 6px; font: 14px -apple-system, sans-serif; color: var(--muted); transition: background .12s, color .12s; }
 .markdown .code-copy:hover { background: rgba(255, 255, 255, .08); color: var(--text); }
 .markdown .code-block pre { margin: 0; border: 0; border-radius: 0; background: transparent; padding: 12px 14px; }
 .hljs-keyword, .hljs-selector-tag, .hljs-literal, .hljs-built_in { color: #e392ae; }
@@ -526,7 +526,8 @@ a[href], .markdown a { cursor: pointer; }
 /* ------------------------------------------------------------ usage & speed */
 .turn-foot { display: flex; align-items: center; gap: 6px; margin: -6px 0 4px -6px; min-height: 26px; opacity: .62; transition: opacity .15s; }
 .turn-foot:hover, .transcript-inner > :last-child.turn-foot { opacity: 1; }
-.turn-action { width: 26px; height: 26px; border-radius: 7px; display: grid; place-items: center; color: var(--muted); transition: background .12s, color .12s; }
+.turn-action { width: 26px; height: 26px; padding: 0; border-radius: 7px; display: inline-flex; align-items: center; justify-content: center; line-height: 0; color: var(--muted); transition: background .12s, color .12s; }
+.turn-action svg { display: block; }
 .turn-action:hover { background: rgba(255, 255, 255, .07); color: var(--text); }
 
 /* ------------------------------------------------------------ usage card, reasoning rows */
@@ -673,7 +674,7 @@ a[href], .markdown a { cursor: pointer; }
 .user-images img { max-width: 240px; max-height: 180px; border-radius: 12px; border: 0.5px solid var(--hairline); object-fit: cover; }
 .user-files .attachment { cursor: default; }
 .user-files .attachment:hover { background: rgba(255, 255, 255, .08); color: var(--text); }
-.user-actions { display: flex; gap: 2px; height: 26px; opacity: 0; transition: opacity .15s; }
+.user-actions { display: flex; align-items: center; justify-content: flex-end; gap: 2px; height: 26px; margin-right: -4px; opacity: 0; transition: opacity .15s; }
 .user-row:hover .user-actions { opacity: 1; }
 .user-row.editing { display: block; }
 .user-row.editing .composer { margin-left: 10%; }

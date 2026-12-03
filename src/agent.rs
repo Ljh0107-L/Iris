@@ -110,6 +110,8 @@ pub struct Agent {
     turn_resolved_for: Vec<String>,
     /// Consecutive failed automatic compactions; the breaker pauses auto-compact.
     compact_failures: u32,
+    /// True once the active model has emitted at least one streamed thinking block.
+    observed_thinking_stream: bool,
     /// Of the request just made, until its reply is stored.
     metrics: Option<Metrics>,
 }
@@ -219,6 +221,8 @@ impl Agent {
             events.clone(),
             Duration::from_millis(options.limits.check_in_ms),
         ));
+        let observed_thinking_stream =
+            model_streams_thinking(session.history(), &options.provider.model);
         Ok(Agent {
             cache_key: None,
             reply_limit: None,
@@ -238,6 +242,7 @@ impl Agent {
             turn_requester: None,
             turn_resolved_for: Vec::new(),
             compact_failures: 0,
+            observed_thinking_stream,
             metrics: None,
         })
     }
@@ -321,6 +326,8 @@ impl Agent {
     ) -> Result<(), String> {
         self.client = transport::client(&provider.base_url)?;
         self.toolbox.set_model(provider.clone(), api_key.clone());
+        self.observed_thinking_stream =
+            model_streams_thinking(self.session.history(), &provider.model);
         self.provider = provider;
         self.api_key = api_key;
         Ok(())
@@ -796,8 +803,10 @@ impl Agent {
             }
             let mut runner = Runner::new(self.call_context(stop));
             runner.refuse = last_reply.then_some(OUT_OF_REPLIES);
-            let sample = self.sample(stop, max_output, &mut runner).await;
-            if let Some(usage) = sample.parser.usage() {
+            let sample = self.sample(stop, max_output, failures, &mut runner).await;
+            if let Some(usage) = sample.parser.usage()
+                && (usage.input > 0 || usage.output > 0)
+            {
                 self.record_usage(usage, true)?;
             }
             self.metrics = sample.metrics;
@@ -946,6 +955,9 @@ impl Agent {
                         self.limits.max_retries, error.message
                     ));
                 }
+                if let Ok(fresh) = transport::client(&self.provider.base_url) {
+                    self.client = fresh;
+                }
                 let wait = retry::delay(&self.limits, *failures, &error);
                 self.emit(Event::Retry {
                     reason: error.message,
@@ -1071,6 +1083,7 @@ impl Agent {
         &mut self,
         stop: &CancellationToken,
         max_output: u64,
+        attempt: u32,
         runner: &mut Runner,
     ) -> Sample {
         let request = self.request(self.session.history(), max_output);
@@ -1088,10 +1101,19 @@ impl Agent {
         let mut parser = provider::parser(self.provider.protocol);
         let sent = Instant::now();
         let (mut first, mut thought) = (None, false);
+        let heavy = heavy_thinking(&self.provider);
+        let timeouts = StreamTimeouts {
+            first_token: self.limits.first_token_timeout(
+                heavy,
+                self.observed_thinking_stream,
+                attempt,
+            ),
+            stream_idle: self.limits.stream_idle_timeout(heavy),
+        };
         let end = stream_reply(
             &self.client,
             &request,
-            &self.limits,
+            timeouts,
             self.provider.protocol,
             parser.as_mut(),
             interrupted,
@@ -1111,6 +1133,9 @@ impl Agent {
             },
         )
         .await;
+        if thought {
+            self.observed_thinking_stream = true;
+        }
         let metrics = parser.usage().map(|usage| Metrics {
             input: usage.input,
             cached: usage.cached,
@@ -1240,17 +1265,24 @@ impl Agent {
                 Signal::Stop
             };
             tokio::pin!(cancelled);
+            let heavy = heavy_thinking(&self.provider);
+            let timeouts = StreamTimeouts {
+                first_token: self.limits.idle_timeout(),
+                stream_idle: self.limits.stream_idle_timeout(heavy),
+            };
             let end = stream_reply(
                 &self.client,
                 &request,
-                &self.limits,
+                timeouts,
                 self.provider.protocol,
                 parser.as_mut(),
                 cancelled,
                 |_| {},
             )
             .await;
-            if let Some(usage) = parser.usage() {
+            if let Some(usage) = parser.usage()
+                && (usage.input > 0 || usage.output > 0)
+            {
                 // A compaction request does not describe the conversation's size.
                 self.record_usage(usage, false)
                     .map_err(CompactError::Failed)?;
@@ -1295,6 +1327,9 @@ impl Agent {
                     if failures > self.limits.max_retries {
                         return Err(CompactError::Failed(error.message));
                     }
+                    if let Ok(fresh) = transport::client(&self.provider.base_url) {
+                        self.client = fresh;
+                    }
                     let wait = retry::delay(&self.limits, failures, &error);
                     self.emit(Event::Retry {
                         reason: error.message,
@@ -1316,25 +1351,68 @@ fn storage(error: std::io::Error) -> String {
     format!("could not write the session: {error}")
 }
 
+fn heavy_thinking(provider: &Provider) -> bool {
+    let is_heavy = |value: Option<&serde_json::Value>| {
+        value
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|level| {
+                matches!(
+                    level.to_ascii_lowercase().as_str(),
+                    "high" | "xhigh" | "max" | "deep"
+                )
+            })
+    };
+    let extra = &provider.extra_body;
+    is_heavy(extra.get("output_config").and_then(|o| o.get("effort")))
+        || is_heavy(extra.get("reasoning").and_then(|o| o.get("effort")))
+        || is_heavy(extra.get("reasoning_effort"))
+        || is_heavy(
+            extra
+                .get("generationConfig")
+                .and_then(|o| o.get("thinkingConfig"))
+                .and_then(|o| o.get("thinkingLevel")),
+        )
+}
+
+fn model_streams_thinking(history: &[Entry], model: &str) -> bool {
+    history.iter().rev().take(24).any(|entry| {
+        matches!(
+            entry,
+            Entry::Assistant(reply)
+                if reply.model == model
+                    && reply.blocks.iter().any(Block::is_thinking)
+        )
+    })
+}
+
+#[derive(Clone, Copy)]
+struct StreamTimeouts {
+    first_token: Duration,
+    stream_idle: Duration,
+}
+
 /// Sends a request and feeds the response to `parser`, until it ends, fails
 /// or `interrupted` resolves. Returning drops the connection.
 async fn stream_reply(
     client: &reqwest::Client,
     request: &HttpRequest,
-    limits: &Limits,
+    timeouts: StreamTimeouts,
     protocol: Protocol,
     parser: &mut dyn Parser,
     mut interrupted: impl Future<Output = Signal> + Unpin,
     mut on_update: impl FnMut(Update),
 ) -> SampleEnd {
+    let first_deadline = tokio::time::Instant::now() + timeouts.first_token;
     let mut stream = tokio::select! {
         biased;
         signal = &mut interrupted => return SampleEnd::Cut(signal),
-        stream = transport::open(client, request, limits.idle_timeout()) => match stream {
+        stream = transport::open(client, request, timeouts.first_token) => match stream {
             Ok(stream) => stream,
             Err(error) => return SampleEnd::Failed(error),
         },
     };
+    let mut got_progress = false;
+    let mut deadline = first_deadline;
     let mut updates = Vec::new();
     loop {
         let next = if parser.is_complete() {
@@ -1344,10 +1422,15 @@ async fn stream_reply(
                 _ => return SampleEnd::Complete,
             }
         } else {
+            let window = if got_progress {
+                timeouts.stream_idle
+            } else {
+                timeouts.first_token
+            };
             let next = tokio::select! {
                 biased;
                 signal = &mut interrupted => return SampleEnd::Cut(signal),
-                next = stream.next() => next,
+                next = stream.next_before(deadline, window) => next,
             };
             match next {
                 Ok(Some(event)) => event,
@@ -1360,9 +1443,14 @@ async fn stream_reply(
             }
         };
         let result = parser.feed(&next, &mut updates);
+        let progressed = !updates.is_empty() || parser.is_complete();
         updates.drain(..).for_each(&mut on_update);
         if let Err(error) = result {
             return SampleEnd::Failed(error);
+        }
+        if progressed {
+            got_progress = true;
+            deadline = tokio::time::Instant::now() + timeouts.stream_idle;
         }
         if next.data == "[DONE]" && parser.is_complete() {
             return SampleEnd::Complete;

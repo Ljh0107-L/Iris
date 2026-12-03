@@ -60,18 +60,30 @@ pub struct EventStream {
 }
 
 impl EventStream {
-    /// The next event, or `None` when the connection ends.
-    /// Dropping the stream closes the connection.
+    /// The next event, or `None` when the connection ends, using the stream's
+    /// default idle timeout. Dropping the stream closes the connection.
     pub async fn next(&mut self) -> Result<Option<SseEvent>, ProviderError> {
+        let deadline = tokio::time::Instant::now() + self.idle;
+        self.next_before(deadline, self.idle).await
+    }
+
+    /// The next event arriving before `deadline`, or `None` when the connection
+    /// ends. Non-event chunks (such as SSE `: keepalive` comments) never extend
+    /// `deadline`.
+    pub async fn next_before(
+        &mut self,
+        deadline: tokio::time::Instant,
+        window: Duration,
+    ) -> Result<Option<SseEvent>, ProviderError> {
         loop {
             if let Some(event) = self.ready.pop_front() {
                 return Ok(Some(event));
             }
-            match tokio::time::timeout(self.idle, self.bytes.next()).await {
+            match tokio::time::timeout_at(deadline, self.bytes.next()).await {
                 Err(_) => {
                     return Err(ProviderError::transient(format!(
-                        "the response stalled for {} ms",
-                        self.idle.as_millis()
+                        "the response stalled for {}",
+                        format_wait(window)
                     )));
                 }
                 Ok(None) => return Ok(None),
@@ -91,9 +103,21 @@ impl EventStream {
     }
 }
 
+pub(crate) fn format_wait(duration: Duration) -> String {
+    let ms = duration.as_millis();
+    if ms >= 1_000 && ms.is_multiple_of(1_000) {
+        format!("{} s", ms / 1_000)
+    } else {
+        format!("{ms} ms")
+    }
+}
+
 /// An HTTP client. Local endpoints never go through a proxy.
 pub fn client(base_url: &str) -> Result<reqwest::Client, String> {
-    let mut builder = reqwest::Client::builder().connect_timeout(Duration::from_secs(30));
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(30))
+        .tcp_keepalive(Some(Duration::from_secs(15)))
+        .pool_idle_timeout(Some(Duration::from_secs(30)));
     let local = reqwest::Url::parse(base_url)
         .ok()
         .and_then(|url| url.host_str().map(str::to_string))
@@ -118,7 +142,12 @@ pub async fn open(
     }
     let response = tokio::time::timeout(idle, builder.send())
         .await
-        .map_err(|_| ProviderError::transient("no response from the server".to_string()))?
+        .map_err(|_| {
+            ProviderError::transient(format!(
+                "no response from the server after {}",
+                format_wait(idle)
+            ))
+        })?
         .map_err(|error| ProviderError::from_send(&error, util::describe_error(&error)))?;
     let status = response.status().as_u16();
     if !(200..300).contains(&status) {
@@ -179,5 +208,28 @@ mod tests {
         assert_eq!(out[0].event.as_deref(), Some("a"));
         assert_eq!(out[0].data, "{\"x\":\"é\"}");
         assert_eq!(out[1].data, "1\n2");
+    }
+
+    #[tokio::test]
+    async fn sse_comments_never_extend_deadline() {
+        let bytes = futures_util::stream::unfold((), |()| async {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            Some((Ok(b": keepalive\n\n".to_vec()), ()))
+        })
+        .boxed();
+        let mut stream = EventStream {
+            bytes,
+            decoder: SseDecoder::default(),
+            ready: Default::default(),
+            idle: Duration::from_millis(120),
+        };
+        let started = tokio::time::Instant::now();
+        let err = stream.next().await.expect_err("comments must time out");
+        assert!(err.message.contains("stalled"));
+        assert!(
+            started.elapsed() < Duration::from_millis(400),
+            "timed out too late: {:?}",
+            started.elapsed()
+        );
     }
 }

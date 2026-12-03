@@ -146,8 +146,16 @@ pub struct Limits {
     pub max_retries: u32,
     pub retry_base_ms: u64,
     pub retry_max_ms: u64,
-    /// How long a request may go without receiving anything.
+    /// Upper bound for how long a request may go without meaningful progress
+    /// (also used for hidden-reasoning turns that emit no thinking deltas).
     pub idle_timeout_ms: u64,
+    /// Optional override for waiting on HTTP headers + first meaningful token/delta
+    /// (0 = automatic: 45 s standard, 75 s heavy streamed thinking, `idle_timeout_ms`
+    /// for heavy hidden reasoning, doubling on retries up to `idle_timeout_ms`).
+    pub first_token_timeout_ms: u64,
+    /// Optional override for max silence between meaningful deltas once output has
+    /// started (0 = automatic: 45 s standard, 90 s heavy thinking).
+    pub stream_idle_timeout_ms: u64,
     /// How much of a tool's output the model sees.
     pub tool_output_chars: usize,
     /// How long the model may go without news of a background task it is
@@ -162,6 +170,8 @@ impl Default for Limits {
             retry_base_ms: 500,
             retry_max_ms: 32_000,
             idle_timeout_ms: 300_000,
+            first_token_timeout_ms: 0,
+            stream_idle_timeout_ms: 0,
             tool_output_chars: 30_000,
             check_in_ms: 600_000,
         }
@@ -171,6 +181,40 @@ impl Default for Limits {
 impl Limits {
     pub fn idle_timeout(&self) -> Duration {
         Duration::from_millis(self.idle_timeout_ms)
+    }
+
+    /// How long to wait from sending the request until the first real content,
+    /// thinking, or tool-call delta arrives (immune to SSE comments and pings).
+    /// Scales up on consecutive retry attempts so a rare huge cold prefill never
+    /// traps the session in a retry loop.
+    pub fn first_token_timeout(
+        &self,
+        heavy_thinking: bool,
+        streams_thinking: bool,
+        attempt: u32,
+    ) -> Duration {
+        let idle = self.idle_timeout();
+        if self.first_token_timeout_ms > 0 {
+            return Duration::from_millis(self.first_token_timeout_ms).min(idle);
+        }
+        let base_secs: u64 = if !heavy_thinking {
+            45
+        } else if streams_thinking {
+            75
+        } else {
+            return idle;
+        };
+        let scale = 1u64 << attempt.min(2);
+        Duration::from_secs(base_secs.saturating_mul(scale)).min(idle)
+    }
+
+    /// How long a stream may stall without meaningful deltas once output has begun.
+    pub fn stream_idle_timeout(&self, heavy_thinking: bool) -> Duration {
+        let idle = self.idle_timeout();
+        if self.stream_idle_timeout_ms > 0 {
+            return Duration::from_millis(self.stream_idle_timeout_ms).min(idle);
+        }
+        Duration::from_secs(if heavy_thinking { 90 } else { 45 }).min(idle)
     }
 }
 
@@ -222,5 +266,76 @@ impl Config {
             .values()
             .filter_map(|provider| provider.api_key_env.clone())
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn phased_timeouts_adapt_to_thinking_mode_and_retries() {
+        let limits = Limits::default();
+        // Standard turns: 45s -> 90s -> 180s -> capped at 180s (<= 300s idle).
+        assert_eq!(
+            limits.first_token_timeout(false, false, 0),
+            Duration::from_secs(45)
+        );
+        assert_eq!(
+            limits.first_token_timeout(false, false, 1),
+            Duration::from_secs(90)
+        );
+        assert_eq!(
+            limits.first_token_timeout(false, false, 2),
+            Duration::from_secs(180)
+        );
+        assert_eq!(
+            limits.first_token_timeout(false, false, 5),
+            Duration::from_secs(180)
+        );
+        // Heavy streamed thinking: 75s -> 150s -> 300s.
+        assert_eq!(
+            limits.first_token_timeout(true, true, 0),
+            Duration::from_secs(75)
+        );
+        assert_eq!(
+            limits.first_token_timeout(true, true, 1),
+            Duration::from_secs(150)
+        );
+        assert_eq!(
+            limits.first_token_timeout(true, true, 2),
+            Duration::from_secs(300)
+        );
+        // Heavy hidden reasoning (no thinking deltas): keeps full idle ceiling.
+        assert_eq!(
+            limits.first_token_timeout(true, false, 0),
+            Duration::from_secs(300)
+        );
+        // Stream idle timeouts: 45s standard, 90s heavy thinking.
+        assert_eq!(limits.stream_idle_timeout(false), Duration::from_secs(45));
+        assert_eq!(limits.stream_idle_timeout(true), Duration::from_secs(90));
+
+        // Lower idle_timeout_ms caps both phased timeouts cleanly.
+        let tight = Limits {
+            idle_timeout_ms: 400,
+            ..Limits::default()
+        };
+        assert_eq!(
+            tight.first_token_timeout(false, false, 0),
+            Duration::from_millis(400)
+        );
+        assert_eq!(tight.stream_idle_timeout(true), Duration::from_millis(400));
+
+        // Explicit overrides take precedence (still capped by idle_timeout_ms).
+        let custom = Limits {
+            first_token_timeout_ms: 20_000,
+            stream_idle_timeout_ms: 15_000,
+            ..Limits::default()
+        };
+        assert_eq!(
+            custom.first_token_timeout(true, false, 0),
+            Duration::from_secs(20)
+        );
+        assert_eq!(custom.stream_idle_timeout(true), Duration::from_secs(15));
     }
 }

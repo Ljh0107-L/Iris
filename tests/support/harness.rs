@@ -49,6 +49,7 @@ pub fn limits() -> Limits {
         idle_timeout_ms: 8_000,
         tool_output_chars: 4_000,
         check_in_ms: 600_000,
+        ..Limits::default()
     }
 }
 

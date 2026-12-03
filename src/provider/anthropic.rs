@@ -128,15 +128,20 @@ pub struct AnthropicParser {
 
 impl AnthropicParser {
     fn read_usage(&mut self, usage: &Value) {
-        let current = self.usage.get_or_insert_default();
         let input = number(usage, "input_tokens")
             + number(usage, "cache_creation_input_tokens")
             + number(usage, "cache_read_input_tokens");
+        let cached = number(usage, "cache_read_input_tokens");
+        let output = number(usage, "output_tokens");
+        if input == 0 && cached == 0 && output == 0 {
+            return;
+        }
+        let current = self.usage.get_or_insert_default();
         if input > 0 {
             current.input = input;
         }
-        current.cached = current.cached.max(number(usage, "cache_read_input_tokens"));
-        current.output = current.output.max(number(usage, "output_tokens"));
+        current.cached = current.cached.max(cached);
+        current.output = current.output.max(output);
     }
 
     fn start(&mut self, index: u64, raw: &Value, out: &mut Vec<Update>) {
