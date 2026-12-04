@@ -9,7 +9,7 @@ import { Icon } from './Icons.jsx';
 import { api, downloadFile, notify, openFile } from './store.js';
 import { resolveMarkdownReference } from './file-paths.js';
 import { loadMarkdownImages, prepareFileFragment, prepareFileMarkdown, scrollMarkdownAnchor } from './markdown-files.js';
-import { markdownBlocks, tildeCodeFixExtension, unchangedBlocks } from './markdown-blocks.js';
+import { isWideTable, markdownBlocks, tildeCodeFixExtension, unchangedBlocks } from './markdown-blocks.js';
 
 // ---------------------------------------------------------------- popover menu
 export function Popover({ anchor, open, onClose, children, placement = 'top-start', width, className = '', reserveRight = 0 }) {
@@ -147,6 +147,11 @@ renderer.codespan = ({ text }) => {
   const parts = text.split('/').filter(Boolean);
   const label = escapeHtml(parts.length >= 3 && !text.endsWith('/') ? parts.at(-1) : text);
   return `<code class="file-ref" data-kind="${fileBadgeKind(text)}" data-path="${escaped}" title="${escaped}">${label}</code>`;
+};
+const defaultTable = renderer.table;
+renderer.table = function (token) {
+  const cls = isWideTable(token) ? 'table-wrap wide' : 'table-wrap';
+  return `<div class="${cls}">${defaultTable.call(this, token)}</div>`;
 };
 marked.setOptions({ gfm: true, breaks: false, renderer });
 marked.use(tildeCodeFixExtension);

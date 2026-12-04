@@ -1112,7 +1112,7 @@ body.window-inactive .nav-item:not(:hover):not(:focus-visible) .nav-shortcut { o
 .markdown table {
   font-size: 14px;
   line-height: 1.5;
-  margin: 10px 0 16px;
+  margin: 0;
 }
 /* A column's alignment from the Markdown (`---:` / `:-:`); numbers line up when right-aligned. */
 .markdown :is(th, td)[align="right"] { text-align: right; font-variant-numeric: tabular-nums; }

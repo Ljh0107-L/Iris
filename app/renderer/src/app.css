@@ -99,6 +99,16 @@
    prose and tool lines 15px on 21px, about 38px from the middle of one block's line to the next, text no wider
    than 690px inside a 736px column, task rows 28px, sidebar rows 32px. */
 .transcript-inner .markdown { font-size: 15px; line-height: 21px; max-width: 690px; }
+@container transcript (min-width: 840px) {
+  .transcript-inner .markdown { max-width: 732px; }
+  .transcript-inner .markdown > :not(.table-wrap.wide) { max-width: 690px; }
+  .transcript-inner .markdown > .table-wrap.wide {
+    --wide-w: min(1120px, calc(100cqi - 96px));
+    width: var(--wide-w);
+    max-width: none;
+    margin-left: calc((100% - var(--wide-w)) / 2);
+  }
+}
 .transcript-inner .markdown li { margin: 6px 0; }
 .transcript-inner .markdown h1 { font-size: 19px; line-height: 26px; }
 .transcript-inner .markdown h2 { font-size: 17px; line-height: 24px; }

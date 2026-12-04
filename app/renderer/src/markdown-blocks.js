@@ -68,6 +68,22 @@ export const tildeCodeFixExtension = {
   },
 };
 
+/** Heuristic for whether a GFM table benefits from breaking out wider than the 690px prose column. */
+export function isWideTable(token) {
+  const cols = token?.header?.length ?? 0;
+  if (cols >= 6) return true;
+  if (cols < 4) return false;
+  const cellWidth = cell => {
+    const plain = String(cell?.text ?? '').replace(/[`*_~]/g, '').trim();
+    let width = 0;
+    for (const ch of plain) width += /[\u3000-\u9fff\uf900-\uffef]/.test(ch) ? 1.7 : 1;
+    return width;
+  };
+  const sample = [token.header, ...(token.rows ?? []).slice(0, 6)];
+  const maxRow = sample.reduce((best, row) => Math.max(best, row.reduce((sum, cell) => sum + cellWidth(cell), 0)), 0);
+  return (cols >= 5 && maxRow >= 55) || (cols >= 4 && maxRow >= 80);
+}
+
 // How many leading blocks of `previous` are still what the reply says.
 export function unchangedBlocks(previous, next) {
   if (previous.context !== next.context) return 0;

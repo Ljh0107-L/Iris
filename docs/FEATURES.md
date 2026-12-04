@@ -109,6 +109,12 @@
 | 手动停掉的后台任务一律告诉模型 | 完成 | `tests/background.rs::watched_output_wakes_and_a_server_is_left_alone` `tests/background.rs::a_stop_is_told_even_when_the_model_was_reading_the_command` |
 | 右侧栏：上下文占用（重开应用后仍在）和输出速度 | 完成 | `test/ui/stage2.ui.mjs::model services, the Keychain, switching models, context and compaction` `tests/daemon_sessions.rs::a_conversation_opened_again_still_says_how_full_it_is` |
 
+## v1.4.5：Web Share 黑屏热修与 Markdown 宽表格自适应放宽
+
+| 功能 | 状态 | 自动测试 |
+|---|---|---|
+| 修复 `Sidebar.jsx` 缺失 `webVisitor` 声明导致的 Web Share 浏览器端黑屏崩溃；Markdown 宽表格自动识别 `.table-wrap.wide` 并按 `@container transcript` 对称放宽且禁止单元格劈词/劈数字 | 完成 | `test/transcript.test.mjs::isWideTable marks dense or wide multi-column tables while keeping compact tables narrow` |
+
 ## v1.4.4：全链路性能优化、流式滚动去抖、SSH 提速与 Markdown `~` 反引号修复
 
 | 功能 | 状态 | 自动测试 |

@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { Marked } from 'marked';
 import { applyEvent, emptyTranscript, fromSnapshot } from '../app/renderer/src/live.js';
 import { committedBlocks, displayBlocks, findBlocks, finishDisplayBlocks, partialArguments, providerFailure, toolStates, toolSummary } from '../app/renderer/src/transcript.js';
-import { markdownBlocks, tildeCodeFixExtension } from '../app/renderer/src/markdown-blocks.js';
+import { isWideTable, markdownBlocks, tildeCodeFixExtension } from '../app/renderer/src/markdown-blocks.js';
 import { liveCallStats } from '../app/renderer/src/diffs.js';
 
 const entry = (id, value) => ({ type: 'entry', entry: { id, at: id * 1000, entry: value } });
@@ -132,4 +132,16 @@ test('committedBlocks preserves stable block identity while streaming deltas app
   assert.equal(b1[1], b2[1], 'committed assistant block keeps object identity');
   assert.equal(b2.at(-1).text, 'Hello');
   assert.deepEqual(b2, displayBlocks(t, tools));
+});
+
+test('isWideTable marks dense or wide multi-column tables while keeping compact tables narrow', () => {
+  const m = new Marked({ gfm: true });
+  const tableToken = md => m.lexer(md).find(t => t.type === 'table');
+  assert.equal(isWideTable(tableToken('| Key | Value |\n|---|---|\n| a | 1 |')), false);
+  assert.equal(isWideTable(tableToken('| A | B | C | D |\n|---|---|---|---|\n| 1 | 2 | 3 | 4 |')), false);
+  assert.equal(isWideTable(tableToken(
+    '| Batch | Total Latency | Stage A | Stage B | Stage C | Memory I/O | Queue | Bottleneck |\n'
+    + '|---|---|---|---|---|---|---|---|\n'
+    + '| `B = 16` | `~120 ms` | `42.5 ms` | `18.2 ms` | `24.0 ms` | `31.4 ms` | `~64 ms` | Sort |',
+  )), true);
 });

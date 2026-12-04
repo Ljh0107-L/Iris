@@ -105,6 +105,7 @@ export const Sidebar = memo(function Sidebar({ peek = false }) {
   const view = useStore(s => s.view);
   const webMode = useStore(s => s.webMode);
   const webHost = useStore(s => s.webHost);
+  const webVisitor = useStore(s => s.webVisitor);
   const shareOpen = useStore(s => s.shareOpen);
   const hosts = useStore(s => s.ssh.hosts);
   const shares = useStore(s => s.shares);

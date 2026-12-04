@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.4.5
+
+Web Share blank-screen hotfix and adaptive wide Markdown tables:
+
+- **Fixed Web Share blank screen (`ReferenceError: webVisitor is not defined`)**: restored the `webVisitor` store selector in `Sidebar.jsx` that was accidentally removed in `1.4.3`, fixing the runtime crash that caused authenticated Web Share browser sessions to render a blank dark screen on load.
+- **Adaptive wide Markdown tables & no mid-word cell splitting**: wrapped Markdown tables in `.table-wrap` (`marked` `renderer.table`), overrode inherited `word-break: break-word` inside table cells (`word-break: normal` + `white-space: nowrap` on inline `<code>` pills) so numbers, units, and words no longer split mid-token, switched table header backgrounds to theme-aware `var(--surface)` with hairline borders, and used CSS container queries (`@container transcript`) so wide multi-column tables automatically expand symmetrically up to `min(1120px, 100cqi - 96px)` when viewport space allows while compact tables stay flush-left with the 690 px prose column and narrow panes scroll smoothly inside `.table-wrap`.
+
 ## 1.4.4
 
 End-to-end performance optimization, smooth scroll anchoring during streaming, SSH tunnel speedups, and Markdown inline-code fix:

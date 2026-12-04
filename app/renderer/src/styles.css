@@ -194,7 +194,7 @@ code, pre, kbd { font-family: var(--mono); }
 .markdown img[data-preview-path] { cursor: zoom-in; }
 .fp-pdf { display: block; width: 100%; height: 100%; min-height: 350px; border: 0; }
 @keyframes enter { from { opacity: 0; transform: translateY(3px); } }
-.transcript-shell { flex: 1; display: flex; position: relative; min-height: 0; min-width: 0; }
+.transcript-shell { flex: 1; display: flex; position: relative; min-height: 0; min-width: 0; container-type: inline-size; container-name: transcript; }
 .transcript-loading { position: absolute; inset: 0; display: grid; place-items: center; pointer-events: none; color: var(--muted); }
 .reasoning-tokens { flex-shrink: 0; color: var(--faint); font-size: 14px; font-variant-numeric: tabular-nums; }
 .reasoning-tokens::before { content: '·'; margin-right: 6px; }
@@ -221,9 +221,13 @@ code, pre, kbd { font-family: var(--mono); }
 .markdown .katex-display { margin: 6px 0 14px; padding: 4px 0; overflow-x: auto; overflow-y: hidden; }
 .markdown .math-block .katex-display { margin: 0 0 12px; }
 .markdown blockquote { margin: 8px 0; padding-left: 14px; border-left: 3px solid var(--border-strong); color: var(--text-2); }
-.markdown table { border-collapse: collapse; margin: 8px 0 14px; font-size: 14px; display: block; overflow-x: auto; }
-.markdown th, .markdown td { border: 0.5px solid var(--border-strong); padding: 6px 12px; text-align: left; }
-.markdown th { background: rgba(255, 255, 255, .04); font-weight: 600; }
+.markdown .table-wrap { margin: 10px 0 16px; max-width: 100%; overflow-x: auto; border: 1px solid var(--hairline); border-radius: var(--r-md, 8px); }
+.markdown table { display: table; width: 100%; border-collapse: collapse; margin: 0; font-size: 14px; line-height: 1.5; word-break: normal; overflow-wrap: normal; }
+.markdown th, .markdown td { border: 0; border-bottom: 1px solid var(--hairline); border-right: 1px solid var(--hairline); padding: 7px 11px; text-align: left; vertical-align: top; }
+.markdown th:last-child, .markdown td:last-child { border-right: 0; }
+.markdown tr:last-child td { border-bottom: 0; }
+.markdown th { background: var(--surface, rgba(255, 255, 255, .04)); font-weight: 600; }
+.markdown :is(th, td) code { white-space: nowrap; padding: 1px 5px; }
 .markdown hr { border: 0; border-top: 0.5px solid var(--border-strong); margin: 18px 0; }
 @keyframes pulse { 50% { opacity: .25; } }
 .markdown .code-block { margin: 8px 0 14px; border: 0.5px solid var(--border); border-radius: 12px; overflow: hidden; background: #1c1c1c; }
