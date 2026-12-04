@@ -1,6 +1,6 @@
 {
   "name": "iris",
-  "version": "1.4.5",
+  "version": "1.4.6",
   "description": "A coding agent for this Mac and your SSH hosts",
   "private": true,
   "type": "module",

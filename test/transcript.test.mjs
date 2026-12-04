@@ -138,7 +138,21 @@ test('isWideTable marks dense or wide multi-column tables while keeping compact 
   const m = new Marked({ gfm: true });
   const tableToken = md => m.lexer(md).find(t => t.type === 'table');
   assert.equal(isWideTable(tableToken('| Key | Value |\n|---|---|\n| a | 1 |')), false);
+  assert.equal(isWideTable(tableToken('| 参数 | 类型 | 默认值 |\n|---|---|---|\n| timeout | number | 30000 |')), false);
   assert.equal(isWideTable(tableToken('| A | B | C | D |\n|---|---|---|---|\n| 1 | 2 | 3 | 4 |')), false);
+  // Markdown link URLs should not inflate visible cell width.
+  assert.equal(isWideTable(tableToken('| A | B | C |\n|---|---|---|\n| [doc](https://example.com/very/long/path/that/is/not/shown/in/cell) | ok | 1 |')), false);
+  // Dense 3-column command/result tables break out wider when rows exceed prose width.
+  assert.equal(isWideTable(tableToken(
+    '| Layer | Command | Result |\n'
+    + '|---|---|---|\n'
+    + '| Core runtime (with two table layout fixes) | `pytest tests/test_tables.py tests/test_versions.py` | 42 passed (0 failed) |',
+  )), true);
+  // Wide rows past row 6 are still inspected.
+  const rows = Array.from({ length: 8 }, (_, i) => i < 7
+    ? '| a | b | c |'
+    : '| Core runtime (with two table layout fixes) | `pytest tests/test_tables.py tests/test_versions.py` | 42 passed (0 failed) |');
+  assert.equal(isWideTable(tableToken(`| Layer | Command | Result |\n|---|---|---|\n${rows.join('\n')}`)), true);
   assert.equal(isWideTable(tableToken(
     '| Batch | Total Latency | Stage A | Stage B | Stage C | Memory I/O | Queue | Bottleneck |\n'
     + '|---|---|---|---|---|---|---|---|\n'

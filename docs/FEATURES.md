@@ -109,6 +109,12 @@
 | 手动停掉的后台任务一律告诉模型 | 完成 | `tests/background.rs::watched_output_wakes_and_a_server_is_left_alone` `tests/background.rs::a_stop_is_told_even_when_the_model_was_reading_the_command` |
 | 右侧栏：上下文占用（重开应用后仍在）和输出速度 | 完成 | `test/ui/stage2.ui.mjs::model services, the Keychain, switching models, context and compaction` `tests/daemon_sessions.rs::a_conversation_opened_again_still_says_how_full_it_is` |
 
+## v1.4.6：Markdown 表格内长代码折行、高密度 3 列表宽表自适应与居中修正
+
+| 功能 | 状态 | 自动测试 |
+|---|---|---|
+| 解除表格内行内代码 `white-space: nowrap` 以防长命令挤裁尾列；`isWideTable` 覆盖高密度 3 列表与前 20 行；修正 `app.css` 宽度覆盖并限定顶层回复宽表对称居中、溢出时展示淡色横向滚动条 | 完成 | `test/transcript.test.mjs::isWideTable marks dense or wide multi-column tables while keeping compact tables narrow` |
+
 ## v1.4.5：Web Share 黑屏热修与 Markdown 宽表格自适应放宽
 
 | 功能 | 状态 | 自动测试 |

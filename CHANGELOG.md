@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.4.6
+
+Markdown table wrapping, dense 3-column wide-table support, and centering fix:
+
+- **Fixed long inline code clipping table columns**: replaced `white-space: nowrap` on `.markdown :is(th, td) code` with `white-space: normal; overflow-wrap: break-word;` so multi-word shell commands inside table cells wrap cleanly at spaces instead of pushing trailing columns past the right edge, while keeping `word-break: normal` on `.markdown table` so numbers, units, and words stay intact.
+- **Dense 3-column wide-table breakout & container centering fix**: lowered `isWideTable()`'s minimum column threshold from 4 to 3 (sampling up to 20 rows and measuring Markdown link labels instead of hidden URLs) so dense 3-column tables (e.g., command/result summaries) expand symmetrically on wide viewports; removed the duplicate `.transcript-inner .markdown { max-width: 678px; }` rule in `app.css` that previously overrode the `@container transcript` 732 px centering baseline, and scoped `.table-wrap.wide` breakout to top-level reply Markdown blocks so nested cards never overflow.
+- **Subtle horizontal scroll cue on overflowing tables**: gave `:where(.markdown .table-wrap)::-webkit-scrollbar-thumb` a faint default thumb tint so tables that genuinely require horizontal scrolling on narrow viewports stay visibly scrollable instead of looking silently truncated.
+
 ## 1.4.5
 
 Web Share blank-screen hotfix and adaptive wide Markdown tables:

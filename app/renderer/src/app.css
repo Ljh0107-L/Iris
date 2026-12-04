@@ -98,11 +98,11 @@
 /* ------------------------------------------------------------ Measured against Claude Desktop (dark, 2× capture):
    prose and tool lines 15px on 21px, about 38px from the middle of one block's line to the next, text no wider
    than 690px inside a 736px column, task rows 28px, sidebar rows 32px. */
-.transcript-inner .markdown { font-size: 15px; line-height: 21px; max-width: 690px; }
+.transcript-inner .markdown { font-size: 15px; line-height: 21px; max-width: 678px; }
 @container transcript (min-width: 840px) {
-  .transcript-inner .markdown { max-width: 732px; }
-  .transcript-inner .markdown > :not(.table-wrap.wide) { max-width: 690px; }
-  .transcript-inner .markdown > .table-wrap.wide {
+  .transcript-inner > .history-virtual-row[data-block-kind="text"] > .markdown { max-width: 732px; }
+  .transcript-inner > .history-virtual-row[data-block-kind="text"] > .markdown > :not(.table-wrap.wide) { max-width: 678px; }
+  .transcript-inner > .history-virtual-row[data-block-kind="text"] > .markdown > .table-wrap.wide {
     --wide-w: min(1120px, calc(100cqi - 96px));
     width: var(--wide-w);
     max-width: none;
@@ -179,7 +179,6 @@
 
 /* Measured again, region by region, with the same content rendered in both. */
 .user-bubble { font-size: 15px; line-height: 21px; }
-.transcript-inner .markdown { max-width: 678px; }
 :root[data-theme="dark"] .composer-box { background: #303030; }
 .transcript-inner .todo-card { padding-left: 12px; }
 /* The arrow after a line: as strong as its words, and close to them. */

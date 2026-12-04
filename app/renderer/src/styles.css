@@ -227,7 +227,7 @@ code, pre, kbd { font-family: var(--mono); }
 .markdown th:last-child, .markdown td:last-child { border-right: 0; }
 .markdown tr:last-child td { border-bottom: 0; }
 .markdown th { background: var(--surface, rgba(255, 255, 255, .04)); font-weight: 600; }
-.markdown :is(th, td) code { white-space: nowrap; padding: 1px 5px; }
+.markdown :is(th, td) code { white-space: normal; overflow-wrap: break-word; padding: 1px 5px; }
 .markdown hr { border: 0; border-top: 0.5px solid var(--border-strong); margin: 18px 0; }
 @keyframes pulse { 50% { opacity: .25; } }
 .markdown .code-block { margin: 8px 0 14px; border: 0.5px solid var(--border); border-radius: 12px; overflow: hidden; background: #1c1c1c; }
