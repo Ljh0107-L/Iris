@@ -174,7 +174,7 @@ function fadeInTail(nodes, count) {
   }
   for (let i = texts.length - 1; i >= 0 && count > 0; i--) {
     const node = texts[i], length = node.data.length;
-    if (!node.data.trim() || node.parentElement?.closest('.katex, svg')) continue;
+    if (!node.data.trim() || node.parentElement?.closest('.katex, svg')) { count -= length; continue; }
     const take = Math.min(length, count), span = document.createElement('span');
     span.className = 'md-fresh'; span.textContent = node.data.slice(length - take);
     node.data = node.data.slice(0, length - take); node.after(span);
@@ -202,7 +202,8 @@ function updateMarkdownBlocks(root, shown, text, { documentPath, readFile }) {
     shown.drawn.push({ nodes, ids: [...ids].filter(id => !before.has(id)), dispose: readFile ? loadMarkdownImages(within, readFile) : null });
   }
   const now = added.map(node => node.textContent).join('');
-  if (now.length > said.length && now.startsWith(said)) fadeInTail(added, now.length - said.length);
+  const saidTrimmed = said.trimEnd(), nowTrimmed = now.trimEnd();
+  if (nowTrimmed.length > saidTrimmed.length && nowTrimmed.startsWith(saidTrimmed)) fadeInTail(added, now.length - said.length);
 }
 
 export const Markdown = memo(function Markdown({ text, streaming, sessionId, documentPath, refreshKey }) {

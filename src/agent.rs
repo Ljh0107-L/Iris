@@ -1329,7 +1329,11 @@ async fn stream_reply(
             }
         };
         let result = parser.feed(&next, &mut updates);
-        let progressed = !updates.is_empty() || parser.is_complete();
+        let progressed = parser.is_complete()
+            || updates.iter().any(|update| match update {
+                Update::Text(text) | Update::Thinking(text) => !text.trim().is_empty(),
+                Update::ToolArgs { .. } | Update::ToolCall(_) => true,
+            });
         updates.drain(..).for_each(&mut on_update);
         if let Err(error) = result {
             return SampleEnd::Failed(error);

@@ -109,6 +109,12 @@
 | 手动停掉的后台任务一律告诉模型 | 完成 | `tests/background.rs::watched_output_wakes_and_a_server_is_left_alone` `tests/background.rs::a_stop_is_told_even_when_the_model_was_reading_the_command` |
 | 右侧栏：上下文占用（重开应用后仍在）和输出速度 | 完成 | `test/ui/stage2.ui.mjs::model services, the Keychain, switching models, context and compaction` `tests/daemon_sessions.rs::a_conversation_opened_again_still_says_how_full_it_is` |
 
+## v1.4.7：Gemini `<ctrlN>` 泄漏熔断与历史清洗、纯空白超时加固与流式防闪字
+
+| 功能 | 状态 | 自动测试 |
+|---|---|---|
+| `GeminiParser` 跨 chunk 剥离尾部泄漏 `<ctrlN>` 并在连续 3 次重复时优雅收尾、`model_parts` 清洗已污染历史；`stream_reply` 纯空白不再续命超时；前端 `fadeInTail` 跳过空白节点扣减字符数防旧字闪烁 | 完成 | `src/provider/tests.rs::gemini_strips_leaked_ctrl_tokens_and_breaks_repetition_loops` `tests/replay.rs::gemini_ctrl_loop_ends_cleanly_and_whitespace_does_not_extend_idle` |
+
 ## v1.4.6：Markdown 表格内长代码折行、高密度 3 列表宽表自适应与居中修正
 
 | 功能 | 状态 | 自动测试 |

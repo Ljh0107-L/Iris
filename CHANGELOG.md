@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.4.7
+
+Gemini leaked `<ctrlN>` control-token hotfix, stream stall hardening, and streaming fade-in fix:
+
+- **Stopped Gemini `<ctrlN>` (e.g. `<ctrl46>`) snowball loops & cleaned poisoned history**: `GeminiParser` now buffers split `<ctrlN>` prefixes across SSE chunk boundaries, strips leaked trailing `<ctrlN>` tokens at part/turn boundaries (preserving legitimate mid-prose mentions verbatim), and breaks out cleanly as `EndTurn`/`ToolUse` as soon as 3 consecutive `<ctrlN>` tokens arrive—ending the turn immediately with the clean prose intact instead of burning thousands of tokens forever. `model_parts` also scrubs leaked trailing `<ctrlN>` runs (including truncated `<ctrl...` tails from interrupted turns) when replaying history to Gemini, immediately curing already-poisoned sessions without altering stored `.jsonl` files.
+- **Prevented pure-whitespace streams from extending `stream_idle` indefinitely**: `stream_reply` in `src/agent.rs` now only resets the mid-stream idle deadline on updates that contain non-whitespace text/thinking, tool arguments, tool calls, or completion.
+- **Fixed trailing-character flashing during streaming (`ui.jsx`)**: `fadeInTail` now subtracts skipped whitespace/KaTeX/SVG node lengths from its character budget instead of spilling that count onto earlier visible text, and `updateMarkdownBlocks` skips fade-in replay when only trailing whitespace grew.
+
 ## 1.4.6
 
 Markdown table wrapping, dense 3-column wide-table support, and centering fix:

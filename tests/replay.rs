@@ -717,3 +717,121 @@ async fn mid_stream_ping_stall_times_out_at_stream_idle() {
         "expected incomplete-reply notice after mid-stream stall: {notices:?}"
     );
 }
+
+#[tokio::test]
+async fn gemini_ctrl_loop_ends_cleanly_and_whitespace_does_not_extend_idle() {
+    use std::time::{Duration, Instant};
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+
+    // 1. Gemini streaming a `<ctrl46>` storm ends cleanly right after the 3rd tag,
+    //    preserving the real prose and saving zero `<ctrl46>` to history.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let ctrl_server = tokio::spawn(async move {
+        let Ok((mut socket, _)) = listener.accept().await else {
+            return;
+        };
+        drain_http_request(&mut socket).await;
+        let head = concat!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n",
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"*(Summary complete.)*\"}]}}]}\n\n",
+        );
+        if socket.write_all(head.as_bytes()).await.is_err() {
+            return;
+        }
+        let _ = socket.flush().await;
+        for _ in 0..500 {
+            let chunk = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"\\n<ctrl46>\"}]}}]}\n\n";
+            if socket.write_all(chunk.as_bytes()).await.is_err() {
+                break;
+            }
+            let _ = socket.flush().await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    });
+
+    let mut harness = Harness::with(Protocol::Gemini, |provider, limits| {
+        provider.base_url = format!("http://{addr}/v1beta");
+        limits.first_token_timeout_ms = 4_000;
+        limits.stream_idle_timeout_ms = 2_000;
+        limits.idle_timeout_ms = 8_000;
+    })
+    .await;
+
+    let started = Instant::now();
+    harness.run("check status").await;
+    let elapsed = started.elapsed();
+    ctrl_server.abort();
+
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "ctrl46 storm should end immediately instead of hanging (took {elapsed:?})"
+    );
+    assert_eq!(streamed_text(&harness), "*(Summary complete.)*");
+    let saved = replies(&harness);
+    assert_eq!(saved.len(), 1);
+    let saved_text: String = saved[0]
+        .blocks
+        .iter()
+        .filter_map(|b| match &b.body {
+            BlockBody::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(saved_text, "*(Summary complete.)*");
+
+    // 2. Pure-whitespace text deltas must not keep extending stream_idle_timeout_ms forever.
+    let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_addr = ws_listener.local_addr().unwrap();
+    let ws_server = tokio::spawn(async move {
+        let Ok((mut socket, _)) = ws_listener.accept().await else {
+            return;
+        };
+        drain_http_request(&mut socket).await;
+        let head = concat!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n",
+            "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hello\"}]}}]}\n\n",
+        );
+        if socket.write_all(head.as_bytes()).await.is_err() {
+            return;
+        }
+        let _ = socket.flush().await;
+        for _ in 0..80 {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let chunk =
+                "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"    \"}]}}]}\n\n";
+            if socket.write_all(chunk.as_bytes()).await.is_err() {
+                break;
+            }
+            let _ = socket.flush().await;
+        }
+    });
+
+    let mut ws_harness = Harness::with(Protocol::Gemini, |provider, limits| {
+        provider.base_url = format!("http://{ws_addr}/v1beta");
+        limits.first_token_timeout_ms = 4_000;
+        limits.stream_idle_timeout_ms = 220;
+        limits.idle_timeout_ms = 8_000;
+        limits.max_retries = 0;
+    })
+    .await;
+
+    let started = Instant::now();
+    ws_harness.run("hello").await;
+    let elapsed = started.elapsed();
+    ws_server.abort();
+
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "whitespace-only deltas must time out at stream_idle_timeout_ms (took {elapsed:?})"
+    );
+    assert!(
+        ws_harness
+            .seen
+            .iter()
+            .any(|e| matches!(e, Event::Error { text } if text.contains("stalled"))),
+        "expected stalled error after whitespace-only stream: {:?}",
+        ws_harness.seen
+    );
+}

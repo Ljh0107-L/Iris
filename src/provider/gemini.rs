@@ -137,10 +137,27 @@ fn model_parts(reply: &Assistant) -> Vec<Value> {
         .iter()
         .filter_map(|block| {
             if native && let Some(raw) = &block.raw {
+                // Scrub leaked trailing `<ctrlN>` control tokens from stored unsigned
+                // text blocks so poisoned history never triggers a self-reinforcing loop.
+                if raw.get("thoughtSignature").is_none()
+                    && !raw["thought"].as_bool().unwrap_or(false)
+                    && let Some(text) = raw.get("text").and_then(Value::as_str)
+                    && let Some(cleaned) = strip_trailing_ctrl_tokens(text)
+                {
+                    if cleaned.is_empty() {
+                        return None;
+                    }
+                    let mut copy = raw.clone();
+                    copy["text"] = json!(cleaned);
+                    return Some(copy);
+                }
                 return Some(raw.clone());
             }
             match &block.body {
-                BlockBody::Text { text } if !text.is_empty() => Some(json!({"text": text})),
+                BlockBody::Text { text } => {
+                    let text = strip_trailing_ctrl_tokens(text).unwrap_or(text.as_str());
+                    (!text.is_empty()).then(|| json!({"text": text}))
+                }
                 BlockBody::ToolCall(call) => {
                     let mut part = json!({"functionCall": {
                         "name": call.name,
@@ -374,11 +391,188 @@ fn set_json_path(root: &mut Value, path: &str, value: Value, append_string: bool
     }
 }
 
+/// Consecutive leaked `<ctrlN>` control tokens that indicate a degenerate end-of-turn loop.
+const CTRL_LOOP_LIMIT: usize = 3;
+/// Cap on buffered whitespace after a held `<ctrlN>` before treating it as a loop.
+const CTRL_HELD_MAX_BYTES: usize = 256;
+
+enum CtrlMatch {
+    Complete(usize),
+    Partial,
+    None,
+}
+
+/// Matches a Gemini control token `<ctrlN>` (1..=4 ASCII digits) at the start of `s`,
+/// or a partial prefix of one at the end of `s`.
+fn match_ctrl_at(s: &str) -> CtrlMatch {
+    const PREFIX: &[u8] = b"<ctrl";
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || bytes[0] != b'<' {
+        return CtrlMatch::None;
+    }
+    if bytes.len() < PREFIX.len() {
+        return if PREFIX.starts_with(bytes) {
+            CtrlMatch::Partial
+        } else {
+            CtrlMatch::None
+        };
+    }
+    if !bytes.starts_with(PREFIX) {
+        return CtrlMatch::None;
+    }
+    let mut i = PREFIX.len();
+    let digit_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() && i - digit_start < 4 {
+        i += 1;
+    }
+    if i == bytes.len() {
+        return CtrlMatch::Partial;
+    }
+    if i > digit_start && bytes[i] == b'>' {
+        CtrlMatch::Complete(i + 1)
+    } else {
+        CtrlMatch::None
+    }
+}
+
+/// Strips leaked trailing `<ctrlN>` control tokens (and any partial `<ctrl...` cut mid-tag
+/// after a `<ctrlN>` run) from stored text. Returns `None` if no trailing `<ctrlN>` exists.
+pub(crate) fn strip_trailing_ctrl_tokens(text: &str) -> Option<&str> {
+    let mut candidate = text.trim_end().len();
+    if let Some(lt) = text[..candidate].rfind('<')
+        && matches!(match_ctrl_at(&text[lt..candidate]), CtrlMatch::Partial)
+    {
+        candidate = text[..lt].trim_end().len();
+    }
+    let mut stripped = 0usize;
+    let mut cur = candidate;
+    while cur > 0 && text.as_bytes()[cur - 1] == b'>' {
+        let Some(lt) = text[..cur].rfind('<') else {
+            break;
+        };
+        if matches!(match_ctrl_at(&text[lt..cur]), CtrlMatch::Complete(len) if lt + len == cur) {
+            stripped += 1;
+            cur = text[..lt].trim_end().len();
+        } else {
+            break;
+        }
+    }
+    (stripped > 0).then(|| &text[..cur])
+}
+
+/// Streaming filter for leaked Gemini `<ctrlN>` tokens (e.g. `<ctrl46>`).
+/// Holds trailing `<ctrlN>` tokens (and split prefixes across chunk boundaries) until
+/// either real prose follows (flushed verbatim) or the part ends / loops (dropped).
+#[derive(Default)]
+struct CtrlFilter {
+    held: String,
+}
+
+impl CtrlFilter {
+    /// Processes `chunk`, appending safe text to `emit`. Returns `true` when a
+    /// degenerate `<ctrlN>` repetition loop is detected and the stream should stop.
+    fn push(&mut self, chunk: &str, emit: &mut String) -> bool {
+        if self.held.is_empty() && !chunk.contains('<') {
+            emit.push_str(chunk);
+            return false;
+        }
+        let mut buf = std::mem::take(&mut self.held);
+        buf.push_str(chunk);
+        let mut i = 0usize;
+        let mut streak = 0usize;
+        let mut hold_start = 0usize;
+        while i < buf.len() {
+            if streak > 0 {
+                while let Some(ch) = buf[i..].chars().next() {
+                    if ch.is_whitespace() {
+                        i += ch.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                if i == buf.len() {
+                    if buf.len() - hold_start > CTRL_HELD_MAX_BYTES {
+                        return true;
+                    }
+                    self.held = buf[hold_start..].to_string();
+                    return false;
+                }
+                match match_ctrl_at(&buf[i..]) {
+                    CtrlMatch::Complete(len) => {
+                        i += len;
+                        streak += 1;
+                        if streak >= CTRL_LOOP_LIMIT {
+                            return true;
+                        }
+                    }
+                    CtrlMatch::Partial => {
+                        self.held = buf[hold_start..].to_string();
+                        return false;
+                    }
+                    CtrlMatch::None => {
+                        // Real text followed a lone/pair `<ctrlN>`: preserve prose verbatim.
+                        emit.push_str(&buf[hold_start..i]);
+                        streak = 0;
+                    }
+                }
+            } else {
+                let Some(rel) = buf[i..].find('<') else {
+                    emit.push_str(&buf[i..]);
+                    return false;
+                };
+                let lt = i + rel;
+                match match_ctrl_at(&buf[lt..]) {
+                    CtrlMatch::Complete(len) => {
+                        let ws_start = i + buf[i..lt].trim_end().len();
+                        emit.push_str(&buf[i..ws_start]);
+                        hold_start = ws_start;
+                        i = lt + len;
+                        streak = 1;
+                    }
+                    CtrlMatch::Partial => {
+                        let ws_start = i + buf[i..lt].trim_end().len();
+                        emit.push_str(&buf[i..ws_start]);
+                        self.held = buf[ws_start..].to_string();
+                        return false;
+                    }
+                    CtrlMatch::None => {
+                        emit.push_str(&buf[i..lt + 1]);
+                        i = lt + 1;
+                    }
+                }
+            }
+        }
+        if streak > 0 {
+            self.held = buf[hold_start..].to_string();
+        }
+        false
+    }
+
+    /// Finalizes the stream at a part or turn boundary. Trailing `<ctrlN>` tokens are
+    /// dropped (returning `true`), while a non-`<ctrlN>` partial prefix like `<` is flushed.
+    fn finish(&mut self, emit: &mut String) -> bool {
+        let held = std::mem::take(&mut self.held);
+        if held.is_empty() {
+            return false;
+        }
+        if strip_trailing_ctrl_tokens(&held).is_some() {
+            return true;
+        }
+        emit.push_str(&held);
+        false
+    }
+}
+
 #[derive(Default)]
 pub struct GeminiParser {
     slots: Slots,
     /// The unsigned text or thought part still growing.
     growing: Option<usize>,
+    /// Tracks whether the active `CtrlFilter` stream is thinking or text, plus a template
+    /// raw part in case the first chunk was entirely held before flushing.
+    ctrl: CtrlFilter,
+    ctrl_thought: bool,
+    ctrl_template: Option<Value>,
     /// A function call whose arguments are arriving via `partialArgs`.
     streaming_call: Option<StreamingCall>,
     usage: Option<Usage>,
@@ -386,7 +580,68 @@ pub struct GeminiParser {
 }
 
 impl GeminiParser {
-    fn close(&mut self) {
+    fn append_growing(
+        &mut self,
+        thought: bool,
+        template: &Value,
+        text: &str,
+        out: &mut Vec<Update>,
+    ) {
+        if text.is_empty() {
+            return;
+        }
+        out.push(if thought {
+            Update::Thinking(text.into())
+        } else {
+            Update::Text(text.into())
+        });
+        if let Some(slot) = self.growing {
+            let Block { body, raw } = &mut self.slots.0[slot].block;
+            if let BlockBody::Text { text: current } | BlockBody::Thinking { text: current } = body
+            {
+                current.push_str(text);
+            }
+            if let Some(raw) = raw {
+                append_field(raw, "text", text);
+            }
+            return;
+        }
+        let mut raw = template.clone();
+        if let Some(obj) = raw.as_object_mut() {
+            obj.insert("text".into(), Value::String(text.to_string()));
+        }
+        let block = if thought {
+            Block::thinking(text, Some(raw))
+        } else {
+            Block::text(text, Some(raw))
+        };
+        self.growing = Some(self.slots.push(block, false));
+    }
+
+    fn trim_growing_tail(&mut self) {
+        let Some(slot) = self.growing else { return };
+        let Block { body, raw } = &mut self.slots.0[slot].block;
+        if let BlockBody::Text { text } | BlockBody::Thinking { text } = body {
+            let trimmed_len = text.trim_end().len();
+            if trimmed_len < text.len() {
+                text.truncate(trimmed_len);
+                if let Some(obj) = raw.as_mut().and_then(Value::as_object_mut) {
+                    obj.insert("text".into(), Value::String(text.clone()));
+                }
+            }
+        }
+    }
+
+    fn close(&mut self, out: &mut Vec<Update>) {
+        let mut flushed = String::new();
+        let dropped_ctrl = self.ctrl.finish(&mut flushed);
+        let template = self.ctrl_template.take();
+        if !flushed.is_empty() {
+            let fallback = template.unwrap_or_else(|| json!({"text": ""}));
+            self.append_growing(self.ctrl_thought, &fallback, &flushed, out);
+        } else if dropped_ctrl {
+            self.trim_growing_tail();
+        }
         if let Some(slot) = self.growing.take() {
             self.slots.0[slot].done = true;
         }
@@ -400,7 +655,7 @@ impl GeminiParser {
 
     fn part(&mut self, part: &Value, out: &mut Vec<Update>) {
         if let Some(function) = part.get("functionCall") {
-            self.close();
+            self.close(out);
             let will_continue = function["willContinue"].as_bool().unwrap_or(false);
             let partials = function["partialArgs"].as_array();
             let name = string(function, "name");
@@ -511,39 +766,52 @@ impl GeminiParser {
         let thought = part["thought"].as_bool().unwrap_or(false);
         let text = string(part, "text");
         let signed = part.get("thoughtSignature").is_some();
-        if !text.is_empty() {
-            out.push(if thought {
-                Update::Thinking(text.into())
-            } else {
-                Update::Text(text.into())
-            });
-        }
-        let block = if thought {
-            Block::thinking(text, Some(part.clone()))
-        } else {
-            Block::text(text, Some(part.clone()))
-        };
         // A signed part stays exactly as sent: never merged or split.
         if signed || part.get("text").is_none() {
-            self.close();
+            self.close(out);
+            if !text.is_empty() {
+                out.push(if thought {
+                    Update::Thinking(text.into())
+                } else {
+                    Update::Text(text.into())
+                });
+            }
+            let block = if thought {
+                Block::thinking(text, Some(part.clone()))
+            } else {
+                Block::text(text, Some(part.clone()))
+            };
             self.slots.push(block, true);
             return;
         }
-        let continues = self
-            .growing
-            .is_some_and(|slot| self.slots.0[slot].block.is_thinking() == thought);
+        let continues = (self.growing.is_some() || self.ctrl_template.is_some())
+            && self.ctrl_thought == thought;
         if !continues {
-            self.close();
-            self.growing = Some(self.slots.push(block, false));
-            return;
+            self.close(out);
+            self.ctrl_thought = thought;
         }
-        let Some(slot) = self.growing else { return };
-        let Block { body, raw } = &mut self.slots.0[slot].block;
-        if let BlockBody::Text { text: current } | BlockBody::Thinking { text: current } = body {
-            current.push_str(text);
+        if self.growing.is_none() && self.ctrl_template.is_none() {
+            self.ctrl_template = Some(part.clone());
         }
-        if let Some(raw) = raw {
-            append_field(raw, "text", text);
+        let mut clean = String::new();
+        let loop_hit = self.ctrl.push(text, &mut clean);
+        self.append_growing(thought, part, &clean, out);
+        if loop_hit {
+            self.trim_growing_tail();
+            self.ctrl_template = None;
+            if let Some(slot) = self.growing.take() {
+                self.slots.0[slot].done = true;
+            }
+            let called = self
+                .slots
+                .0
+                .iter()
+                .any(|slot| slot.block.as_tool_call().is_some());
+            self.stop = Some(if called {
+                StopReason::ToolUse
+            } else {
+                StopReason::EndTurn
+            });
         }
     }
 }
@@ -574,13 +842,19 @@ impl Parser for GeminiParser {
         if let Some(parts) = candidate["content"]["parts"].as_array() {
             for part in parts {
                 self.part(part, out);
+                if self.stop.is_some() {
+                    break;
+                }
             }
+        }
+        if self.stop.is_some() {
+            return Ok(());
         }
         if let Some(reason) = candidate["finishReason"]
             .as_str()
             .filter(|reason| !reason.is_empty() && *reason != "FINISH_REASON_UNSPECIFIED")
         {
-            self.close();
+            self.close(out);
             self.finish_streaming_call(out);
             let called = self
                 .slots

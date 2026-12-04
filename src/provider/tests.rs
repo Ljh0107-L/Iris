@@ -284,6 +284,155 @@ fn gemini_streams_partial_function_call_arguments() {
 }
 
 #[test]
+fn gemini_strips_leaked_ctrl_tokens_and_breaks_repetition_loops() {
+    let chunk = |part: Value| json!({"candidates": [{"content": {"parts": [part]}}]});
+    let text_of = |updates: &[Update]| -> String {
+        updates
+            .iter()
+            .filter_map(|u| match u {
+                Update::Text(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect()
+    };
+
+    // 1. Single leaked `\n<ctrl46>\n` split across chunks before a signed empty part + STOP.
+    let (parser, updates) = feed(
+        Protocol::Gemini,
+        &[
+            chunk(json!({"text": "All checks passed."})),
+            chunk(json!({"text": "\n<ctrl"})),
+            chunk(json!({"text": "46>\n"})),
+            chunk(json!({"text": "", "thoughtSignature": "SIG-END"})),
+            json!({"candidates": [{"finishReason": "STOP"}]}),
+        ],
+    );
+    assert_eq!(parser.stop(), StopReason::EndTurn);
+    assert_eq!(text_of(&updates), "All checks passed.");
+    assert_eq!(
+        raws(&parser.slots().collect(Keep::All)),
+        [
+            json!({"text": "All checks passed."}),
+            json!({"text": "", "thoughtSignature": "SIG-END"}),
+        ]
+    );
+
+    // 2. Legitimate prose mentioning `<ctrl46>` and a trailing `<` at EOF stay verbatim.
+    let (parser, updates) = feed(
+        Protocol::Gemini,
+        &[
+            chunk(json!({"text": "The leaked token is <ctrl46> and `<ctrl46>` plus x <"})),
+            json!({"candidates": [{"finishReason": "STOP"}]}),
+        ],
+    );
+    assert_eq!(
+        text_of(&updates),
+        "The leaked token is <ctrl46> and `<ctrl46>` plus x <"
+    );
+    assert_eq!(
+        raws(&parser.slots().collect(Keep::All)),
+        [json!({"text": "The leaked token is <ctrl46> and `<ctrl46>` plus x <"})]
+    );
+
+    // 3. Repeated `<ctrl46>` storm breaks immediately without waiting for finishReason.
+    let mut parser = super::parser(Protocol::Gemini);
+    let mut updates = Vec::new();
+    for payload in [
+        chunk(json!({"text": "*(Summary complete.)*\n"})),
+        chunk(json!({"text": "<ctrl46>\n"})),
+        chunk(json!({"text": "<ctrl"})),
+        chunk(json!({"text": "46>\n<ctrl46>\n"})),
+    ] {
+        parser
+            .feed(
+                &SseEvent {
+                    event: None,
+                    data: payload.to_string(),
+                },
+                &mut updates,
+            )
+            .unwrap();
+    }
+    assert!(
+        parser.is_complete(),
+        "3 consecutive <ctrl46> must complete the reply"
+    );
+    assert_eq!(parser.stop(), StopReason::EndTurn);
+    let blocks = parser.slots().collect(Keep::All);
+    assert_eq!(raws(&blocks), [json!({"text": "*(Summary complete.)*"})]);
+
+    // 4. Outgoing Gemini history scrubs poisoned trailing `<ctrl46>` storms (including
+    //    truncated `<ctrl` tails from user-interrupted turns) while keeping signed parts.
+    use crate::message::{Assistant, UserKind};
+    let cfg = Provider {
+        protocol: Protocol::Gemini,
+        base_url: "https://example.invalid/v1beta".into(),
+        exact_url: false,
+        model: "gemini-test".into(),
+        models: Vec::new(),
+        api_key_env: None,
+        api_key: None,
+        max_output_tokens: 1024,
+        context_window: 100_000,
+        headers: Default::default(),
+        extra_body: Default::default(),
+        toolset: None,
+    };
+    let history = vec![
+        Entry::User {
+            text: "hi".into(),
+            kind: UserKind::Input,
+            batch: 0,
+            images: Vec::new(),
+            sender: None,
+        },
+        Entry::Assistant(Assistant {
+            protocol: Protocol::Gemini,
+            model: "gemini".into(),
+            blocks: vec![
+                Block::text(
+                    "回复正文。\n<ctrl46>\n<ctrl46>\n<ctrl",
+                    Some(json!({"text": "回复正文。\n<ctrl46>\n<ctrl46>\n<ctrl"})),
+                ),
+                Block::text(
+                    "",
+                    Some(json!({"text": "", "thoughtSignature": "SIG-KEEP"})),
+                ),
+            ],
+            stop: StopReason::Cut,
+            interrupted: true,
+            metrics: None,
+        }),
+        Entry::User {
+            text: "next".into(),
+            kind: UserKind::Input,
+            batch: 1,
+            images: Vec::new(),
+            sender: None,
+        },
+    ];
+    let req = build_request(
+        &cfg,
+        None,
+        &RequestContext {
+            system: "",
+            tools: &[],
+            history: &history,
+            session_id: "s",
+            max_output_tokens: 1024,
+        },
+    );
+    let model_parts = req.body["contents"][1]["parts"].as_array().unwrap();
+    assert_eq!(
+        model_parts,
+        &[
+            json!({"text": "回复正文。"}),
+            json!({"text": "", "thoughtSignature": "SIG-KEEP"}),
+        ]
+    );
+}
+
+#[test]
 fn chat_assembles_parallel_calls_by_index() {
     let delta = |delta: Value| json!({"choices": [{"delta": delta}]});
     let part = |i: u64, id: &str, name: &str, args: &str| {
