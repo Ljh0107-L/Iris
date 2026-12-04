@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Icon, IrisMark } from './Icons.jsx';
 import { Sidebar, SessionMenuItems } from './Sidebar.jsx';
 import { Composer, ComposerBar, NewSessionTrayHead } from './Composer.jsx';
@@ -49,7 +49,9 @@ import {
   toggleMap,
   toggleSidebar,
   totalTeamUnread,
+  usePresence,
   useStore,
+  useTranscript,
 } from './store.js';
 
 function ConfirmHost() {
@@ -176,9 +178,9 @@ function useEscapeStops(sessionId, running) {
 function TypingBar({ session }) {
   const webMode = useStore(s => s.webMode);
   const webVisitor = useStore(s => s.webVisitor);
-  const presence = useStore(s => s.presence);
   const hostKey = webMode ? '__local__' : (session?.host ?? null);
-  const entries = presenceEntriesForHost({ presence }, hostKey);
+  const hostPresence = usePresence(p => (hostKey ? p[hostKey] ?? null : null));
+  const entries = hostPresence?.active ? (hostPresence.online ?? []).filter(e => e.view !== 'away') : [];
   const typers = entries.filter(e => e.typing_session === session.id && !isSelfPresence(e, { webMode, webVisitor }));
   if (!typers.length) return null;
   const names = typers.length === 1
@@ -197,7 +199,7 @@ function TypingBar({ session }) {
 function PresencePill({ session }) {
   const webMode = useStore(s => s.webMode);
   const webVisitor = useStore(s => s.webVisitor);
-  const presence = useStore(s => s.presence);
+  const presence = usePresence();
   const sessions = useStore(s => s.sessions);
   const hostKey = presenceHostKey({ webMode }, session);
   const entries = presenceEntriesForHost({ presence }, hostKey);
@@ -260,8 +262,45 @@ function PresencePill({ session }) {
   );
 }
 
+const EMPTY_TRANSCRIPT = emptyTranscript();
+
+function SessionTranscript({ session }) {
+  const transcript = useTranscript(session.id) ?? EMPTY_TRANSCRIPT;
+  useEscapeStops(session.id, transcript.running || transcript.compacting);
+  const empty = transcript.loaded && !transcript.entries.length && !transcript.reply && !transcript.running && !transcript.error && !transcript.notes.length;
+  return empty
+    ? <div className="code-empty" aria-label="Ready to code"><IrisMark /></div>
+    : <Transcript session={session} transcript={transcript} />;
+}
+
+const SessionDock = memo(function SessionDock({ session }) {
+  // Subscribe only to coarse turn/queue/goal fields so streaming deltas never re-render the composer.
+  const dock = useTranscript(session.id, t => ({
+    running: Boolean(t?.running),
+    pending: (t?.queue?.steers?.length ?? 0) + (t?.queue?.followups?.length ?? 0),
+    hasAsks: (t?.asks?.length ?? 0) > 0,
+    goal: t?.goal ?? null,
+  }));
+  const onSubmit = useCallback((text, options) => sendMessage(session.id, text, options), [session.id]);
+  const footer = useMemo(() => <ComposerBar session={session} />, [session]);
+  const placeholder = session.offline ? `Waiting for ${session.host}`
+    : dock.hasAsks ? 'Answer above, or type what to do instead'
+    : dock.running ? '↵ to send now · ⇥ to queue · esc to stop' : 'Ask anything, @ to mention, / for actions';
+  return (
+    <div className="dock">
+      <div className="composer-shell">
+        <ConnectionBanner />
+        {session.host && <HostBanner name={session.host} />}
+        <GoalBar sessionId={session.id} goal={dock.goal} />
+        <TypingBar session={session} />
+        <Composer sessionId={session.id} draftKey={session.id} key={session.id} running={dock.running && !session.offline} pending={dock.pending} autoFocus placeholder={placeholder}
+          disabled={!!session.offline} onSubmit={onSubmit} footer={footer} />
+      </div>
+    </div>
+  );
+});
+
 function SessionView({ session }) {
-  const transcript = useStore(s => s.transcripts[session.id]) ?? emptyTranscript();
   const rightPanel = useStore(s => s.rightPanel);
   const filePaneOpen = useStore(s => s.filePaneOpen);
   const sideChatOpen = useStore(s => s.sideChatOpen);
@@ -280,28 +319,12 @@ function SessionView({ session }) {
   const [findOpen, setFindOpen] = useState(false);
   const findRequest = useStore(s => s.findRequest?.id === session.id ? s.findRequest : null);
   useEffect(() => { if (findRequest) { setFindOpen(true); setStore({ findRequest: null }); } }, [findRequest]);
-  useEscapeStops(session.id, transcript.running || transcript.compacting);
-  const pending = transcript.queue.steers.length + transcript.queue.followups.length;
-  const placeholder = session.offline ? `Waiting for ${session.host}`
-    : transcript.asks.length ? 'Answer above, or type what to do instead'
-    : transcript.running ? '↵ to send now · ⇥ to queue · esc to stop' : 'Ask anything, @ to mention, / for actions';
-  const empty = transcript.loaded && !transcript.entries.length && !transcript.reply && !transcript.running && !transcript.error && !transcript.notes.length;
   return (
     <div className={`session-view ${filePaneMax ? 'files-max' : ''}`}>
       <div className="session-main">
         {findOpen && <SessionFindBar sessionId={session.id} onClose={() => setFindOpen(false)} />}
-        {empty ? <div className="code-empty" aria-label="Ready to code"><IrisMark /></div>
-          : <Transcript session={session} transcript={transcript} />}
-        <div className="dock">
-          <div className="composer-shell">
-            <ConnectionBanner />
-            {session.host && <HostBanner name={session.host} />}
-            <GoalBar sessionId={session.id} goal={transcript.goal} />
-            <TypingBar session={session} />
-            <Composer sessionId={session.id} draftKey={session.id} key={session.id} running={transcript.running && !session.offline} pending={pending} autoFocus placeholder={placeholder}
-              disabled={!!session.offline} onSubmit={(text, options) => sendMessage(session.id, text, options)} footer={<ComposerBar session={session} />} />
-          </div>
-        </div>
+        <SessionTranscript session={session} />
+        <SessionDock session={session} />
         {terminalOpen && <TerminalPanel session={session} />}
       </div>
       {filePaneOpen ? <FilePane key={session.id} session={session} />
@@ -312,9 +335,9 @@ function SessionView({ session }) {
 }
 
 function ContextPill({ session }) {
-  const reported = useStore(s => s.transcripts[session.id]?.context);
-  const entries = useStore(s => s.transcripts[session.id]?.entries);
-  const spent = useStore(s => s.transcripts[session.id]?.spent);
+  const reported = useTranscript(session.id, t => t?.context ?? null);
+  const entries = useTranscript(session.id, t => t?.entries);
+  const spent = useTranscript(session.id, t => t?.spent);
   const rightPanel = useStore(s => s.rightPanel);
   const filePaneOpen = useStore(s => s.filePaneOpen);
   const sideChatOpen = useStore(s => s.sideChatOpen);

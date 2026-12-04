@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { marked } from 'marked';
 import DOMPurify from 'dompurify';
@@ -9,7 +9,7 @@ import { Icon } from './Icons.jsx';
 import { api, downloadFile, notify, openFile } from './store.js';
 import { resolveMarkdownReference } from './file-paths.js';
 import { loadMarkdownImages, prepareFileFragment, prepareFileMarkdown, scrollMarkdownAnchor } from './markdown-files.js';
-import { markdownBlocks, unchangedBlocks } from './markdown-blocks.js';
+import { markdownBlocks, tildeCodeFixExtension, unchangedBlocks } from './markdown-blocks.js';
 
 // ---------------------------------------------------------------- popover menu
 export function Popover({ anchor, open, onClose, children, placement = 'top-start', width, className = '', reserveRight = 0 }) {
@@ -149,6 +149,7 @@ renderer.codespan = ({ text }) => {
   return `<code class="file-ref" data-kind="${fileBadgeKind(text)}" data-path="${escaped}" title="${escaped}">${label}</code>`;
 };
 marked.setOptions({ gfm: true, breaks: false, renderer });
+marked.use(tildeCodeFixExtension);
 marked.use(mathExtension);
 // Models name the files they touched as links to file:///… or to a path. The link is kept;
 // a click on it never navigates: it opens the file in the file pane (onClick below).
@@ -199,7 +200,7 @@ function updateMarkdownBlocks(root, shown, text, { documentPath, readFile }) {
   if (now.length > said.length && now.startsWith(said)) fadeInTail(added, now.length - said.length);
 }
 
-export function Markdown({ text, streaming, sessionId, documentPath, refreshKey }) {
+export const Markdown = memo(function Markdown({ text, streaming, sessionId, documentPath, refreshKey }) {
   const root = useRef(null);
   const [menu, setMenu] = useState(null);
   // Decided when the reply appears and kept for as long as it is on screen, so that nothing is rebuilt at
@@ -274,7 +275,7 @@ export function Markdown({ text, streaming, sessionId, documentPath, refreshKey 
       : <div ref={root} className={`markdown ${streaming ? 'streaming' : ''}`} onClick={onClick} onContextMenu={onContextMenu} dangerouslySetInnerHTML={{ __html: html }} />}
     <FileContextMenu menu={menu} sessionId={sessionId} onClose={() => setMenu(null)} />
   </>;
-}
+});
 
 // Something in progress, as dots in motion (the motion is in workspace.css). kind says what is going on:
 // 'swap' (four dots changing places: a step is under way), 'tumble' (three dots turning in space: thinking) or

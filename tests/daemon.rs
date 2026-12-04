@@ -331,3 +331,47 @@ async fn mistakes_are_reported() {
         assert!(error.contains(reason), "{method}: {error}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn session_open_since_seq_and_close_and_raw_stripping() {
+    let world = World::new(Protocol::Anthropic).await;
+    world
+        .server
+        .push(reply(vec![thinking("private plan"), text("hello world")]));
+    let mut client = world.client().await;
+    let id = new_session(&mut client, &world).await;
+    open(&mut client, &id).await;
+    client
+        .call("session.send", json!({"id": id, "text": "hi"}))
+        .await;
+    client.idle().await;
+
+    // Close and re-open with matching since_seq: receives tiny unchanged ack.
+    let full = client.call("session.open", json!({"id": id})).await;
+    let seq = full["seq"].as_u64().unwrap();
+    assert!(seq > 0);
+    // Assistant blocks in `live` must have `raw` stripped.
+    let entries = full["live"]["entries"].as_array().unwrap();
+    let assistant = entries
+        .iter()
+        .find(|e| e["entry"]["role"] == "assistant")
+        .unwrap();
+    for block in assistant["entry"]["blocks"].as_array().unwrap() {
+        assert!(block.get("raw").is_none(), "raw leaked into live: {block}");
+    }
+
+    client.call("session.close", json!({"id": id})).await;
+    let unchanged = client
+        .call("session.open", json!({"id": id, "since_seq": seq}))
+        .await;
+    assert_eq!(unchanged["unchanged"], true);
+    assert_eq!(unchanged["seq"], seq);
+    assert!(unchanged.get("live").is_none());
+
+    // Mismatched since_seq returns full snapshot.
+    let mismatch = client
+        .call("session.open", json!({"id": id, "since_seq": seq - 1}))
+        .await;
+    assert!(mismatch.get("unchanged").is_none());
+    assert!(mismatch["live"]["entries"].is_array());
+}

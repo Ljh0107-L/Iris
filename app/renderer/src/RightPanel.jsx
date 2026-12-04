@@ -1,7 +1,7 @@
 // Beside the conversation: how full its context is, how fast the model writes, and what runs in the background.
 import { useState } from 'react';
 import { Icon } from './Icons.jsx';
-import { useStore } from './store.js';
+import { useTranscript } from './store.js';
 import { formatTokens } from './transcript.js';
 import { requestsOf, share, speedSummary, waitLabel } from './metrics.js';
 import { BackgroundTasks } from './TasksUI.jsx';
@@ -62,7 +62,7 @@ export function contextOf(context) {
 }
 
 export function RightPanel({ session }) {
-  const transcript = useStore(s => s.transcripts[session.id]);
+  const transcript = useTranscript(session.id, t => t ? { context: t.context, entries: t.entries, spent: t.spent } : null);
   const context = contextOf(transcript?.context);
   const percent = context && Math.round(Math.min(100, context.percent));
   const timed = requestsOf(transcript?.entries ?? []).length > 0 || (transcript?.spent?.input ?? 0) > 0;

@@ -87,11 +87,19 @@ pub async fn route(
                 params["id"].as_str().unwrap_or_default()
             );
             hub.unwatch(client, &local);
+            // Keep the shared SSH subscription alive if another local client is
+            // still watching this remote session.
+            if hub.has_watchers(&local) {
+                hub.send_to(client, &json!({"id": id, "result": Value::Null}));
+                return Ok(true);
+            }
         }
         // The file is on this computer: it is read here and sent over.
         "files.upload" => {
             let path = PathBuf::from(params["path"].as_str().ok_or("missing parameter `path`")?);
-            let (name, data) = read_upload(&path)?;
+            let (name, data) = tokio::task::spawn_blocking(move || read_upload(&path))
+                .await
+                .map_err(|e| e.to_string())??;
             params = json!({"id": params["id"], "name": name, "data": data});
             hub.remotes
                 .pass(&host, client, id.clone(), "files.receive", params)?;
@@ -240,7 +248,12 @@ pub async fn call(hub: &Arc<Hub>, method: &str, params: &Value) -> Result<Value,
             hub.remotes.disconnect(hub, name()?)?;
             hub.remotes.list()
         }
-        "fs.dirs" => folders(params)?,
+        "fs.dirs" => {
+            let params = params.clone();
+            tokio::task::spawn_blocking(move || folders(&params))
+                .await
+                .map_err(|e| e.to_string())??
+        }
         "usage.get" => usage(hub).await?,
         // On this computer a file is already where the agent can read it.
         "files.upload" => json!({"path": params["path"]}),
@@ -267,10 +280,8 @@ pub async fn call(hub: &Arc<Hub>, method: &str, params: &Value) -> Result<Value,
 
 /// Token use here and on every connected host.
 async fn usage(hub: &Arc<Hub>) -> Result<Value, String> {
-    let mut hours = match json!(crate::usage::hours(&hub.home)?) {
-        Value::Array(hours) => hours,
-        _ => Vec::new(),
-    };
+    let home = hub.home.clone();
+    let local_task = tokio::task::spawn_blocking(move || crate::usage::hours(&home));
     let asked = hub.remotes.connected().into_iter().map(|host| async move {
         let answer = hub.remotes.call(&host, "usage.get", json!({})).await.ok()?;
         let mut found = answer["hours"].as_array()?.clone();
@@ -279,7 +290,12 @@ async fn usage(hub: &Arc<Hub>) -> Result<Value, String> {
         }
         Some(found)
     });
-    let answers = futures_util::future::join_all(asked).await;
+    let (local_res, answers) = tokio::join!(local_task, futures_util::future::join_all(asked));
+    let local = local_res.map_err(|e| e.to_string())??;
+    let mut hours = match json!(local) {
+        Value::Array(hours) => hours,
+        _ => Vec::new(),
+    };
     let missing = answers.iter().filter(|answer| answer.is_none()).count();
     hours.extend(answers.into_iter().flatten().flatten());
     Ok(json!({"hours": hours, "missing_hosts": missing}))

@@ -18,6 +18,7 @@ import {
   stopSession,
   toggleMap,
   totalTeamUnread,
+  usePresence,
   useStore,
 } from './store.js';
 
@@ -46,7 +47,7 @@ export function SessionMap() {
   const scope = useStore(s => s.mapScope);
   const mapFocus = useStore(s => s.mapFocus);
   const providers = useStore(s => s.providers);
-  const presence = useStore(s => s.presence);
+  const presence = usePresence();
   const webMode = useStore(s => s.webMode);
   const webVisitor = useStore(s => s.webVisitor);
   const sideChatOpen = useStore(s => s.sideChatOpen);
@@ -97,6 +98,8 @@ export function SessionMap() {
   const goalRef = useRef({ x: 80, y: 100, k: 0.92 });
   const dragRef = useRef(null);
   const navTimerRef = useRef(null);
+  const rafRef = useRef(0);
+  const lastFrameRef = useRef(0);
   const layoutRef = useRef(layout);
   layoutRef.current = layout;
 
@@ -105,6 +108,39 @@ export function SessionMap() {
     if (!stage) return;
     const { x, y, k } = viewRef.current;
     stage.style.transform = `translate3d(${x}px, ${y}px, 0) scale(${k})`;
+  }, []);
+
+  // Perfetto-style exponential damping loop that sleeps completely once settled.
+  const ensureLoop = useCallback(() => {
+    if (rafRef.current) return;
+    lastFrameRef.current = performance.now();
+    const tick = now => {
+      const dt = Math.min(50, now - lastFrameRef.current) / 1000;
+      lastFrameRef.current = now;
+      const a = 1 - Math.exp(-dt * 18);
+      const view = viewRef.current;
+      const goal = goalRef.current;
+      let moving = false;
+      for (const key of ['k', 'x', 'y']) {
+        const d = goal[key] - view[key];
+        if (Math.abs(d) > (key === 'k' ? 0.0004 : 0.05)) {
+          view[key] += d * a;
+          moving = true;
+        } else {
+          view[key] = goal[key];
+        }
+      }
+      applyView();
+      if (moving) rafRef.current = requestAnimationFrame(tick);
+      else rafRef.current = 0;
+    };
+    rafRef.current = requestAnimationFrame(tick);
+  }, [applyView]);
+
+  useEffect(() => () => {
+    if (rafRef.current) cancelAnimationFrame(rafRef.current);
+    rafRef.current = 0;
+    clearTimeout(navTimerRef.current);
   }, []);
 
   const setStageRef = useCallback(node => {
@@ -139,8 +175,9 @@ export function SessionMap() {
       applyView();
     } else {
       markNavigating();
+      ensureLoop();
     }
-  }, [applyView, markNavigating]);
+  }, [applyView, ensureLoop, markNavigating]);
 
   const fitBounds = useCallback((immediate = false) => {
     const nodes = layoutRef.current.nodes;
@@ -169,7 +206,8 @@ export function SessionMap() {
     goal.x = mx - wx * k2;
     goal.y = my - wy * k2;
     markNavigating();
-  }, [markNavigating]);
+    ensureLoop();
+  }, [ensureLoop, markNavigating]);
 
   const zoomDirectAt = useCallback((mx, my, factor) => {
     const view = viewRef.current;
@@ -183,36 +221,6 @@ export function SessionMap() {
     applyView();
     markNavigating();
   }, [applyView, markNavigating]);
-
-  // Perfetto-style exponential damping loop (dt-independent).
-  useEffect(() => {
-    let raf = 0;
-    let last = performance.now();
-    const tick = now => {
-      const dt = Math.min(50, now - last) / 1000;
-      last = now;
-      const a = 1 - Math.exp(-dt * 18);
-      const view = viewRef.current;
-      const goal = goalRef.current;
-      let moving = false;
-      for (const key of ['k', 'x', 'y']) {
-        const d = goal[key] - view[key];
-        if (Math.abs(d) > (key === 'k' ? 0.0004 : 0.05)) {
-          view[key] += d * a;
-          moving = true;
-        } else {
-          view[key] = goal[key];
-        }
-      }
-      if (moving) applyView();
-      raf = requestAnimationFrame(tick);
-    };
-    raf = requestAnimationFrame(tick);
-    return () => {
-      cancelAnimationFrame(raf);
-      clearTimeout(navTimerRef.current);
-    };
-  }, [applyView]);
 
   // Fit on initial mount, when `.map-stage` remounts (empty/mobile -> canvas),
   // and whenever mapFocus / scope explicitly requests a focus.

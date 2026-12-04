@@ -565,8 +565,9 @@ body.window-inactive .nav-item:not(:hover):not(:focus-visible) .nav-shortcut { o
   background: transparent;
 }
 .composer textarea, .composer.with-toolbar textarea {
-  flex: 1;
+  flex: 1 1 0%;
   min-width: 0;
+  field-sizing: content;
   font-family: var(--sans);
   font-size: var(--fs-base);
   line-height: var(--lh-base);
@@ -790,8 +791,26 @@ body.window-inactive .nav-item:not(:hover):not(:focus-visible) .nav-shortcut { o
 .transcript {
   padding: 22px 28px 20px;
   scrollbar-gutter: stable both-edges;
-  -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 16px, #000 calc(100% - 16px), transparent 100%);
-  mask-image: linear-gradient(to bottom, transparent 0, #000 16px, #000 calc(100% - 16px), transparent 100%);
+}
+/* Top/bottom edge fades without a full-container mask-image so Retina GPU does not
+   re-composite an offscreen mask surface at 60fps for animated dots/spinners inside. */
+.transcript-shell::before,
+.transcript-shell::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 12px;
+  height: 16px;
+  pointer-events: none;
+  z-index: 2;
+}
+.transcript-shell::before {
+  top: 0;
+  background: linear-gradient(to bottom, var(--bg), transparent);
+}
+.transcript-shell::after {
+  bottom: 0;
+  background: linear-gradient(to top, var(--bg), transparent);
 }
 /* Virtual-scroll-safe rhythm: zero flex gap on .transcript-inner, intrinsic per-block padding on
    mounted virtual rows so getBoundingClientRect().height caches exact heights and empty rows take 0px. */

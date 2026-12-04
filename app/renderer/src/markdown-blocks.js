@@ -45,6 +45,29 @@ export function markdownBlocks(marked, text, previous) {
   return { source, context: JSON.stringify(tokens.links), blocks };
 }
 
+// marked's GFM inlineText regex begins with `^([`~]+|[^`~])`, mixing backticks and tildes in one
+// character class. An unmatched `~` immediately before an inline code span (`~`42 ms``) then
+// greedily swallows the opening backtick and flips every subsequent codespan in the paragraph.
+// Splitting the leading alternation into `^(`+|~+|[^`~])` fixes both static and streaming lexing.
+const patchedInlineTextRules = new WeakMap();
+export const tildeCodeFixExtension = {
+  tokenizer: {
+    inlineText(src) {
+      const original = this.rules.inline.text;
+      let rule = patchedInlineTextRules.get(original);
+      if (!rule) {
+        const source = original.source.replace('^([`~]+|[^`~])', '^(`+|~+|[^`~])');
+        rule = source === original.source ? original : new RegExp(source, original.flags);
+        patchedInlineTextRules.set(original, rule);
+      }
+      const cap = rule.exec(src);
+      if (cap) {
+        return { type: 'text', raw: cap[0], text: cap[0], escaped: this.lexer.state.inRawBlock };
+      }
+    },
+  },
+};
+
 // How many leading blocks of `previous` are still what the reply says.
 export function unchangedBlocks(previous, next) {
   if (previous.context !== next.context) return 0;

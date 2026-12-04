@@ -59,6 +59,79 @@ fn sanitize_settings_for_web(mut settings: Value) -> Value {
     settings
 }
 
+/// Requests that do not mutate session/terminal ordering and may run concurrently
+/// so slow disk, git, HTTP or remote queries never head-of-line block the client.
+fn is_concurrent(method: &str) -> bool {
+    matches!(
+        method,
+        "usage.get"
+            | "sessions.list"
+            | "settings.get"
+            | "hosts.list"
+            | "files.list"
+            | "files.read"
+            | "files.bytes"
+            | "files.search"
+            | "files.upload"
+            | "fs.dirs"
+            | "git.branch"
+            | "commands.list"
+            | "providers.discover"
+            | "net.reachable"
+            | "cron.list"
+            | "share.status"
+            | "presence.get"
+            | "presence.update"
+            | "team.list"
+            | "side.ask"
+            | "session.task"
+            | "session.rewindPreview"
+            | "update.resumeStatus"
+            | "daemon.status"
+    )
+}
+
+/// Entry point for client loops: runs ordering-sensitive requests inline and
+/// spawns read/query requests (and cold `session.open` disk loads) concurrently.
+pub async fn serve_request(hub: &Arc<Hub>, client: u64, request: Value) {
+    let method = request["method"].as_str().unwrap_or_default();
+    if is_concurrent(method) {
+        let hub = hub.clone();
+        tokio::spawn(async move {
+            handle(&hub, client, request).await;
+        });
+        return;
+    }
+    if method == "session.open"
+        && let Some(sid) = request["params"]["id"].as_str()
+        && !sid.contains(super::remote::SEPARATOR)
+        && hub.loaded(sid).is_none()
+    {
+        // Bump open epoch inline so a subsequent `session.close` cancels watch.
+        let epoch = hub.begin_open(client, sid);
+        let id = request["id"].clone();
+        let since_seq = request["params"]["since_seq"].as_u64();
+        let sid = sid.to_string();
+        let hub = hub.clone();
+        tokio::spawn(async move {
+            let hub_load = hub.clone();
+            let sid_load = sid.clone();
+            let loaded = tokio::task::spawn_blocking(move || hub_load.host(&sid_load))
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|res| res);
+            match loaded {
+                Ok(host) => host.open(client, &id, since_seq, Some(epoch)),
+                Err(message) => {
+                    hub.send_to(client, &json!({"id": id, "error": {"message": message}}));
+                }
+            }
+        });
+        return;
+    }
+    handle(hub, client, request).await;
+}
+
 /// Replies to one request. `session.open` replies itself, so its snapshot and
 /// the events after it stay in order.
 pub async fn handle(hub: &Arc<Hub>, client: u64, request: Value) {
@@ -83,7 +156,7 @@ pub async fn handle(hub: &Arc<Hub>, client: u64, request: Value) {
     }
     let result = match method {
         "session.open" => match text(params, "id").and_then(|session| hub.host(session)) {
-            Ok(host) => return host.open(client, &id),
+            Ok(host) => return host.open(client, &id, params["since_seq"].as_u64(), None),
             Err(error) => Err(error),
         },
         _ => dispatch(hub, client, method, params).await,
@@ -229,9 +302,27 @@ async fn dispatch(
             Value::Null
         }
         "session.fork" => fork(hub, params)?,
-        "files.list" => files::list(&host()?.info().cwd, params["path"].as_str().unwrap_or(""))?,
-        "files.read" => files::read(&host()?.info().cwd, text(params, "path")?)?,
-        "files.bytes" => files::bytes(&host()?.info().cwd, text(params, "path")?)?,
+        "files.list" => {
+            let root = host()?.info().cwd;
+            let rel = params["path"].as_str().unwrap_or("").to_string();
+            tokio::task::spawn_blocking(move || files::list(&root, &rel))
+                .await
+                .map_err(|e| e.to_string())??
+        }
+        "files.read" => {
+            let root = host()?.info().cwd;
+            let path = text(params, "path")?.to_string();
+            tokio::task::spawn_blocking(move || files::read(&root, &path))
+                .await
+                .map_err(|e| e.to_string())??
+        }
+        "files.bytes" => {
+            let root = host()?.info().cwd;
+            let path = text(params, "path")?.to_string();
+            tokio::task::spawn_blocking(move || files::bytes(&root, &path))
+                .await
+                .map_err(|e| e.to_string())??
+        }
         // By conversation, or by folder before there is one.
         "files.search" => {
             let root = match params["id"].as_str() {
@@ -243,13 +334,22 @@ async fn dispatch(
                 .await
                 .map_err(|e| e.to_string())?
         }
-        "git.branch" => json!(git::branch(&host()?.info().cwd)),
+        "git.branch" => {
+            let cwd = host()?.info().cwd;
+            let branch = tokio::task::spawn_blocking(move || git::branch(&cwd))
+                .await
+                .map_err(|e| e.to_string())?;
+            json!(branch)
+        }
         "commands.list" => {
+            let home = hub.home.clone();
             let cwd = match params["id"].as_str() {
                 Some(_) => host()?.info().cwd,
                 None => PathBuf::from(params["cwd"].as_str().unwrap_or("/")),
             };
-            commands::list(&hub.home, &cwd)
+            tokio::task::spawn_blocking(move || commands::list(&home, &cwd))
+                .await
+                .map_err(|e| e.to_string())?
         }
         "terminal.list" => hub.terminals.list(&host()?.id),
         "terminal.open" => {
@@ -564,6 +664,7 @@ fn fork(hub: &Arc<Hub>, params: &Value) -> Result<Value, String> {
         ..original
     };
     info::save(&hub.home, &info).map_err(|error| error.to_string())?;
+    hub.cache_info(info.clone());
     hub.sessions_changed();
     Ok(json!(info))
 }
@@ -652,6 +753,7 @@ async fn create(hub: &Arc<Hub>, params: &Value) -> Result<Value, String> {
     // The host opens the record again when it needs it.
     drop(session);
     info::save(&hub.home, &info).map_err(|error| error.to_string())?;
+    hub.cache_info(info.clone());
     hub.sessions_changed();
     let mut result = json!(info);
     result["warnings"] = json!(warnings);

@@ -105,8 +105,8 @@ async fn serve_client(hub: Arc<Hub>, stream: UnixStream, client: u64) {
                 continue;
             }
         };
-        // Handled one at a time, so a client's requests keep their order.
-        methods::handle(&hub, client, request).await;
+        // Ordering-sensitive requests run inline; independent queries run concurrently.
+        methods::serve_request(&hub, client, request).await;
     }
     hub.disconnect(client);
     hub.share.remove_presence(&hub, client);

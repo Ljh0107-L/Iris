@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -34,10 +35,26 @@ use super::terminal;
 struct Client {
     out: UnboundedSender<String>,
     watching: HashSet<String>,
+    /// Monotonic per-session epoch bumped on every open/close so an async cold
+    /// `session.open` cannot re-subscribe after a subsequent `session.close`.
+    open_epoch: HashMap<String, u64>,
     /// Present when this client came in over the built-in Web Share WebSocket.
     visitor: Option<WebVisitor>,
     /// Cancelling kicks a web visitor off immediately (Revoke / Stop).
     kick: Option<CancellationToken>,
+}
+
+#[derive(Default)]
+struct InfosCache {
+    initialized: bool,
+    dir_mtime: Option<SystemTime>,
+    by_id: HashMap<String, Info>,
+}
+
+fn sessions_dir_mtime(home: &Home) -> Option<SystemTime> {
+    std::fs::metadata(home.sessions())
+        .and_then(|meta| meta.modified())
+        .ok()
 }
 
 /// Everything an agent needs to talk to a model.
@@ -95,6 +112,8 @@ pub struct Hub {
     pub secrets: Arc<dyn secrets::Store>,
     clients: Mutex<HashMap<u64, Client>>,
     pub hosts: Mutex<HashMap<String, Arc<Host>>>,
+    /// In-memory cache of local session `.info.json` files keyed by directory mtime.
+    infos: Mutex<InfosCache>,
     /// Hosts reached over SSH.
     pub remotes: Remotes,
     /// Model services given by an app connected from another computer. Kept
@@ -129,6 +148,7 @@ impl Hub {
             home,
             clients: Mutex::default(),
             hosts: Mutex::default(),
+            infos: Mutex::default(),
             remotes: Remotes::default(),
             pushed: Mutex::default(),
             crons,
@@ -163,6 +183,7 @@ impl Hub {
             Client {
                 out,
                 watching: HashSet::new(),
+                open_epoch: HashMap::new(),
                 visitor: None,
                 kick: None,
             },
@@ -181,6 +202,7 @@ impl Hub {
             Client {
                 out,
                 watching: HashSet::new(),
+                open_epoch: HashMap::new(),
                 visitor: Some(visitor),
                 kick: Some(kick),
             },
@@ -225,10 +247,41 @@ impl Hub {
         }
     }
 
+    /// Bumps and returns the per-session open epoch before spawning an async cold open.
+    pub fn begin_open(&self, client: u64, session: &str) -> u64 {
+        if let Some(client) = lock(&self.clients).get_mut(&client) {
+            let entry = client.open_epoch.entry(session.to_string()).or_insert(0);
+            *entry += 1;
+            *entry
+        } else {
+            0
+        }
+    }
+
+    /// Subscribes only if no newer open/close occurred for `(client, session)`.
+    pub fn watch_if_epoch(&self, client: u64, session: &str, epoch: u64) -> bool {
+        if let Some(client) = lock(&self.clients).get_mut(&client) {
+            let current = client.open_epoch.get(session).copied().unwrap_or(0);
+            if current == epoch {
+                client.watching.insert(session.to_string());
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn unwatch(&self, client: u64, session: &str) {
         if let Some(client) = lock(&self.clients).get_mut(&client) {
             client.watching.remove(session);
+            let entry = client.open_epoch.entry(session.to_string()).or_insert(0);
+            *entry += 1;
         }
+    }
+
+    pub fn has_watchers(&self, session: &str) -> bool {
+        lock(&self.clients)
+            .values()
+            .any(|client| client.watching.contains(session))
     }
 
     pub fn send_to(&self, client: u64, message: &Value) {
@@ -237,8 +290,26 @@ impl Hub {
         }
     }
 
+    pub fn send_raw_to(&self, client: u64, text: String) {
+        if let Some(client) = lock(&self.clients).get(&client) {
+            let _ = client.out.send(text);
+        }
+    }
+
     pub fn send_to_watchers(&self, session: &str, message: &Value) {
+        let clients = lock(&self.clients);
+        if !clients.values().any(|c| c.watching.contains(session)) {
+            return;
+        }
         let text = message.to_string();
+        for client in clients.values() {
+            if client.watching.contains(session) {
+                let _ = client.out.send(text.clone());
+            }
+        }
+    }
+
+    pub fn send_raw_to_watchers(&self, session: &str, text: String) {
         for client in lock(&self.clients).values() {
             if client.watching.contains(session) {
                 let _ = client.out.send(text.clone());
@@ -288,9 +359,48 @@ impl Hub {
         lock(&self.hosts).get(id).cloned()
     }
 
+    pub fn cache_info(&self, info: Info) {
+        let mut cache = lock(&self.infos);
+        if cache.initialized {
+            cache.by_id.insert(info.id.clone(), info);
+            cache.dir_mtime = sessions_dir_mtime(&self.home);
+        }
+    }
+
+    pub fn uncache_info(&self, id: &str) {
+        let mut cache = lock(&self.infos);
+        if cache.initialized {
+            cache.by_id.remove(id);
+            cache.dir_mtime = sessions_dir_mtime(&self.home);
+        }
+    }
+
+    fn local_infos(&self) -> Vec<Info> {
+        let current_mtime = sessions_dir_mtime(&self.home);
+        {
+            let cache = lock(&self.infos);
+            if cache.initialized && cache.dir_mtime == current_mtime {
+                let mut list: Vec<Info> = cache.by_id.values().cloned().collect();
+                list.sort_by(|a, b| b.updated.cmp(&a.updated).then_with(|| b.id.cmp(&a.id)));
+                return list;
+            }
+        }
+        let fresh = info::list(&self.home);
+        let refreshed_mtime = sessions_dir_mtime(&self.home);
+        let mut cache = lock(&self.infos);
+        cache.by_id = fresh
+            .iter()
+            .map(|item| (item.id.clone(), item.clone()))
+            .collect();
+        cache.dir_mtime = refreshed_mtime;
+        cache.initialized = true;
+        fresh
+    }
+
     /// Every session with what is happening in it.
     pub fn session_list(&self) -> Value {
-        let list: Vec<Value> = info::list(&self.home)
+        let list: Vec<Value> = self
+            .local_infos()
             .into_iter()
             .map(|info| {
                 let host = self.loaded(&info.id);
@@ -343,7 +453,7 @@ impl Hub {
 
     /// The latest info map for all local sessions (preferring loaded hosts).
     pub(crate) fn all_infos(&self) -> HashMap<String, Info> {
-        info::list(&self.home)
+        self.local_infos()
             .into_iter()
             .map(|item| {
                 let info = self.loaded(&item.id).map_or(item, |host| host.info());
@@ -733,6 +843,7 @@ impl Hub {
             goal: None,
         };
         info::save(&self.home, &info).map_err(|error| error.to_string())?;
+        self.cache_info(info.clone());
         self.sessions_changed();
 
         if req.by_user {
@@ -894,6 +1005,7 @@ impl Hub {
                 _ => {}
             }
         }
+        self.uncache_info(id);
         match std::fs::remove_dir_all(sessions.join(id)) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
                 return Err(error.to_string());

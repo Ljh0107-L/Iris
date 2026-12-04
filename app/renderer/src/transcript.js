@@ -236,17 +236,29 @@ export const commandNews = news => news.body.replace(/^Full output: .*\n/m, '').
 /** What a child session reported, from the news that carried it. */
 export const reportOf = news => news.message || /<report>\n([\s\S]*)\n<\/report>/.exec(news.body)?.[1] || news.body.trim();
 
-/** Blocks: your messages, the agent's text and thinking, and groups of consecutive tool calls. */
-export function displayBlocks(t, tools = toolStates(t)) {
+function pushNoteBlocks(out, notes, upTo, baseOffset, flush) {
+  while (notes.length && notes[0].after <= upTo) {
+    const n = notes.shift();
+    flush();
+    const failure = n.kind === 'error' ? providerFailure(n.text) : null;
+    out.push({ kind: n.kind === 'error' ? 'error' : 'notice', key: `n${n.at}-${baseOffset + out.length}`, text: n.text, ...(failure ? { failure } : {}) });
+  }
+}
+
+/**
+ * Processes committed `entries` and `notes` once so streaming deltas (`reply`)
+ * do not re-parse every historical tool call and note on every animation frame.
+ */
+export function committedBlocks(entries, rawNotes, tools) {
   const blocks = [];
   let group = null;
   const flush = () => { if (group) { blocks.push(group); group = null; } };
   const push = block => { flush(); blocks.push(block); };
   let turn = { key: 'start', texts: [], calls: [], entryId: null };
-  const closeTurn = ongoing => {
+  const closeTurn = () => {
     const changes = changesOf([{ role: 'assistant', content: turn.calls }], tools);
     const text = turn.texts.join('\n\n').trim();
-    if (!ongoing && (text || changes.length)) {
+    if (text || changes.length) {
       blocks.push({
         kind: 'usage',
         key: `usage:${turn.key}`,
@@ -256,14 +268,7 @@ export function displayBlocks(t, tools = toolStates(t)) {
       });
     }
   };
-  const notes = [...t.notes];
-  const notesUpTo = id => {
-    while (notes.length && notes[0].after <= id) {
-      const n = notes.shift();
-      const failure = n.kind === 'error' ? providerFailure(n.text) : null;
-      push({ kind: n.kind === 'error' ? 'error' : 'notice', key: `n${n.at}-${blocks.length}`, text: n.text, ...(failure ? { failure } : {}) });
-    }
-  };
+  const notes = [...rawNotes];
   const addCall = (key, call) => {
     turn.calls.push({ type: 'toolCall', ...call });
     const card = CARDS[call.tool];
@@ -272,10 +277,10 @@ export function displayBlocks(t, tools = toolStates(t)) {
     if (!group) group = { kind: 'tools', key: `g${key}`, calls: [] };
     group.calls.push(call);
   };
-  notesUpTo(0);
+  pushNoteBlocks(blocks, notes, 0, 0, flush);
   // Whether the model's turn was over, so what comes next begins another.
   let over = false;
-  for (const { id, at, entry } of t.entries) {
+  for (const { id, at, entry } of entries) {
     const wasOver = over;
     if (entry.role === 'assistant') over = !entry.blocks.some(block => block.type === 'tool_call');
     else if (entry.role === 'tool_result' || entry.kind === 'interrupted') over = entry.kind === 'interrupted';
@@ -284,22 +289,22 @@ export function displayBlocks(t, tools = toolStates(t)) {
         flush();
         // News that arrived at rest starts a turn of its own.
         const opens = wasOver;
-        if (opens) { closeTurn(false); turn = { key: id, texts: [], calls: [], entryId: null }; }
+        if (opens) { closeTurn(); turn = { key: id, texts: [], calls: [], entryId: null }; }
         over = false;
         parseNews(entry.text).forEach((news, i) => push({ kind: 'news', key: `news${id}-${i}`, entryId: id, news, ...(opens && !i ? { opens } : {}) }));
       } else if (entry.kind === 'input' || entry.kind === 'steer') {
         flush();
-        if (entry.kind === 'input') { closeTurn(false); turn = { key: id, texts: [], calls: [], entryId: null }; }
+        if (entry.kind === 'input') { closeTurn(); turn = { key: id, texts: [], calls: [], entryId: null }; }
         push(userBlock(id, at, entry));
       } else if (entry.kind === 'shell') {
-        flush(); closeTurn(false); turn = { key: id, texts: [], calls: [], entryId: null };
+        flush(); closeTurn(); turn = { key: id, texts: [], calls: [], entryId: null };
         push({ kind: 'shell', key: `s${id}`, entryId: id, ...shellRun(entry.text) });
       } else if (entry.kind === 'interrupted') push({ kind: 'notice', key: `i${id}`, text: 'Interrupted' });
       else if (entry.kind === 'summary') {
-        flush(); closeTurn(false); turn = { key: id, texts: [], calls: [], entryId: null };
+        flush(); closeTurn(); turn = { key: id, texts: [], calls: [], entryId: null };
         push({ kind: 'compaction', key: `c${id}`, entryId: id, summary: entry.text });
       } else if (entry.kind === 'goal') {
-        flush(); closeTurn(false); turn = { key: id, texts: [], calls: [], entryId: null };
+        flush(); closeTurn(); turn = { key: id, texts: [], calls: [], entryId: null };
         const label = entry.text.startsWith('The goal is not marked reached') ? 'Goal, next round' : entry.text.startsWith('Resume working') ? 'Goal resumed' : 'Goal';
         push({ kind: 'goal', key: `goal${id}`, entryId: id, label, objective: /<goal>\n([\s\S]*?)\n<\/goal>/.exec(entry.text)?.[1] ?? entry.text });
       } else if (/instruction files (changed|were removed)/.test(entry.text)) push({ kind: 'notice', key: `m${id}`, text: 'Project instructions changed' });
@@ -315,16 +320,36 @@ export function displayBlocks(t, tools = toolStates(t)) {
         } else if (block.type === 'tool_call') addCall(`${id}-${i}`, toCall(block.id, block.name, partialArguments(block.arguments)));
       });
     }
-    notesUpTo(id);
+    pushNoteBlocks(blocks, notes, id, 0, flush);
   }
+  // Keep any trailing contiguous STEP run uncollapsed so live reply steps merge identically,
+  // while all earlier blocks keep stable object identities across streaming frames.
+  let split = blocks.length;
+  while (split > 0 && STEP.has(blocks[split - 1].kind)) split--;
+  return {
+    stable: collapseWork(blocks.slice(0, split)),
+    tailSteps: blocks.slice(split),
+    rawPrefixCount: split,
+    pendingGroup: group,
+    turn,
+    remainingNotes: notes,
+  };
+}
+
+/** Appends live shell tools, streaming reply blocks, trailing notes and final turn footer. */
+export function finishDisplayBlocks(base, reply, runningTools, running, tools) {
+  const tail = base.tailSteps.slice();
+  let group = base.pendingGroup ? { ...base.pendingGroup, calls: base.pendingGroup.calls.slice() } : null;
+  const flush = () => { if (group) { tail.push(group); group = null; } };
+  const push = block => { flush(); tail.push(block); };
   // A command you are running now.
-  for (const [callId, running] of Object.entries(t.tools)) {
-    if (running.name === 'shell') push({ kind: 'shell', key: callId, command: running.summary, output: running.output, running: true });
+  for (const [callId, runningTool] of Object.entries(runningTools)) {
+    if (runningTool.name === 'shell') push({ kind: 'shell', key: callId, command: runningTool.summary, output: runningTool.output, running: true });
   }
   // Calls of the reply being written have no id yet.
-  t.reply?.blocks.forEach((block, i) => {
-    const last = i === t.reply.blocks.length - 1;
-    const key = `live-${t.reply.started_at}-${i}`;
+  reply?.blocks.forEach((block, i) => {
+    const last = i === reply.blocks.length - 1;
+    const key = `live-${reply.started_at}-${i}`;
     if (block.type === 'text') { if (block.text.trim()) push({ kind: 'text', key, text: block.text, streaming: true }); }
     else if (block.type === 'thinking') { if (block.text.trim()) push({ kind: 'thinking', key, text: block.text.trim(), streaming: last }); }
     else if (!CARDS[block.name]) {
@@ -332,10 +357,29 @@ export function displayBlocks(t, tools = toolStates(t)) {
       group.calls.push({ ...toCall(key, block.name, partialArguments(block.arguments)), writing: true, rawArgs: block.arguments });
     }
   });
-  notesUpTo(Infinity);
+  const notes = [...base.remainingNotes];
+  pushNoteBlocks(tail, notes, Infinity, base.rawPrefixCount, flush);
   flush();
-  closeTurn(t.running);
-  return collapseWork(blocks);
+  if (!running) {
+    const changes = changesOf([{ role: 'assistant', content: base.turn.calls }], tools);
+    const text = base.turn.texts.join('\n\n').trim();
+    if (text || changes.length) {
+      tail.push({
+        kind: 'usage',
+        key: `usage:${base.turn.key}`,
+        text,
+        changes,
+        ...(base.turn.entryId ? { entryId: base.turn.entryId } : {}),
+      });
+    }
+  }
+  const collapsedTail = collapseWork(tail);
+  return collapsedTail.length ? [...base.stable, ...collapsedTail] : base.stable;
+}
+
+/** Blocks: your messages, the agent's text and thinking, and groups of consecutive tool calls. */
+export function displayBlocks(t, tools = toolStates(t)) {
+  return finishDisplayBlocks(committedBlocks(t.entries, t.notes, tools), t.reply, t.tools, t.running, tools);
 }
 
 const todosOf = args => (args.plan ?? args.todos ?? []).map(item => ({ content: item.step ?? item.content, status: item.status }));

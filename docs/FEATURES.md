@@ -109,6 +109,14 @@
 | 手动停掉的后台任务一律告诉模型 | 完成 | `tests/background.rs::watched_output_wakes_and_a_server_is_left_alone` `tests/background.rs::a_stop_is_told_even_when_the_model_was_reading_the_command` |
 | 右侧栏：上下文占用（重开应用后仍在）和输出速度 | 完成 | `test/ui/stage2.ui.mjs::model services, the Keychain, switching models, context and compaction` `tests/daemon_sessions.rs::a_conversation_opened_again_still_says_how_full_it_is` |
 
+## v1.4.4：全链路性能优化、流式滚动去抖、SSH 提速与 Markdown `~` 反引号修复
+
+| 功能 | 状态 | 自动测试 |
+|---|---|---|
+| 修复 Markdown 中 `~` 紧接反引号（如 `` ~`42 ms` ``）导致整段行内代码与粗体错位（静态与流式分块统一生效） | 完成 | `test/transcript.test.mjs::tilde before backtick does not invert subsequent inline codespans or bold` |
+| `session.open` 剥离无用 `Block.raw`、8K 裁剪 `Live` 工具输出、`since_seq` 零拷贝增量重连、`session.close` 退订与 `remote.rs` `RawValue` 透传 | 完成 | `tests/daemon.rs::session_open_since_seq_and_close_and_raw_stripping` `src/daemon/live.rs::sanitize_strips_block_raw_and_clamps_long_tool_output` `src/daemon/remote.rs::raw_passthrough_skips_unwatched_session_events_and_renames_open_reply` |
+| `usage.jsonl` 增量尾读缓存（兼容外部追加与截断）、`deploy_web` 确定性内容摘要防每次重传、历史/流式块拆分 memo 与流式滚动保位 | 完成 | `src/usage.rs::incremental_cache_tracks_appends_and_resets_on_truncation` `src/daemon/remote.rs::web_bundle_digest_is_deterministic_and_ignores_maps_and_appledouble` `test/transcript.test.mjs::committedBlocks preserves stable block identity while streaming deltas append` `test/ui/tools.ui.mjs::opening a group keeps its line where it is` |
+
 ## 待发布改动（本地验证就绪）
 
 | 功能 | 状态 | 自动测试 |

@@ -7,7 +7,7 @@ import { ImagePreview } from './ImagePreview.jsx';
 import { changeStats, hunkLines } from './diffs.js';
 import { prepareCodePreview, shouldAutoRefreshPreview } from './file-preview-view.js';
 import { relativeSessionPath } from './file-paths.js';
-import { api, closeFile, downloadFile, notify, openFile, set as setStore, setFilePaneOpen, useStore } from './store.js';
+import { api, closeFile, downloadFile, notify, openFile, set as setStore, setFilePaneOpen, useStore, useTranscript } from './store.js';
 
 const LANGS = { js: 'javascript', mjs: 'javascript', cjs: 'javascript', jsx: 'javascript', ts: 'typescript', tsx: 'typescript', py: 'python', sh: 'bash', zsh: 'bash', bash: 'bash',
   yml: 'yaml', yaml: 'yaml', toml: 'ini', ini: 'ini', cfg: 'ini', json: 'json', rs: 'rust', go: 'go', c: 'c', h: 'c', cc: 'cpp', cpp: 'cpp', hpp: 'cpp', cu: 'cpp',
@@ -312,7 +312,7 @@ export function FilePane({ session }) {
   const [version, setVersion] = useState(0);
   const menuRef = useRef(null);
   // Re-read the open file and the tree whenever a tool call finishes (it may have changed files).
-  const toolsDone = useStore(s => s.transcripts[session.id]?.entries.filter(e => e.entry.role === 'tool_result').length ?? 0);
+  const toolsDone = useTranscript(session.id, t => t?.entries.filter(e => e.entry.role === 'tool_result').length ?? 0);
   const refresh = toolsDone + version;
   const local = !session.host || session.host === 'local';
   const absolute = path => path.startsWith('/') ? path : `${session.cwd.replace(/\/$/, '')}/${path}`;

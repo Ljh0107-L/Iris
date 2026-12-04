@@ -56,7 +56,27 @@ function notify(sessionId, title, body) {
   if (!app.isInFocus?.()) app.dock?.setBadge('•');
 }
 
+const SESSION_BATCH_MS = 16;
+const SESSION_BATCH_MAX = 64;
+let sessionBatch = [];
+let sessionBatchTimer = null;
+
+function flushSessionBatch() {
+  if (sessionBatchTimer) { clearTimeout(sessionBatchTimer); sessionBatchTimer = null; }
+  if (!sessionBatch.length) return;
+  const batch = sessionBatch;
+  sessionBatch = [];
+  send('daemon-batch', batch);
+}
+
 function onDaemonEvent(message) {
+  if (message.event === 'session') {
+    sessionBatch.push(message);
+    if (sessionBatch.length >= SESSION_BATCH_MAX) flushSessionBatch();
+    else if (!sessionBatchTimer) sessionBatchTimer = setTimeout(flushSessionBatch, SESSION_BATCH_MS);
+    return;
+  }
+  flushSessionBatch();
   if (message.event === 'sessions') titles = new Map(message.data.map(s => [s.id, s.title]));
   if (message.event === 'finished') notify(message.session, titles.get(message.session) || 'Iris', 'The reply is ready.');
   if (message.event === 'attention') notify(message.session, titles.get(message.session) || 'Iris', message.text);
@@ -137,7 +157,7 @@ function createWindow() {
   window.webContents.on('will-navigate', (event, url) => {
     if (url !== window.webContents.getURL()) { event.preventDefault(); shellMethods['shell.openExternal']({ url }); }
   });
-  window.on('closed', () => { window = null; });
+  window.on('closed', () => { flushSessionBatch(); window = null; });
   if (process.env.IRIS_DEV_URL) window.loadURL(process.env.IRIS_DEV_URL);
   else window.loadFile(join(root, 'dist/renderer/index.html'));
 }

@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
+import { Marked } from 'marked';
 import { applyEvent, emptyTranscript, fromSnapshot } from '../app/renderer/src/live.js';
-import { displayBlocks, findBlocks, partialArguments, providerFailure, toolStates, toolSummary } from '../app/renderer/src/transcript.js';
+import { committedBlocks, displayBlocks, findBlocks, finishDisplayBlocks, partialArguments, providerFailure, toolStates, toolSummary } from '../app/renderer/src/transcript.js';
+import { markdownBlocks, tildeCodeFixExtension } from '../app/renderer/src/markdown-blocks.js';
 import { liveCallStats } from '../app/renderer/src/diffs.js';
 
 const entry = (id, value) => ({ type: 'entry', entry: { id, at: id * 1000, entry: value } });
@@ -91,4 +93,43 @@ test('streaming write, edit and patch line counts update dynamically', () => {
   assert.deepEqual(liveCallStats(partialEdit), { added: 2, removed: 1 });
   const patch = { name: 'apply_patch', writing: true, arguments: {}, rawArgs: '{"input":"*** Begin Patch\\n*** Update File: a.rs\\n@@\\n-old1\\n-old2\\n+new1\\n+new2\\n+new3\\n' };
   assert.deepEqual(liveCallStats(patch), { added: 3, removed: 2 });
+});
+
+test('tilde before backtick does not invert subsequent inline codespans or bold', () => {
+  const m = new Marked();
+  m.setOptions({ gfm: true, breaks: false });
+  m.use(tildeCodeFixExtension);
+
+  const sample = '（从原 ~`42 ms` 加速 **`2.0x`**，单样本最大 `28 ms`）；';
+  const expected = '<p>（从原 ~<code>42 ms</code> 加速 <strong><code>2.0x</code></strong>，单样本最大 <code>28 ms</code>）；</p>';
+  assert.equal(m.parse(sample).trim(), expected);
+
+  // Streaming incremental blocks share the same tokenizer fix.
+  const streamed = markdownBlocks(m, sample, null);
+  assert.equal(m.Parser.parse(streamed.blocks[0].tokens, m.defaults).trim(), expected);
+
+  // Edge cases: multiple ~`…`, valid GFM strikethrough, code-internal tilde, double backticks, unmatched backtick before del.
+  assert.equal(m.parse('从原 ~`42 ms` 到 ~`21 ms`（约 ~`2.0x`）').trim(), '<p>从原 ~<code>42 ms</code> 到 ~<code>21 ms</code>（约 ~<code>2.0x</code>）</p>');
+  assert.equal(m.parse('~~`42 ms`~~ and ~a~').trim(), '<p><del><code>42 ms</code></del> and <del>a</del></p>');
+  assert.equal(m.parse('`~42 ms` and ``~42``').trim(), '<p><code>~42 ms</code> and <code>~42</code></p>');
+  assert.equal(m.parse('`~~del~~').trim(), '<p>`<del>del</del></p>');
+});
+
+test('committedBlocks preserves stable block identity while streaming deltas append', () => {
+  let t = run([
+    entry(1, user('hi')),
+    entry(2, assistant([{ type: 'text', text: 'First answer.' }])),
+    entry(3, user('next')),
+    { type: 'turn_start' },
+    { type: 'text_delta', text: 'Hel' },
+  ]);
+  const tools = toolStates(t);
+  const base = committedBlocks(t.entries, t.notes, tools);
+  const b1 = finishDisplayBlocks(base, t.reply, t.tools, t.running, tools);
+  t = run([{ type: 'text_delta', text: 'lo' }], t);
+  const b2 = finishDisplayBlocks(base, t.reply, t.tools, t.running, tools);
+  assert.equal(b1[0], b2[0], 'committed user block keeps object identity');
+  assert.equal(b1[1], b2[1], 'committed assistant block keeps object identity');
+  assert.equal(b2.at(-1).text, 'Hello');
+  assert.deepEqual(b2, displayBlocks(t, tools));
 });

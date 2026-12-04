@@ -7,13 +7,14 @@
 //! `host~number`; everything else about a request is passed on as it is.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
@@ -87,6 +88,8 @@ struct State {
     forwarded: Vec<String>,
     user_home: String,
     platform: String,
+    /// Checksum of the local `irisd` build last deployed to this host.
+    wanted_build: String,
     /// The conversations there, as last heard, already renamed.
     sessions: Vec<Value>,
     share_active: bool,
@@ -574,6 +577,7 @@ fn new_remote(config: HostConfig) -> Arc<Remote> {
             forwarded: Vec::new(),
             user_home: String::new(),
             platform: String::new(),
+            wanted_build: String::new(),
             sessions: Vec::new(),
             share_active: false,
             share_online: 0,
@@ -599,7 +603,7 @@ async fn keep(hub: Weak<Hub>, remote: Arc<Remote>, stop: CancellationToken) {
             }
             tokio::select! {
                 _ = stop.cancelled() => return,
-                attempt = tokio::time::timeout(CONNECT_TIMEOUT, connect(&hub, &remote, &stop)) => {
+                attempt = tokio::time::timeout(CONNECT_TIMEOUT, connect(&hub, &remote, &stop, worked)) => {
                     attempt.unwrap_or_else(|_| Err("connecting took too long".into()))
                 }
             }
@@ -698,6 +702,25 @@ fn build_for(platform: &str) -> Result<PathBuf, String> {
     }
 }
 
+/// Cached `(size, mtime, cksum)` of local `irisd` builds so reconnects do not
+/// re-read and CRC megabytes of binary on every check.
+fn build_checksum(path: &Path) -> Result<String, String> {
+    type Cache = HashMap<PathBuf, (u64, Option<SystemTime>, String)>;
+    static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
+    let meta = std::fs::metadata(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let key = (meta.len(), meta.modified().ok());
+    let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some((len, mtime, sum)) = lock(map).get(path)
+        && (*len, *mtime) == key
+    {
+        return Ok(sum.clone());
+    }
+    let bytes = std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let sum = checksum(&bytes);
+    lock(map).insert(path.to_path_buf(), (key.0, key.1, sum.clone()));
+    Ok(sum)
+}
+
 /// Installs `irisd` on the host if it is missing or different. Returns the
 /// host's platform, home folder and the checksum it should be running.
 async fn deploy(
@@ -715,10 +738,19 @@ async fn deploy(
         return Err(format!("the host gave an unexpected answer:\n{printed}"));
     };
     let build = build_for(platform)?;
-    let bytes = std::fs::read(&build).map_err(|error| format!("{}: {error}", build.display()))?;
-    let wanted = checksum(&bytes);
+    let build_for_sum = build.clone();
+    let wanted = tokio::task::spawn_blocking(move || build_checksum(&build_for_sum))
+        .await
+        .map_err(|e| e.to_string())??;
     let installed: Vec<&str> = installed.split_whitespace().collect();
     if installed.join(" ") != wanted {
+        let build_for_read = build.clone();
+        let bytes = tokio::task::spawn_blocking(move || {
+            std::fs::read(&build_for_read)
+                .map_err(|error| format!("{}: {error}", build_for_read.display()))
+        })
+        .await
+        .map_err(|e| e.to_string())??;
         step(&format!(
             "Installing irisd ({} MB)…",
             bytes.len().div_ceil(1 << 20)
@@ -762,7 +794,8 @@ async fn attach(
         ssh::quote(&login)
     );
     let mut command = host.command();
-    command.arg("-T");
+    // Compress the JSON-lines stream on the long-lived tunnel.
+    command.arg("-T").arg("-C");
     if let Some(port) = forward_to {
         command
             .arg("-o")
@@ -853,9 +886,7 @@ async fn attach(
             match line {
                 // Anything that is not a message is a login script talking.
                 Ok(Some(line)) => {
-                    if let Ok(message) = serde_json::from_str::<Value>(&line) {
-                        reading.take(message);
-                    }
+                    reading.take_line(&line);
                 }
                 _ => break,
             }
@@ -876,19 +907,120 @@ struct Reading {
     waiting: Arc<Mutex<HashMap<u64, Waiting>>>,
 }
 
+#[derive(Deserialize)]
+struct RawEnvelope<'a> {
+    id: Option<u64>,
+    event: Option<&'a str>,
+    session: Option<&'a str>,
+    seq: Option<u64>,
+    #[serde(borrow)]
+    data: Option<&'a RawValue>,
+    #[serde(borrow)]
+    result: Option<&'a RawValue>,
+    #[serde(borrow)]
+    error: Option<&'a RawValue>,
+}
+
+#[derive(Deserialize)]
+struct RawOpenResult<'a> {
+    info: Value,
+    seq: u64,
+    #[serde(default)]
+    unchanged: bool,
+    #[serde(borrow)]
+    live: Option<&'a RawValue>,
+}
+
+#[derive(Serialize)]
+struct ForwardedSessionEvent<'a> {
+    event: &'static str,
+    session: &'a str,
+    seq: u64,
+    data: &'a RawValue,
+}
+
+#[derive(Serialize)]
+struct ForwardedOpenReply<'a> {
+    id: &'a Value,
+    result: ForwardedOpenResult<'a>,
+}
+
+#[derive(Serialize)]
+struct ForwardedOpenResult<'a> {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    unchanged: bool,
+    info: &'a Value,
+    seq: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    live: Option<&'a RawValue>,
+}
+
 impl Reading {
-    fn take(&self, mut message: Value) {
+    /// Zero-copy fast path for high-frequency `session` events and large
+    /// `session.open` snapshots: avoids parsing/re-allocating `data` or `live`.
+    fn take_line(&self, line: &str) {
+        let Ok(env) = serde_json::from_str::<RawEnvelope<'_>>(line) else {
+            return;
+        };
         let Some(hub) = self.hub.upgrade() else {
             return;
         };
         let host = self.remote.name();
-        if message.get("event").is_some() {
-            return self.event(&hub, &host, message);
+        if env.event == Some("session")
+            && let (Some(sid), Some(seq), Some(data)) = (env.session, env.seq, env.data)
+        {
+            let session = prefixed(&host, sid);
+            if hub.has_watchers(&session) {
+                let wire = ForwardedSessionEvent {
+                    event: "session",
+                    session: &session,
+                    seq,
+                    data,
+                };
+                if let Ok(text) = serde_json::to_string(&wire) {
+                    hub.send_raw_to_watchers(&session, text);
+                }
+            }
+            return;
         }
-        let Some(waiting) = message["id"]
-            .as_u64()
-            .and_then(|id| lock(&self.waiting).remove(&id))
-        else {
+        if env.event.is_some() {
+            if let Ok(message) = serde_json::from_str::<Value>(line) {
+                self.event(&hub, &host, message);
+            }
+            return;
+        }
+        let Some(req_id) = env.id else {
+            return;
+        };
+        let Some(waiting) = lock(&self.waiting).remove(&req_id) else {
+            return;
+        };
+        if let Waiting::Client { client, id, method } = &waiting
+            && method == "session.open"
+            && env.error.is_none()
+            && let Some(raw_result) = env.result
+            && let Ok(mut open) = serde_json::from_str::<RawOpenResult<'_>>(raw_result.get())
+        {
+            rename_info(&host, &mut open.info);
+            // Register watcher before the next line is read so no event is missed.
+            if let Some(session) = open.info["id"].as_str() {
+                hub.watch(*client, session);
+            }
+            let wire = ForwardedOpenReply {
+                id,
+                result: ForwardedOpenResult {
+                    unchanged: open.unchanged,
+                    info: &open.info,
+                    seq: open.seq,
+                    live: open.live,
+                },
+            };
+            if let Ok(text) = serde_json::to_string(&wire) {
+                hub.send_raw_to(*client, text);
+            }
+            return;
+        }
+        let Ok(mut message) = serde_json::from_str::<Value>(line) else {
             return;
         };
         let error = message["error"]["message"].as_str().map(str::to_string);
@@ -903,7 +1035,6 @@ impl Reading {
                 message["id"] = id;
                 if error.is_none() {
                     rename_result(&host, &method, &mut message["result"]);
-                    // Before the next line is read, so no event is missed.
                     if method == "session.open"
                         && let Some(session) = message["result"]["info"]["id"].as_str()
                     {
@@ -1026,13 +1157,100 @@ async fn write_remote_resume_marker(
     Ok(())
 }
 
+fn collect_web_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("._") || name.ends_with(".map") {
+            continue;
+        }
+        if path.is_dir() {
+            collect_web_files(root, &path, out);
+        } else if path.is_file()
+            && let Ok(rel) = path.strip_prefix(root)
+        {
+            out.push(rel.to_path_buf());
+        }
+    }
+}
+
+/// Deterministic SHA-256 of the local web SPA files (unlike `tar -czf`, which
+/// embeds the current timestamp in its gzip header and changed on every run).
+fn web_bundle_digest(root: &Path) -> Option<String> {
+    struct CachedDigest {
+        root: PathBuf,
+        index_len: u64,
+        index_mtime: Option<SystemTime>,
+        digest: String,
+    }
+    static CACHE: OnceLock<Mutex<Option<CachedDigest>>> = OnceLock::new();
+    let index_meta = std::fs::metadata(root.join("index.html")).ok()?;
+    let index_len = index_meta.len();
+    let index_mtime = index_meta.modified().ok();
+    let slot = CACHE.get_or_init(|| Mutex::new(None));
+    if let Some(cached) = lock(slot).as_ref()
+        && cached.root == root
+        && cached.index_len == index_len
+        && cached.index_mtime == index_mtime
+    {
+        return Some(cached.digest.clone());
+    }
+    let mut files = Vec::new();
+    collect_web_files(root, root, &mut files);
+    if files.is_empty() {
+        return None;
+    }
+    files.sort();
+    let mut manifest = Vec::new();
+    for rel in files {
+        let Ok(bytes) = std::fs::read(root.join(&rel)) else {
+            continue;
+        };
+        let rel_str = rel.to_string_lossy();
+        manifest.extend_from_slice(rel_str.as_bytes());
+        manifest.push(0);
+        manifest.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+        manifest.extend_from_slice(super::share::sha256_hex(&bytes).as_bytes());
+        manifest.push(b'\n');
+    }
+    let digest = super::share::sha256_hex(&manifest);
+    *lock(slot) = Some(CachedDigest {
+        root: root.to_path_buf(),
+        index_len,
+        index_mtime,
+        digest: digest.clone(),
+    });
+    Some(digest)
+}
+
 /// Incrementally mirrors the local built web SPA (`dist/renderer`) onto the
 /// remote host's `~/.iris/web` directory so Web Share works even after the Mac
-/// app closes. Skips transfer when the tar checksum already matches.
+/// app closes. Skips both local tar and remote transfer when the deterministic
+/// content digest already matches.
 async fn deploy_web(hub: &Hub, host: &ssh::Destination, directory: &str) {
     let Some(root) = super::web::web_root(hub) else {
         return;
     };
+    let root_for_digest = root.clone();
+    let Some(digest) = tokio::task::spawn_blocking(move || web_bundle_digest(&root_for_digest))
+        .await
+        .ok()
+        .flatten()
+    else {
+        return;
+    };
+    let check = format!(
+        "d={directory}; if [ -f \"$d/web/.checksum\" ]; then cat \"$d/web/.checksum\"; else echo none; fi"
+    );
+    if let Ok(existing) = ssh::run(host, &check, None).await
+        && existing.lines().last().map(str::trim) == Some(digest.as_str())
+    {
+        return;
+    }
     let Ok(out) = tokio::process::Command::new("tar")
         .env("COPYFILE_DISABLE", "1")
         .arg("-czf")
@@ -1053,15 +1271,6 @@ async fn deploy_web(hub: &Hub, host: &ssh::Destination, directory: &str) {
     if !out.status.success() || out.stdout.is_empty() {
         return;
     }
-    let digest = super::share::sha256_hex(&out.stdout);
-    let check = format!(
-        "d={directory}; if [ -f \"$d/web/.checksum\" ]; then cat \"$d/web/.checksum\"; else echo none; fi"
-    );
-    if let Ok(existing) = ssh::run(host, &check, None).await
-        && existing.lines().last().map(str::trim) == Some(digest.as_str())
-    {
-        return;
-    }
     let install = format!(
         "set -e; umask 077; d={directory}; rm -rf \"$d/web.new\"; mkdir -p \"$d/web.new\"; tar -xzf - -C \"$d/web.new\"; printf '%s\\n' {digest} > \"$d/web.new/.checksum\"; rm -rf \"$d/web\"; mv \"$d/web.new\" \"$d/web\""
     );
@@ -1071,10 +1280,14 @@ async fn deploy_web(hub: &Hub, host: &ssh::Destination, directory: &str) {
 }
 
 /// Installs, attaches and sets up. The receiver fires when the line drops.
+/// On reconnect (`is_reconnect == true`), skips redundant deploy/web probes
+/// and attaches directly, falling back to full deploy only if the remote build
+/// no longer matches.
 async fn connect(
     hub: &Arc<Hub>,
     remote: &Arc<Remote>,
     stop: &CancellationToken,
+    is_reconnect: bool,
 ) -> Result<oneshot::Receiver<String>, String> {
     let config = lock(&remote.config).clone();
     let directory = match &config.directory {
@@ -1086,9 +1299,25 @@ async fn connect(
     let step = |text: &str| {
         remote.change(hub, |state| state.message = text.to_string());
     };
-    step("Checking the host…");
-    let (platform, user_home, wanted) = deploy(&host, &directory, &step).await?;
-    deploy_web(hub, &host, &directory).await;
+    let cached = {
+        let s = lock(&remote.state);
+        (!s.platform.is_empty() && !s.wanted_build.is_empty()).then(|| {
+            (
+                s.platform.clone(),
+                s.user_home.clone(),
+                s.wanted_build.clone(),
+            )
+        })
+    };
+    let (mut platform, mut user_home, mut wanted, mut deployed) =
+        if is_reconnect && let Some((p, h, w)) = cached {
+            (p, h, w, false)
+        } else {
+            step("Checking the host…");
+            let (p, h, w) = deploy(&host, &directory, &step).await?;
+            deploy_web(hub, &host, &directory).await;
+            (p, h, w, true)
+        };
     step("Starting irisd…");
     let mut forward_to = match config.route {
         Route::Direct => None,
@@ -1111,6 +1340,17 @@ async fn connect(
                 note = "This host does not allow forwarding, so it must reach the model services itself.".into();
                 continue;
             }
+            Err(_error) if !deployed => {
+                // Reconnect fast-path failed (e.g. remote binary removed): run full deploy once.
+                step("Checking the host…");
+                let (p, h, w) = deploy(&host, &directory, &step).await?;
+                deploy_web(hub, &host, &directory).await;
+                platform = p;
+                user_home = h;
+                wanted = w;
+                deployed = true;
+                continue;
+            }
             Err(error) => return Err(error),
         };
         let hello = tokio::select! {
@@ -1122,6 +1362,14 @@ async fn connect(
         let hello = hello.map_err(|error| {
             format!("the irisd already running on the host cannot be used: {error}")
         })?;
+        if hello["build"] != wanted.as_str() && !deployed {
+            let (p, h, w) = deploy(&host, &directory, &step).await?;
+            deploy_web(hub, &host, &directory).await;
+            platform = p;
+            user_home = h;
+            wanted = w;
+            deployed = true;
+        }
         // The program was just installed, but a daemon started earlier may
         // still be the old one. Replace it immediately — even when sessions are
         // running — by writing a remote update-resume marker first so the new
@@ -1193,6 +1441,7 @@ async fn connect(
             state.message = note.clone();
             state.platform = platform.clone();
             state.user_home = user_home.clone();
+            state.wanted_build = wanted.clone();
             state.sessions = sessions;
             state.share_active = share_active;
             state.share_online = share_online;
@@ -1359,23 +1608,105 @@ mod tests {
             remote,
             waiting: Arc::default(),
         };
-        reading.take(json!({
-            "event": "crons",
-            "session": "s1",
-            "data": [{"id": "cron-1", "session_id": "s1", "name": "patrol"}],
-        }));
+        reading.take_line(
+            &json!({
+                "event": "crons",
+                "session": "s1",
+                "data": [{"id": "cron-1", "session_id": "s1", "name": "patrol"}],
+            })
+            .to_string(),
+        );
         let msg: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
         assert_eq!(msg["event"], "crons");
         assert_eq!(msg["session"], "worker~s1");
         assert_eq!(msg["data"][0]["session_id"], "worker~s1");
 
-        reading.take(json!({
-            "event": "update-resume",
-            "data": {"version": "1.2.2", "sessions": ["s1", "s2"]},
-        }));
+        reading.take_line(
+            &json!({
+                "event": "update-resume",
+                "data": {"version": "1.2.2", "sessions": ["s1", "s2"]},
+            })
+            .to_string(),
+        );
         let msg: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
         assert_eq!(msg["event"], "update-resume");
         assert_eq!(msg["data"]["host"], "worker");
         assert_eq!(msg["data"]["sessions"], json!(["worker~s1", "worker~s2"]));
+    }
+
+    #[test]
+    fn raw_passthrough_skips_unwatched_session_events_and_renames_open_reply() {
+        let temp = tempfile::tempdir().unwrap();
+        let hub = Hub::new(crate::home::Home::new(temp.path()));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        hub.connect(1, tx);
+        let remote = new_remote(HostConfig {
+            name: "box".into(),
+            address: None,
+            port: None,
+            identity_file: None,
+            route: Route::Auto,
+            directory: None,
+            connect: false,
+        });
+        let waiting = Arc::new(Mutex::new(HashMap::new()));
+        lock(&waiting).insert(
+            7,
+            Waiting::Client {
+                client: 1,
+                id: json!(42),
+                method: "session.open".into(),
+            },
+        );
+        let reading = Reading {
+            hub: Arc::downgrade(&hub),
+            remote,
+            waiting,
+        };
+        // Unwatched session events are dropped without forwarding.
+        reading.take_line(
+            &json!({"event": "session", "session": "s1", "seq": 1, "data": {"type": "text_delta", "text": "ignored"}}).to_string(),
+        );
+        assert!(rx.try_recv().is_err());
+
+        // `session.open` reply renames info, registers watcher, and passes `live` raw.
+        reading.take_line(
+            &json!({
+                "id": 7,
+                "result": {
+                    "info": {"id": "s1", "title": "Demo"},
+                    "seq": 5,
+                    "live": {"entries": [], "running": true}
+                }
+            })
+            .to_string(),
+        );
+        let open_msg: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        assert_eq!(open_msg["id"], 42);
+        assert_eq!(open_msg["result"]["info"]["id"], "box~s1");
+        assert_eq!(open_msg["result"]["info"]["host"], "box");
+        assert_eq!(open_msg["result"]["live"]["running"], true);
+
+        // Now watched: session events forward with prefixed session id.
+        reading.take_line(
+            &json!({"event": "session", "session": "s1", "seq": 6, "data": {"type": "text_delta", "text": "hi"}}).to_string(),
+        );
+        let ev: Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        assert_eq!(ev["session"], "box~s1");
+        assert_eq!(ev["seq"], 6);
+        assert_eq!(ev["data"]["text"], "hi");
+    }
+
+    #[test]
+    fn web_bundle_digest_is_deterministic_and_ignores_maps_and_appledouble() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("index.html"), "<html>ok</html>").unwrap();
+        std::fs::create_dir(temp.path().join("assets")).unwrap();
+        std::fs::write(temp.path().join("assets/app.js"), "console.log(1)").unwrap();
+        let d1 = web_bundle_digest(temp.path()).unwrap();
+        std::fs::write(temp.path().join("assets/app.js.map"), "sourcemap").unwrap();
+        std::fs::write(temp.path().join("assets/._app.js"), "appledouble").unwrap();
+        let d2 = web_bundle_digest(temp.path()).unwrap();
+        assert_eq!(d1, d2);
     }
 }

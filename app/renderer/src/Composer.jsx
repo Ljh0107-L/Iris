@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Icon } from './Icons.jsx';
 import { MenuItem, MenuSection, Popover, Trigger, baseName, shortPath } from './ui.jsx';
 import { api, notify, openSettings, reportTyping, setAttachments, setDraft, setDraftText, stopSession, takeBack, useDraftText, useStore, getState } from './store.js';
@@ -10,13 +10,14 @@ import { activeMentionAt, builtinCommands, matchingCommands } from './composer-m
 
 const NONE = [];
 const MAX_BOX_HEIGHT = 240;
+const NATIVE_FIELD_SIZING = typeof CSS !== 'undefined' && Boolean(CSS.supports?.('field-sizing', 'content'));
 
 /**
  * The message box. `draftKey` keeps its unsent text; an editor of an earlier
  * message (`onCancel`) keeps its own. `running` says a turn is under way:
  * Enter then steers it, Tab queues, Escape stops.
  */
-export function Composer({ sessionId = null, cwd = null, host = null, draftKey, running = false, pending = 0, onSubmit, autoFocus, placeholder, initialText = '', onCancel, compact, footer, disabled }) {
+export const Composer = memo(function Composer({ sessionId = null, cwd = null, host = null, draftKey, running = false, pending = 0, onSubmit, autoFocus, placeholder, initialText = '', onCancel, compact, footer, disabled }) {
   const saved = useDraftText(draftKey);
   const [own, setOwn] = useState(initialText);
   const text = draftKey ? saved : own;
@@ -28,46 +29,51 @@ export function Composer({ sessionId = null, cwd = null, host = null, draftKey, 
   const prevText = useRef(text);
   const boxHeight = useRef(0);
 
-  // Grow or shrink without collapsing the textarea to 'auto' on every keystroke,
-  // which forced a full flex reflow of the masked transcript above and caused flicker.
+  // When CSS `field-sizing: content` is supported (Electron / modern Chromium),
+  // the browser sizes the textarea natively with zero JS forced reflow per keystroke.
+  // Otherwise fall back to incremental JS sizing without collapsing on append.
   useLayoutEffect(() => {
     const box = ref.current;
     if (!box) return;
     const before = prevText.current;
     prevText.current = text;
-    if (!text) {
-      if (boxHeight.current) {
-        box.style.height = '';
-        boxHeight.current = 0;
-      }
-    } else if (boxHeight.current === 0) {
-      if (box.scrollHeight > box.clientHeight + 1) {
-        const next = Math.min(box.scrollHeight, MAX_BOX_HEIGHT);
-        box.style.height = `${next}px`;
-        boxHeight.current = next;
-      }
-    } else if (text.length >= before.length && text.startsWith(before)) {
-      if (box.scrollHeight > box.clientHeight + 1) {
-        const next = Math.min(box.scrollHeight, MAX_BOX_HEIGHT);
-        if (next !== boxHeight.current) {
-          box.style.height = `${next}px`;
-          boxHeight.current = next;
+    if (!NATIVE_FIELD_SIZING) {
+      if (!text) {
+        if (boxHeight.current) {
+          box.style.height = '';
+          boxHeight.current = 0;
         }
-      }
-    } else {
-      const row = box.parentElement;
-      const held = row ? row.offsetHeight : 0;
-      if (row && held) row.style.minHeight = `${held}px`;
-      box.style.height = 'auto';
-      const measured = Math.min(box.scrollHeight, MAX_BOX_HEIGHT);
-      if (measured <= 36 && !text.includes('\n')) {
-        box.style.height = '';
-        boxHeight.current = 0;
+      } else if (boxHeight.current === 0) {
+        if (text.includes('\n') || text.length >= 32) {
+          if (box.scrollHeight > box.clientHeight + 1) {
+            const next = Math.min(box.scrollHeight, MAX_BOX_HEIGHT);
+            box.style.height = `${next}px`;
+            boxHeight.current = next;
+          }
+        }
+      } else if (text.length >= before.length && text.startsWith(before)) {
+        if (box.scrollHeight > box.clientHeight + 1) {
+          const next = Math.min(box.scrollHeight, MAX_BOX_HEIGHT);
+          if (next !== boxHeight.current) {
+            box.style.height = `${next}px`;
+            boxHeight.current = next;
+          }
+        }
       } else {
-        box.style.height = `${measured}px`;
-        boxHeight.current = measured;
+        const row = box.parentElement;
+        const held = row ? row.offsetHeight : 0;
+        if (row && held) row.style.minHeight = `${held}px`;
+        box.style.height = 'auto';
+        const measured = Math.min(box.scrollHeight, MAX_BOX_HEIGHT);
+        if (measured <= 36 && !text.includes('\n')) {
+          box.style.height = '';
+          boxHeight.current = 0;
+        } else {
+          box.style.height = `${measured}px`;
+          boxHeight.current = measured;
+        }
+        if (row && held) row.style.minHeight = '';
       }
-      if (row && held) row.style.minHeight = '';
     }
     if (caret.current != null) { box.setSelectionRange(caret.current, caret.current); caret.current = null; }
   }, [text]);
@@ -248,7 +254,7 @@ export function Composer({ sessionId = null, cwd = null, host = null, draftKey, 
       {footer && <div className="composer-toolbar">{footer}</div>}
     </div>
   );
-}
+});
 
 function SlashMenu({ items, index, onPick }) {
   const list = useRef(null);
@@ -347,7 +353,7 @@ export function ModelMenu({ providers, value, onPick, close, effort, speed }) {
 }
 
 /** Under the message box: the model and how hard it thinks. */
-export function ComposerBar({ session }) {
+export const ComposerBar = memo(function ComposerBar({ session }) {
   const settings = useStore(s => s.providers);
   const draft = useStore(s => s.draft);
   const { service, id, model } = chosenModel(settings, session ? session.provider : draft.provider, session ? session.model : draft.model);
@@ -384,7 +390,7 @@ export function ComposerBar({ session }) {
       </Trigger>
     </div>
   );
-}
+});
 
 /** Above the first message: where the conversation runs and in which folder. */
 export function NewSessionTrayHead() {

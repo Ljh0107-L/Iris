@@ -1316,7 +1316,7 @@ async fn serve_ws<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                         continue;
                     }
                 };
-                methods::handle(&hub, client_id, request).await;
+                methods::serve_request(&hub, client_id, request).await;
             }
             WsFrame::Ping(data) => {
                 let _ = pong_tx.send(data);

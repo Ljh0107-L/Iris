@@ -2,6 +2,7 @@
 //! kernel's events. A client that attaches at any moment gets this, then the
 //! events that follow it.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use serde::Serialize;
@@ -9,13 +10,96 @@ use serde::Serialize;
 use crate::ask::Ask;
 use crate::event::Event;
 use crate::goal::Goal;
-use crate::message::{Entry, UserKind};
+use crate::message::{Assistant, Block, Entry, UserKind};
 use crate::store::{Spent, Stamped};
 use crate::tasks::TaskList;
 use crate::util;
 
 /// Command output kept per running call; the log file has everything.
 const TOOL_OUTPUT_CHARS: usize = 20_000;
+/// Tool output kept in UI snapshots (matches the renderer's display limit).
+pub(crate) const LIVE_TOOL_OUTPUT_CHARS: usize = 8_000;
+
+fn clamp_chars(text: &str, max_chars: usize) -> String {
+    if text.len() <= max_chars {
+        return text.to_string();
+    }
+    match text.char_indices().nth(max_chars) {
+        Some((cut, _)) => {
+            let mut out = String::with_capacity(cut + 4);
+            out.push_str(&text[..cut]);
+            out.push_str("\n…");
+            out
+        }
+        None => text.to_string(),
+    }
+}
+
+/// Strips protocol-only `raw` payloads and clamps huge tool outputs for UI/CLI snapshots.
+pub(crate) fn sanitize_entry(entry: &Entry) -> Entry {
+    match entry {
+        Entry::Assistant(reply) => Entry::Assistant(Assistant {
+            protocol: reply.protocol,
+            model: reply.model.clone(),
+            blocks: reply
+                .blocks
+                .iter()
+                .map(|block| Block {
+                    body: block.body.clone(),
+                    raw: None,
+                })
+                .collect(),
+            stop: reply.stop,
+            interrupted: reply.interrupted,
+            metrics: reply.metrics,
+        }),
+        Entry::ToolResult {
+            call_id,
+            name,
+            output,
+            is_error,
+            batch,
+        } => Entry::ToolResult {
+            call_id: call_id.clone(),
+            name: name.clone(),
+            output: clamp_chars(output, LIVE_TOOL_OUTPUT_CHARS),
+            is_error: *is_error,
+            batch: *batch,
+        },
+        Entry::User { .. } => entry.clone(),
+    }
+}
+
+pub(crate) fn sanitize_stamped(stamped: &Stamped) -> Stamped {
+    Stamped {
+        id: stamped.id,
+        at: stamped.at,
+        entry: sanitize_entry(&stamped.entry),
+    }
+}
+
+pub(crate) fn event_for_wire(event: &Event) -> Cow<'_, Event> {
+    match event {
+        Event::Entry { entry } => Cow::Owned(Event::Entry {
+            entry: Box::new(sanitize_stamped(entry)),
+        }),
+        Event::History { entries } => Cow::Owned(Event::History {
+            entries: entries.iter().map(sanitize_stamped).collect(),
+        }),
+        Event::ToolEnd {
+            id,
+            name,
+            is_error,
+            output,
+        } if output.len() > LIVE_TOOL_OUTPUT_CHARS => Cow::Owned(Event::ToolEnd {
+            id: id.clone(),
+            name: name.clone(),
+            is_error: *is_error,
+            output: clamp_chars(output, LIVE_TOOL_OUTPUT_CHARS),
+        }),
+        _ => Cow::Borrowed(event),
+    }
+}
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -110,7 +194,7 @@ pub struct Live {
 impl Live {
     pub fn new(entries: Vec<Stamped>) -> Live {
         Live {
-            entries,
+            entries: entries.iter().map(sanitize_stamped).collect(),
             ..Live::default()
         }
     }
@@ -150,10 +234,10 @@ impl Live {
                     } => self.tools.clear(),
                     Entry::User { .. } => {}
                 }
-                self.entries.push((**entry).clone());
+                self.entries.push(sanitize_stamped(entry));
             }
             Event::History { entries } => {
-                self.entries = entries.clone();
+                self.entries = entries.iter().map(sanitize_stamped).collect();
                 self.reply = None;
                 self.tools.clear();
                 self.notes.clear();
@@ -223,7 +307,7 @@ impl Live {
             // The result entry that follows replaces the running state.
             Event::ToolEnd { id, output, .. } => {
                 if let Some(tool) = self.tools.get_mut(id) {
-                    tool.output.clone_from(output);
+                    tool.output = clamp_chars(output, LIVE_TOOL_OUTPUT_CHARS);
                 }
             }
             Event::Usage {
@@ -310,5 +394,45 @@ fn keep_tail(text: &mut String, max_chars: usize) {
     }
     if let Some((cut, _)) = text.char_indices().rev().nth(max_chars) {
         text.drain(..cut);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::message::{Protocol, StopReason};
+    use serde_json::json;
+
+    #[test]
+    fn sanitize_strips_block_raw_and_clamps_long_tool_output() {
+        let assistant = Entry::Assistant(Assistant {
+            protocol: Protocol::Gemini,
+            model: "gemini".into(),
+            blocks: vec![
+                Block::thinking("plan", Some(json!({"thoughtSignature": "huge-blob"}))),
+                Block::text("answer", Some(json!({"raw": true}))),
+            ],
+            stop: StopReason::EndTurn,
+            interrupted: false,
+            metrics: None,
+        });
+        let Entry::Assistant(clean) = sanitize_entry(&assistant) else {
+            panic!("expected assistant");
+        };
+        assert!(clean.blocks.iter().all(|b| b.raw.is_none()));
+
+        let long_cjk = "测".repeat(LIVE_TOOL_OUTPUT_CHARS + 500);
+        let tool = Entry::ToolResult {
+            call_id: "c1".into(),
+            name: "exec_command".into(),
+            output: long_cjk,
+            is_error: false,
+            batch: 0,
+        };
+        let Entry::ToolResult { output, .. } = sanitize_entry(&tool) else {
+            panic!("expected tool result");
+        };
+        assert_eq!(output.chars().count(), LIVE_TOOL_OUTPUT_CHARS + 2);
+        assert!(output.ends_with("\n…"));
     }
 }

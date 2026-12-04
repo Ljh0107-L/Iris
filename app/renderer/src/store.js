@@ -113,8 +113,82 @@ export function onFollowRequest(listener) { followRequests.add(listener); return
 export function requestFollow(id) { for (const listener of followRequests) listener(id); }
 
 // ---------------------------------------------------------------- transcripts
+const MAX_CACHED_TRANSCRIPTS = 6;
+const transcriptListeners = new Map(); // session id -> Set<listener>
+const presenceListeners = new Set();
+const subscribed = new Set();          // session ids currently watched at irisd
+const recentTranscripts = [];          // LRU order of opened session ids
+
 const transcriptOf = id => state.transcripts[id] ?? emptyTranscript();
-const setTranscript = (id, transcript) => set(s => ({ transcripts: { ...s.transcripts, [id]: transcript } }));
+const notifyTranscript = id => {
+  const subs = transcriptListeners.get(id);
+  if (subs) for (const listener of subs) listener();
+};
+function touchRecent(id) {
+  const at = recentTranscripts.indexOf(id);
+  if (at >= 0) recentTranscripts.splice(at, 1);
+  recentTranscripts.push(id);
+}
+function setTranscripts(updates) {
+  const ids = Object.keys(updates);
+  if (!ids.length) return;
+  state = { ...state, transcripts: { ...state.transcripts, ...updates } };
+  for (const id of ids) notifyTranscript(id);
+}
+const setTranscript = (id, transcript) => setTranscripts({ [id]: transcript });
+
+/** Subscribes only to one session's transcript so streaming never wakes unrelated components. */
+export function useTranscript(id, selector = t => t) {
+  const cache = useRef({ has: false, value: undefined });
+  const subscribeKey = useCallback(callback => {
+    if (!id) return () => {};
+    let subs = transcriptListeners.get(id);
+    if (!subs) { subs = new Set(); transcriptListeners.set(id, subs); }
+    subs.add(callback);
+    return () => { subs.delete(callback); if (!subs.size) transcriptListeners.delete(id); };
+  }, [id]);
+  const get = () => {
+    const next = selector(id ? state.transcripts[id] : undefined);
+    if (cache.current.has && shallowEqual(cache.current.value, next)) return cache.current.value;
+    cache.current = { has: true, value: next };
+    return next;
+  };
+  return useSyncExternalStore(subscribeKey, get);
+}
+
+function setPresenceHost(hostKey, data) {
+  state = { ...state, presence: { ...state.presence, [hostKey]: data } };
+  for (const listener of presenceListeners) listener();
+}
+const subscribePresence = callback => { presenceListeners.add(callback); return () => presenceListeners.delete(callback); };
+/** Subscribes only to presence updates so typing/presence pings never scan the whole app store. */
+export function usePresence(selector = p => p) {
+  const cache = useRef({ has: false, value: undefined });
+  const get = () => {
+    const next = selector(state.presence);
+    if (cache.current.has && shallowEqual(cache.current.value, next)) return cache.current.value;
+    cache.current = { has: true, value: next };
+    return next;
+  };
+  return useSyncExternalStore(subscribePresence, get);
+}
+
+function unsubscribeInactive(keepId = null) {
+  for (const sid of [...subscribed]) {
+    if (sid === keepId) continue;
+    subscribed.delete(sid);
+    pendingEvents.delete(sid);
+    opening.delete(sid);
+    api('session.close', { id: sid }).catch(() => {});
+  }
+  const stale = Object.keys(state.transcripts).filter(id => id !== keepId && !subscribed.has(id));
+  if (stale.length > MAX_CACHED_TRANSCRIPTS) {
+    const keep = new Set(recentTranscripts.slice(-MAX_CACHED_TRANSCRIPTS));
+    const transcripts = { ...state.transcripts };
+    for (const id of stale) if (!keep.has(id)) delete transcripts[id];
+    state = { ...state, transcripts };
+  }
+}
 
 // Events come many to a frame; they are applied together, once per frame.
 const pendingEvents = new Map(); // session id -> [message]
@@ -126,23 +200,26 @@ export const lastActivityAt = id => lastActivity.get(id) ?? null;
 
 export function flushEvents() {
   frameQueued = false;
+  const updates = {};
   for (const [id, messages] of [...pendingEvents]) {
     pendingEvents.delete(id);
-    if (!state.transcripts[id]?.loaded) continue;
+    if (!state.transcripts[id]?.loaded || !subscribed.has(id)) continue;
     let next = transcriptOf(id);
     for (const message of messages) {
       if (message.seq <= next.seq) continue;
-      if (message.seq !== next.seq + 1) { void loadSession(id); break; } // something was missed: read it all again
+      if (message.seq !== next.seq + 1) { void loadSession(id, { forceFull: true }); break; } // something was missed: read it all again
       next = { ...applyEvent(next, message.data), seq: message.seq };
     }
-    setTranscript(id, next);
+    updates[id] = next;
   }
+  setTranscripts(updates);
 }
 
 function queueEvent(message) {
   const id = message.session;
   lastActivity.set(id, Date.now());
   if (opening.has(id)) { opening.get(id).push(message); return; }
+  if (!subscribed.has(id)) return;
   if (!pendingEvents.has(id)) pendingEvents.set(id, []);
   pendingEvents.get(id).push(message);
   if (frameQueued) return;
@@ -152,18 +229,35 @@ function queueEvent(message) {
   setTimeout(run, 100); // a hidden window gets no frames
 }
 
-/** Reads a conversation's whole state; its events continue from there. */
-export async function loadSession(id) {
+/** Reads a conversation's whole state (or confirms an unchanged cached seq); its events continue from there. */
+export async function loadSession(id, { forceFull = false } = {}) {
   if (resyncing.has(id)) return;
   resyncing.add(id);
   // The reply and the events travel separately: events that arrive first wait.
   opening.set(id, [...(pendingEvents.get(id) ?? [])]);
   pendingEvents.delete(id);
+  const existing = state.transcripts[id];
+  const sinceSeq = !forceFull && existing?.loaded && !existing.error && existing.seq > 0 ? existing.seq : null;
   try {
-    const snapshot = await api('session.open', { id });
+    const snapshot = await api('session.open', sinceSeq ? { id, since_seq: sinceSeq } : { id });
     const waiting = opening.get(id) ?? [];
     opening.delete(id);
-    let transcript = fromSnapshot(snapshot);
+    const stillActive = state.view === 'session' && state.activeId === id;
+    if (!stillActive) {
+      // User already switched away while `session.open` was in flight: close immediately.
+      subscribed.delete(id);
+      api('session.close', { id }).catch(() => {});
+      if (!snapshot.unchanged && snapshot.live) {
+        touchRecent(id);
+        setTranscript(id, fromSnapshot(snapshot));
+      }
+      return;
+    }
+    subscribed.add(id);
+    touchRecent(id);
+    let transcript = snapshot.unchanged && existing?.loaded
+      ? { ...existing, seq: snapshot.seq ?? existing.seq, error: null }
+      : fromSnapshot(snapshot);
     setTranscript(id, transcript);
     for (const message of waiting) if (message.seq > transcript.seq) queueEvent(message);
   } catch (error) {
@@ -179,8 +273,9 @@ function go(entry) {
   set({ view: entry.view, activeId: entry.activeId, settingsOpen: false, sidebarPeek: false });
 }
 export function openSession(id) {
+  unsubscribeInactive(id);
   go({ view: 'session', activeId: id });
-  if (!state.transcripts[id]?.loaded || state.transcripts[id]?.error) void loadSession(id);
+  if (!subscribed.has(id) || !state.transcripts[id]?.loaded || state.transcripts[id]?.error) void loadSession(id);
   if (state.sideChatOpen && state.sideChatTab === 'team') {
     const sess = state.sessions.find(s => s.id === id);
     const hostKey = teamHostKeyOf(state, sess);
@@ -188,8 +283,9 @@ export function openSession(id) {
     void loadTeamChat(hostKey);
   }
 }
-export function newSession() { go({ view: 'new', activeId: null }); }
+export function newSession() { unsubscribeInactive(null); go({ view: 'new', activeId: null }); }
 export function openMap({ scope, focusId } = {}) {
+  unsubscribeInactive(null);
   const nextScope = scope ?? state.mapScope;
   const focus = focusId ? { rootId: focusId, nonce: Date.now() } : { rootId: null, nonce: Date.now() };
   set({ view: 'map', mapScope: nextScope, mapFocus: focus, settingsOpen: false, sidebarPeek: false });
@@ -442,11 +538,19 @@ export async function hostAction(method, params) {
 function hostsChanged(hosts) {
   const before = new Map(state.ssh.hosts.map(h => [h.name, h.status]));
   set(s => ({ ssh: { ...s.ssh, hosts } }));
-  // A line that is back starts afresh there: read its open conversations again.
+  // A line that is back starts afresh there: drop remote subscriptions and
+  // re-open only the active conversation (others re-fetch lazily when opened).
   for (const host of hosts) {
     if (host.status !== 'connected' || before.get(host.name) === 'connected') continue;
-    for (const id of Object.keys(state.transcripts)) {
-      if (id.startsWith(`${host.name}~`)) void loadSession(id);
+    const prefix = `${host.name}~`;
+    for (const sid of [...subscribed]) if (sid.startsWith(prefix)) subscribed.delete(sid);
+    const reset = {};
+    for (const [id, t] of Object.entries(state.transcripts)) {
+      if (id.startsWith(prefix) && t.seq > 0) reset[id] = { ...t, seq: 0 };
+    }
+    setTranscripts(reset);
+    if (state.view === 'session' && state.activeId?.startsWith(prefix)) {
+      void loadSession(state.activeId, { forceFull: true });
     }
     globalThis.dispatchEvent?.(new CustomEvent('iris:host-connected', { detail: host.name }));
   }
@@ -467,8 +571,9 @@ export async function startSession(text, options) {
   const { warnings = [], ...info } = await api('sessions.create', { cwd, ...(host ? { host } : {}), ...(provider ? { provider } : {}), ...(model ? { model } : {}), thinking, ...(speed ? { speed } : {}) });
   for (const warning of warnings) notify(warning, 'error');
   set(s => ({ sessions: [info, ...s.sessions.filter(x => x.id !== info.id)] }));
+  unsubscribeInactive(info.id);
+  go({ view: 'session', activeId: info.id });
   await loadSession(info.id);
-  openSession(info.id);
   await sendMessage(info.id, text, options);
 }
 
@@ -640,7 +745,7 @@ export function reportTyping(sessionId, typing) {
   }
   const now = Date.now();
   const prev = lastTypingAt.get(hostKey) ?? 0;
-  if (now - prev >= 1200) {
+  if (now - prev >= 2500) {
     lastTypingAt.set(hostKey, now);
     sendPresence(hostKey, { session_id: sessionId, view: 'session', typing: true }, true);
   }
@@ -679,10 +784,8 @@ async function hydrateRemoteShares() {
         api('share.status', { host: h.name }).catch(() => null),
         api('presence.get', { host: h.name }).catch(() => null),
       ]);
-      set(s => ({
-        shares: share ? { ...s.shares, [h.name]: share } : s.shares,
-        presence: presence ? { ...s.presence, [h.name]: presence } : s.presence,
-      }));
+      if (share) set(s => ({ shares: { ...s.shares, [h.name]: share } }));
+      if (presence) setPresenceHost(h.name, presence);
     } catch { /* ignore transient disconnect */ }
   }));
 }
@@ -695,7 +798,7 @@ async function readEverything() {
   if (state.webMode) {
     try {
       const presence = await api('presence.get', {});
-      set(s => ({ presence: { ...s.presence, __local__: presence } }));
+      setPresenceHost('__local__', presence);
     } catch { /* ignore */ }
   } else {
     await loadHosts();
@@ -730,17 +833,28 @@ export async function bootstrap() {
 
 function showFullscreen(on) { if (on) document.documentElement.dataset.fullscreen = 'true'; else delete document.documentElement.dataset.fullscreen; }
 
-/** The connection came back: every open conversation is read again. */
+/** The connection came back: refresh metadata and re-open the active conversation. */
 async function reconnected() {
   try {
+    subscribed.clear();
+    const reset = {};
+    for (const [id, t] of Object.entries(state.transcripts)) {
+      if (t.seq > 0) reset[id] = { ...t, seq: 0 };
+    }
+    setTranscripts(reset);
     await readEverything();
-    const open = Object.keys(state.transcripts);
-    await Promise.all(open.map(id => loadSession(id)));
+    if (state.view === 'session' && state.activeId) {
+      await loadSession(state.activeId, { forceFull: true });
+    }
     syncPresence(true);
   } catch (error) { report(error); }
 }
 
 function receive({ channel, payload }) {
+  if (channel === 'daemon-batch') {
+    for (const message of payload) queueEvent(message);
+    return;
+  }
   if (channel === 'daemon') {
     if (payload.event === 'session') queueEvent(payload);
     else if (payload.event === 'sessions') {
@@ -757,7 +871,7 @@ function receive({ channel, payload }) {
       if (!payload.data.active) lastPresenceSent.delete(key);
     } else if (payload.event === 'presence' && payload.data) {
       const key = payload.data.host || '__local__';
-      set(s => ({ presence: { ...s.presence, [key]: payload.data } }));
+      setPresenceHost(key, payload.data);
     } else if (payload.event === 'update-resume' && payload.data?.host && payload.data?.sessions?.length) {
       const { host, version, sessions } = payload.data;
       const count = sessions.length;
@@ -838,11 +952,15 @@ export async function deleteSession(id) {
   removed.add(id);
   const fallbackParent = index.byId.get(id)?.parent_id ?? null;
   await api('session.delete', { id });
-  set(s => {
-    const transcripts = { ...s.transcripts };
-    for (const rid of removed) delete transcripts[rid];
-    return { transcripts };
-  });
+  const transcripts = { ...state.transcripts };
+  for (const rid of removed) {
+    subscribed.delete(rid);
+    pendingEvents.delete(rid);
+    opening.delete(rid);
+    delete transcripts[rid];
+  }
+  state = { ...state, transcripts };
+  for (const rid of removed) notifyTranscript(rid);
   if (state.activeId && removed.has(state.activeId)) {
     if (state.view === 'map') set({ activeId: fallbackParent && !removed.has(fallbackParent) ? fallbackParent : null });
     else if (fallbackParent && !removed.has(fallbackParent)) openSession(fallbackParent);

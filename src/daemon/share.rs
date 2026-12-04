@@ -324,7 +324,7 @@ impl ShareManager {
         view: String,
         typing: Option<bool>,
     ) {
-        {
+        let changed = {
             let mut inner = lock(&self.inner);
             let now = util::unix_millis();
             if let Some(v) = &visitor
@@ -332,6 +332,7 @@ impl ShareManager {
             {
                 rec.last_seen = now;
             }
+            let existed = inner.presence.contains_key(&client_id);
             let entry = inner
                 .presence
                 .entry(client_id)
@@ -348,6 +349,9 @@ impl ShareManager {
                     typing_session: None,
                     typing_until_ms: 0,
                 });
+            let prev_session = entry.session_id.clone();
+            let prev_view = entry.view.clone();
+            let prev_typing = (entry.typing_until_ms > now).then(|| entry.typing_session.clone());
             entry.session_id = session_id.clone();
             if !view.is_empty() {
                 entry.view = view;
@@ -363,8 +367,15 @@ impl ShareManager {
                 }
                 None => {}
             }
+            let next_typing = (entry.typing_until_ms > now).then(|| entry.typing_session.clone());
+            !existed
+                || prev_session != entry.session_id
+                || prev_view != entry.view
+                || prev_typing != next_typing
+        };
+        if changed {
+            self.broadcast_presence(hub);
         }
-        self.broadcast_presence(hub);
     }
 
     pub fn register_visitor_presence(&self, hub: &Hub, client_id: u64, visitor: &WebVisitor) {

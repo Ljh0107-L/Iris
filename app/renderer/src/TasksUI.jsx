@@ -3,12 +3,12 @@
 // command is read only while it is open.
 import { useEffect, useState } from 'react';
 import { Icon } from './Icons.jsx';
-import { api, notify, set as setStore, useStore } from './store.js';
+import { api, notify, set as setStore, useStore, useTranscript } from './store.js';
 
 const NONE = { tasks: [], finished: 0, failed: 0 };
 const OUTPUT_EVERY_MS = 2000;
 
-export const useTasks = sessionId => useStore(s => s.transcripts[sessionId]?.tasks) ?? NONE;
+export const useTasks = sessionId => useTranscript(sessionId, t => t?.tasks) ?? NONE;
 const ofKind = (list, kind) => list.tasks.filter(task => task.kind === kind);
 const isRunning = task => task.state === 'running';
 

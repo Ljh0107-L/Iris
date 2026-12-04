@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.4.4
+
+End-to-end performance optimization, smooth scroll anchoring during streaming, SSH tunnel speedups, and Markdown inline-code fix:
+
+- **Eliminated background event storms & head-of-line blocking**: switching sessions now unsubscribes inactive sessions via `session.close` (keeping an LRU cache with `since_seq` incremental re-open so switching back is instant without re-transferring megabytes), guards remote `session.close` when multiple local clients watch the same session, skips JSON serialization in `irisd` when no client is watching, batches high-frequency `session` events in the Electron main process (16 ms) and `flushEvents`, and runs read/query RPCs (`usage.get`, `files.*`, `git.branch`, `commands.list`, `providers.discover`, cold `session.open`, etc.) concurrently off the serial client loop.
+- **Instant Usage page & lighter session snapshots**: added incremental tail-read caching for `usage.jsonl` (handling external CLI appends and truncation), cached local session `.info.json` listings in `Hub`, throttled routine `updated`-only `.info.json` disk writes, stripped unused protocol `Block.raw` blobs and clamped `tool_result.output` to the 8K UI display cap in `Live` snapshots, and switched `remote.rs` to zero-copy `RawValue` passthrough for `session` events and `session.open` `live` payloads.
+- **Faster SSH tunnels & reconnects**: enabled SSH `-C` compression on long-lived `irisd attach` tunnels, fixed `deploy_web`'s gzip-timestamp checksum bug (replacing it with a cached deterministic content digest so web assets are no longer re-archived and re-uploaded on every connect), cached local `irisd` binary checksums, skipped redundant deploy probes on reconnect, and limited post-reconnect re-open to only the active session.
+- **Smooth scrolling during streaming & responsive typing**: rewrote transcript scroll anchoring so gentle upward trackpad scrolls never snap back to the bottom within 24 px, streaming tokens at the bottom never touch `scrollTop` while reading history, and above-viewport virtual row expansions compensate synchronously via `offsetTop` without stale RAF bookmarks; split `SessionView` into `SessionTranscript` and `SessionDock`, partitioned `transcripts` and `presence` store subscriptions, adopted native CSS `field-sizing: content` for the composer, replaced `.transcript`'s full-viewport `mask-image` with lightweight edge overlays, stopped idle `SessionMap` RAF loops, and split committed vs. live reply memoization in `Conversation` / `VirtualHistory`.
+- **Fixed Markdown `~` before backtick misalignment**: patched `marked`'s GFM `inlineText` rule (`^([`~]+|[^`~])` → `` ^(`+|~+|[^`~]) ``) so constructs like `` ~`42 ms` 加速 **`2.0x`** `` no longer swallow the opening backtick and invert subsequent inline code spans and bold formatting in both static and streaming renders.
+
 ## 1.4.3
 
 Simplified UI and daemon by removing *Requests* and per-session *All | Mine* filtering:

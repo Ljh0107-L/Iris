@@ -2,8 +2,9 @@
 //! the agent once something is asked of it.
 
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::sync::mpsc::{self, UnboundedSender};
 
@@ -21,7 +22,7 @@ use crate::tools::Toolbox;
 use super::commands;
 use super::hub::{Hub, HubTree, format_session_event};
 use super::info::{self, Info};
-use super::live::{Context, Live};
+use super::live::{self, Context, Live};
 
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
@@ -55,11 +56,53 @@ struct ReportState {
 /// How long after news arrives for an idle conversation its turn starts, so
 /// that news arriving together is told together.
 const WAKE_DELAY: Duration = Duration::from_millis(250);
+/// Minimum interval between routine `updated`-only `.info.json` writes.
+const INFO_SAVE_INTERVAL: Duration = Duration::from_secs(5);
+
+struct InfoSlot {
+    info: Info,
+    dirty: bool,
+    last_saved: Option<Instant>,
+}
+
+#[derive(Serialize)]
+struct SessionEventWire<'a> {
+    event: &'static str,
+    session: &'a str,
+    seq: u64,
+    data: &'a Event,
+}
+
+#[derive(Serialize)]
+struct OpenReplyWire<'a> {
+    id: &'a Value,
+    result: OpenResultWire<'a>,
+}
+
+#[derive(Serialize)]
+struct OpenResultWire<'a> {
+    info: &'a Info,
+    seq: u64,
+    live: &'a Live,
+}
+
+#[derive(Serialize)]
+struct UnchangedReplyWire<'a> {
+    id: &'a Value,
+    result: UnchangedResultWire<'a>,
+}
+
+#[derive(Serialize)]
+struct UnchangedResultWire<'a> {
+    unchanged: bool,
+    info: &'a Info,
+    seq: u64,
+}
 
 pub struct Host {
     pub id: String,
     hub: Arc<Hub>,
-    info: Mutex<Info>,
+    info: Mutex<InfoSlot>,
     state: Mutex<State>,
     report: Mutex<ReportState>,
     pub control: Control,
@@ -106,7 +149,11 @@ impl Host {
         let host = Arc::new(Host {
             id: id.to_string(),
             hub,
-            info: Mutex::new(info),
+            info: Mutex::new(InfoSlot {
+                info,
+                dirty: false,
+                last_saved: None,
+            }),
             state: Mutex::new(State { live, seq: 0 }),
             report: Mutex::new(ReportState {
                 last_reported_entry: last_entry,
@@ -194,7 +241,24 @@ impl Host {
     }
 
     pub fn info(&self) -> Info {
-        lock(&self.info).clone()
+        lock(&self.info).info.clone()
+    }
+
+    fn flush_info(&self) {
+        let to_save = {
+            let mut slot = lock(&self.info);
+            if !slot.dirty {
+                return;
+            }
+            slot.dirty = false;
+            slot.last_saved = Some(Instant::now());
+            slot.info.clone()
+        };
+        if let Err(error) = info::save(&self.hub.home, &to_save) {
+            eprintln!("irisd: cannot save session info: {error}");
+        } else {
+            self.hub.cache_info(to_save);
+        }
     }
 
     pub fn is_running(&self) -> bool {
@@ -326,11 +390,15 @@ impl Host {
 
     /// Changes the stored info and tells every client the list changed.
     pub fn update_info(&self, change: impl FnOnce(&mut Info)) -> Result<(), String> {
-        {
-            let mut info = lock(&self.info);
-            change(&mut info);
-            info::save(&self.hub.home, &info).map_err(|e| e.to_string())?;
-        }
+        let saved = {
+            let mut slot = lock(&self.info);
+            change(&mut slot.info);
+            info::save(&self.hub.home, &slot.info).map_err(|e| e.to_string())?;
+            slot.dirty = false;
+            slot.last_saved = Some(Instant::now());
+            slot.info.clone()
+        };
+        self.hub.cache_info(saved);
         self.hub.sessions_changed();
         Ok(())
     }
@@ -354,10 +422,11 @@ impl Host {
                         lock(&self.report).latest_reply = Some((entry.id, text));
                     }
                 }
-                let result = {
-                    let mut info = lock(&self.info);
-                    info.updated = entry.at;
-                    if info.title.is_empty()
+                let to_save = {
+                    let mut slot = lock(&self.info);
+                    slot.info.updated = entry.at;
+                    let mut title_set = false;
+                    if slot.info.title.is_empty()
                         && let Entry::User { text, kind, .. } = &entry.entry
                     {
                         let asked = match kind {
@@ -372,39 +441,66 @@ impl Host {
                             _ => None,
                         };
                         if let Some(asked) = asked {
-                            info.title = info::title_from(asked);
+                            slot.info.title = info::title_from(asked);
                             list_changed = true;
+                            title_set = true;
                         }
                     }
-                    info::save(&self.hub.home, &info)
+                    let due = title_set
+                        || slot
+                            .last_saved
+                            .is_none_or(|at| at.elapsed() >= INFO_SAVE_INTERVAL);
+                    if due {
+                        slot.dirty = false;
+                        slot.last_saved = Some(Instant::now());
+                        Some(slot.info.clone())
+                    } else {
+                        slot.dirty = true;
+                        None
+                    }
                 };
-                if let Err(error) = result {
-                    eprintln!("irisd: cannot save session info: {error}");
+                if let Some(saved) = to_save {
+                    if let Err(error) = info::save(&self.hub.home, &saved) {
+                        eprintln!("irisd: cannot save session info: {error}");
+                    } else {
+                        self.hub.cache_info(saved);
+                    }
                 }
             }
             Event::Error { text } => {
+                self.flush_info();
                 let mut report = lock(&self.report);
                 report.latest_error = Some(text.clone());
                 report.failed = true;
                 list_changed = true;
             }
             // The list marks conversations that are working or waiting.
-            Event::TurnEnd | Event::Asks { .. } => list_changed = true,
+            Event::TurnEnd => {
+                self.flush_info();
+                list_changed = true;
+            }
+            Event::Asks { .. } => list_changed = true,
             _ => {}
         }
         {
             let mut state = lock(&self.state);
             state.live.apply(&event);
             state.seq += 1;
-            let message = json!({
-                "event": "session",
-                "session": self.id,
-                "seq": state.seq,
-                "data": event,
-            });
             // Sent under the lock, so a snapshot and the events after it can
-            // neither miss nor repeat one another.
-            self.hub.send_to_watchers(&self.id, &message);
+            // neither miss nor repeat one another. Skip serialization entirely
+            // when no client is watching this session.
+            if self.hub.has_watchers(&self.id) {
+                let wire_event = live::event_for_wire(&event);
+                let wire = SessionEventWire {
+                    event: "session",
+                    session: &self.id,
+                    seq: state.seq,
+                    data: wire_event.as_ref(),
+                };
+                if let Ok(text) = serde_json::to_string(&wire) {
+                    self.hub.send_raw_to_watchers(&self.id, text);
+                }
+            }
         }
         // A conversation still waiting for background work or child sessions is
         // not finished yet.
@@ -525,20 +621,47 @@ impl Host {
     }
 
     /// Subscribes a client and replies with the state its events continue from.
-    pub fn open(&self, client: u64, request: &Value) {
+    /// When `since_seq` matches the current `seq`, sends a tiny `unchanged` ack
+    /// instead of re-serializing the full transcript.
+    pub fn open(&self, client: u64, request: &Value, since_seq: Option<u64>, epoch: Option<u64>) {
+        let info = self.info();
         let mut state = lock(&self.state);
         // These are passed on a moment after they change. Their events carry
         // the whole value, so reading them now cannot count anything twice.
         state.live.goal = self.control.goal();
         state.live.asks = self.control.gate().pending();
-        self.hub.watch(client, &self.id);
-        let result = json!({
-            "info": self.info(),
-            "seq": state.seq,
-            "live": state.live,
-        });
-        self.hub
-            .send_to(client, &json!({"id": request, "result": result}));
+        let subscribed = match epoch {
+            Some(ep) => self.hub.watch_if_epoch(client, &self.id, ep),
+            None => {
+                self.hub.watch(client, &self.id);
+                true
+            }
+        };
+        if !subscribed || since_seq.is_some_and(|s| s > 0 && s == state.seq) {
+            let wire = UnchangedReplyWire {
+                id: request,
+                result: UnchangedResultWire {
+                    unchanged: true,
+                    info: &info,
+                    seq: state.seq,
+                },
+            };
+            if let Ok(text) = serde_json::to_string(&wire) {
+                self.hub.send_raw_to(client, text);
+            }
+            return;
+        }
+        let wire = OpenReplyWire {
+            id: request,
+            result: OpenResultWire {
+                info: &info,
+                seq: state.seq,
+                live: &state.live,
+            },
+        };
+        if let Ok(text) = serde_json::to_string(&wire) {
+            self.hub.send_raw_to(client, text);
+        }
     }
 
     /// Creates the agent if there is none yet. Only possible while idle, which
@@ -793,6 +916,7 @@ impl Host {
 
     /// Ends the turn, drops queued messages and kills every command.
     pub fn shut_down(&self) {
+        self.flush_info();
         self.control.quit();
         if let Some(toolbox) = lock(&self.toolbox).as_ref() {
             toolbox.shut_down();
@@ -810,6 +934,7 @@ impl Host {
     /// Update restart shutdown: stops the running turn without killing
     /// detachable background commands.
     pub fn shut_down_preserving_tasks(&self) {
+        self.flush_info();
         self.control.quit();
         if let Some(toolbox) = lock(&self.toolbox).as_ref() {
             toolbox.shut_down_preserving_tasks();
@@ -854,6 +979,7 @@ impl Host {
 
     /// Gives up the agent and the lock on the record. Only while idle.
     pub async fn unload(&self) -> Result<(), String> {
+        self.flush_info();
         if self.control.is_running() {
             return Err("this conversation is still working".into());
         }

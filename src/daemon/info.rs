@@ -87,7 +87,7 @@ pub fn load(home: &Home, id: &str) -> io::Result<Info> {
             _ => None,
         })
         .unwrap_or_default();
-    Ok(Info {
+    let info = Info {
         id: meta.id,
         title,
         created: meta.created * 1000,
@@ -95,7 +95,10 @@ pub fn load(home: &Home, id: &str) -> io::Result<Info> {
         cwd: meta.cwd,
         no_folder: meta.no_folder,
         ..Info::default()
-    })
+    };
+    // Persist once so future listings do not replay the full `.jsonl`.
+    let _ = save(home, &info);
+    Ok(info)
 }
 
 /// Every session, most recently used first.

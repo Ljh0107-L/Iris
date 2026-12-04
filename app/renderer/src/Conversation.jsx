@@ -1,11 +1,10 @@
-import { Fragment, createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, createContext, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Icon } from './Icons.jsx';
 import { FileContextMenu, Markdown, Spinner, fileBadgeKind, looksLikePath, pointAnchor } from './ui.jsx';
-import { changesOf, commandNews, displayBlocks, estimateTokens, failureTitle, formatTokens, listsAtTurnEnd, newsLabel, reportOf, retainWorkKeys, toolStates, toolSummary } from './transcript.js';
+import { changesOf, commandNews, committedBlocks, estimateTokens, failureTitle, finishDisplayBlocks, formatTokens, listsAtTurnEnd, newsLabel, reportOf, retainWorkKeys, toolStates, toolSummary } from './transcript.js';
 import { sessionStateOf } from './session-tree.js';
 import { api, compactSession, editMessage, lastActivityAt, notify, onFollowRequest, openChanges, openSession, openSettings, stopSession, useStore } from './store.js';
 import { VirtualHistory } from './VirtualHistory.jsx';
-import { historyBookmark, restoreHistoryBookmark } from './history-scroll.js';
 import { ImagePreview } from './ImagePreview.jsx';
 import { changeStats, hunkLines, liveCallStats } from './diffs.js';
 import { Composer } from './Composer.jsx';
@@ -49,21 +48,34 @@ const shortCommand = command => {
   return c || full;
 };
 // Text that fades out at the right edge when it does not fit (as in Claude), instead of an ellipsis.
+// One shared ResizeObserver serves every mounted FadeText across the conversation.
+const fadeListeners = new WeakMap();
+let sharedFadeObserver = null;
+function fadeObserver() {
+  if (!sharedFadeObserver && typeof ResizeObserver !== 'undefined') {
+    sharedFadeObserver = new ResizeObserver(entries => {
+      for (const entry of entries) fadeListeners.get(entry.target)?.();
+    });
+  }
+  return sharedFadeObserver;
+}
 function FadeText({ className = '', children, title }) {
   const ref = useRef(null);
   const [clipped, setClipped] = useState(false);
-  // Measured when it is laid out anew (its size or its text changed), once a frame at most: not on every render
-  // (a streaming reply renders every frame, and a measure each time is a layout each time).
+  const check = useCallback(() => {
+    const el = ref.current;
+    if (el) setClipped(el.scrollWidth > el.clientWidth + 1);
+  }, []);
   useEffect(() => {
     const el = ref.current;
     if (!el) return;
     let frame = 0;
-    const measure = () => { if (!frame) frame = requestAnimationFrame(() => { frame = 0; setClipped(el.scrollWidth > el.clientWidth + 1); }); };
-    const resized = new ResizeObserver(measure), changed = new MutationObserver(measure);
-    resized.observe(el);
-    changed.observe(el, { childList: true, characterData: true, subtree: true });
-    return () => { resized.disconnect(); changed.disconnect(); cancelAnimationFrame(frame); };
-  }, []);
+    const schedule = () => { if (!frame) frame = requestAnimationFrame(() => { frame = 0; check(); }); };
+    fadeListeners.set(el, schedule);
+    fadeObserver()?.observe(el);
+    return () => { fadeObserver()?.unobserve(el); fadeListeners.delete(el); cancelAnimationFrame(frame); };
+  }, [check]);
+  useLayoutEffect(check, [children, check]);
   return <span ref={ref} className={`fade-text ${clipped ? 'clipped' : ''} ${className}`} title={title}>{children}</span>;
 }
 
@@ -340,10 +352,10 @@ function ThoughtText({ text, sessionId, historyRef, id }) {
 // with one row per step.
 // behind: something came after it in the conversation (the agent wrote on while a step of it runs). Its running
 // step is then not what is happening now: it says it is still running, and the line under the turn names it.
-function WorkGroup({ items, tools, live, behind = false }) {
+const WorkGroup = memo(function WorkGroup({ items, tools, live, behind = false }) {
   const [open, setOpen] = useDisclosure(groupIds(items));
   const { onOpenFile, onFileContextMenu, sessionId } = useContext(DisclosureContext);
-  const calls = items.flatMap(i => i.kind === 'tools' ? i.calls : []);
+  const calls = useMemo(() => items.flatMap(i => i.kind === 'tools' ? i.calls : []), [items]);
   const running = items.some(i => i.streaming) || calls.some(c => tools[c.id]?.status === 'running' || (!tools[c.id] && live));
   const failed = calls.filter(c => tools[c.id]?.status === 'error').length;
   const thinkMs = items.reduce((n, i) => n + (i.kind === 'thinking' ? i.durationMs ?? 0 : 0), 0);
@@ -413,7 +425,7 @@ function WorkGroup({ items, tools, live, behind = false }) {
       {open && <WorkSteps items={items} calls={calls} tools={tools} />}
     </div>
   );
-}
+});
 
 const seconds = ms => ms < 60000 ? `${Math.max(1, Math.round(ms / 1000))}s` : `${Math.floor(ms / 60000)}m ${Math.round(ms % 60000 / 1000)}s`;
 
@@ -475,7 +487,7 @@ function TodoCard({ call, live }) {
 }
 
 // Under each finished reply: copy and the files this turn changed (opens the change review).
-function TurnFooter({ text, changes, sessionId, last }) {
+const TurnFooter = memo(function TurnFooter({ text, changes, sessionId, last }) {
   const [copied, setCopied] = useState(false);
   const totals = useMemo(() => (changes ?? []).map(changeStats).reduce((t, c) => ({ added: t.added + c.added, removed: t.removed + c.removed }), { added: 0, removed: 0 }), [changes]);
   if (!text && !changes?.length) return null;
@@ -489,7 +501,7 @@ function TurnFooter({ text, changes, sessionId, last }) {
       </button>}
     </div>
   );
-}
+});
 
 // Where /goal set an objective.
 function GoalMarker({ block }) {
@@ -565,7 +577,7 @@ function UserLines({ text }) {
 }
 
 // A message you sent: images and files it carried, and (on hover) copy and edit.
-function UserMessage({ block, sessionId, editable }) {
+const UserMessage = memo(function UserMessage({ block, sessionId, editable }) {
   const [editing, setEditing] = useState(false);
   const [rewinding, setRewinding] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -598,7 +610,7 @@ function UserMessage({ block, sessionId, editable }) {
       {rewinding && <RewindDialog sessionId={sessionId} block={block} onClose={() => setRewinding(false)} />}
     </div>
   );
-}
+});
 
 // Where the conversation was summarized (when it grew too long, or by hand).
 function CompactionMarker({ summary, tokensBefore, blockKey, historyRef }) {
@@ -886,25 +898,30 @@ function Pending({ queue }) {
 export function Transcript({ session, transcript, readOnly = false, onOpenFile }) {
   const scroller = useRef(null);
   const stick = useRef(true);
-  const scrollIntent = useRef(false);
-  const bookmark = useRef([]);
   const previousTop = useRef(0);
+  const programmaticTop = useRef(null);
   const [following, setFollowing] = useState(true);
   const [expanded, setExpanded] = useState({});
   const [fileMenu, setFileMenu] = useState(null);
   // "Latest" appears only when there is unseen content below — not merely because you opened a step.
-  const updateLatest = () => {
+  const updateLatest = useCallback(() => {
     const el = scroller.current;
     if (el) setFollowing(stick.current || el.scrollHeight - el.scrollTop - el.clientHeight < 40);
-  };
-  // What is on screen now (kept as it was when nothing could be found: the conversation covered by a panel, say).
-  const bookmarkFrame = useRef(0);
-  const takeBookmark = useCallback(() => { const next = historyBookmark(scroller.current); if (next.length) bookmark.current = next; }, []);
+  }, []);
+  const setScrollTop = useCallback(top => {
+    const el = scroller.current;
+    if (!el) return;
+    const clamped = Math.max(0, Math.min(top, Math.max(0, el.scrollHeight - el.clientHeight)));
+    if (Math.abs(el.scrollTop - clamped) < 0.5) return;
+    el.scrollTop = clamped;
+    const actual = el.scrollTop;
+    previousTop.current = actual;
+    programmaticTop.current = actual;
+  }, []);
   const pauseFollowing = useCallback(() => {
     stick.current = false;
-    scrollIntent.current = false;
-    takeBookmark();
-  }, [takeBookmark]);
+    updateLatest();
+  }, [updateLatest]);
   // Opening or closing a line keeps that line where it is on screen: what it holds appears below it,
   // even at the end of a conversation that is being followed.
   const held = useRef(null);
@@ -914,22 +931,35 @@ export function Transcript({ session, transcript, readOnly = false, onOpenFile }
     held.current = { node, top: node.getBoundingClientRect().top, until: performance.now() + HOLD_MS };
     stick.current = false;
   };
-  const keepHeld = () => {
+  const keepHeld = useCallback(() => {
     const hold = held.current, el = scroller.current;
     if (!hold || !el) return false;
     if (performance.now() > hold.until || !hold.node.isConnected) { held.current = null; return false; }
-    el.scrollTop += hold.node.getBoundingClientRect().top - hold.top;
+    const delta = hold.node.getBoundingClientRect().top - hold.top;
+    if (Math.abs(delta) > 0.25) setScrollTop(el.scrollTop + delta);
     return true;
-  };
-  const followLatest = () => {
+  }, [setScrollTop]);
+  const followLatest = useCallback(() => {
     held.current = null;
     stick.current = true;
     setFollowing(true);
-    scroller.current?.scrollTo({ top: scroller.current.scrollHeight });
-  };
+    const el = scroller.current;
+    if (el) setScrollTop(el.scrollHeight);
+  }, [setScrollTop]);
   const committed = useRef({ sessionId: session?.id, blocks: [] });
   const tools = useMemo(() => toolStates(transcript), [transcript.entries, transcript.tools]);
-  const blocks = useMemo(() => retainWorkKeys(committed.current.sessionId === session?.id ? committed.current.blocks : [], listsAtTurnEnd(displayBlocks(transcript, tools))), [transcript, tools, session?.id]);
+  // Committed history entries are parsed once; streaming deltas only rebuild the small live tail.
+  const baseBlocks = useMemo(
+    () => committedBlocks(transcript.entries, transcript.notes, tools),
+    [transcript.entries, transcript.notes, tools],
+  );
+  const blocks = useMemo(() => {
+    const raw = finishDisplayBlocks(baseBlocks, transcript.reply, transcript.tools, transcript.running, tools);
+    return retainWorkKeys(
+      committed.current.sessionId === session?.id ? committed.current.blocks : [],
+      listsAtTurnEnd(raw),
+    );
+  }, [baseBlocks, transcript.reply, transcript.tools, transcript.running, tools, session?.id]);
   useLayoutEffect(() => { committed.current = { sessionId: session?.id, blocks }; }, [blocks, session?.id]);
 
   useLayoutEffect(() => {
@@ -958,25 +988,43 @@ export function Transcript({ session, transcript, readOnly = false, onOpenFile }
     // Output panes also scroll. Their events must not re-enable transcript auto-follow.
     if (e.target !== scroller.current) return;
     const el = scroller.current;
-    const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 24;
-    const moved = Math.abs(el.scrollTop - previousTop.current) > 1;
-    previousTop.current = el.scrollTop;
-    if (moved) {
-      stick.current = atBottom;
-      // Taken once a frame at most, however many scroll events come.
-      if (!atBottom && !bookmarkFrame.current) bookmarkFrame.current = requestAnimationFrame(() => { bookmarkFrame.current = 0; takeBookmark(); });
+    const top = el.scrollTop;
+    if (programmaticTop.current !== null && Math.abs(top - programmaticTop.current) <= 2) {
+      programmaticTop.current = null;
+      previousTop.current = top;
+      updateLatest();
+      return;
     }
-    scrollIntent.current = false;
+    programmaticTop.current = null;
+    const prev = previousTop.current;
+    previousTop.current = top;
+    const distFromBottom = el.scrollHeight - top - el.clientHeight;
+    if (top < prev - 1) {
+      // Any upward scroll immediately leaves auto-follow, even within 24px of bottom.
+      stick.current = false;
+    } else if (top > prev + 1 && distFromBottom < 24) {
+      // Only explicit downward scrolling to the bottom re-engages auto-follow.
+      stick.current = true;
+    }
     updateLatest();
   };
-  // (Following the end, there is nothing to keep in place: the bookmark is taken when following stops.)
-  const retainPosition = () => {
+  // Bottom streaming growth never touches scrollTop when `!stick`: only `keepHeld` (disclosure click)
+  // or `stick` (following the bottom) adjusts scrollTop here.
+  const retainPosition = useCallback(() => {
     if (keepHeld()) { /* what was just opened stays put */ }
-    else if (stick.current && scroller.current) scroller.current.scrollTop = scroller.current.scrollHeight;
-    else restoreHistoryBookmark(scroller.current, bookmark.current);
-    previousTop.current = scroller.current?.scrollTop ?? 0;
+    else if (stick.current && scroller.current) setScrollTop(scroller.current.scrollHeight);
     updateLatest();
-  };
+  }, [keepHeld, setScrollTop, updateLatest]);
+  // Compensate only rows strictly above the viewport top when VirtualHistory expands an unmeasured
+  // placeholder into real content while the user is reading history.
+  const onRowResize = useCallback((delta, rowTop) => {
+    const el = scroller.current;
+    if (!el) return;
+    if (keepHeld()) { updateLatest(); return; }
+    if (stick.current) { setScrollTop(el.scrollHeight); updateLatest(); return; }
+    if (delta && rowTop < el.scrollTop - 1) setScrollTop(el.scrollTop + delta);
+    updateLatest();
+  }, [keepHeld, setScrollTop, updateLatest]);
   const retainRef = useRef(retainPosition); retainRef.current = retainPosition;
   useEffect(() => {
     const el = scroller.current;
@@ -985,7 +1033,7 @@ export function Transcript({ session, transcript, readOnly = false, onOpenFile }
     observer.observe(el);
     return () => observer.disconnect();
   }, []);
-  useLayoutEffect(retainPosition, [blocks, transcript.queue, transcript.asks, expanded]);
+  useLayoutEffect(retainPosition, [blocks, transcript.queue, transcript.asks, expanded, retainPosition]);
   // Following resumes by itself if, with the line opened or closed, the end is still in view.
   useEffect(() => {
     const timer = setTimeout(() => {
@@ -993,14 +1041,13 @@ export function Transcript({ session, transcript, readOnly = false, onOpenFile }
       if (!held.current || !el) return;
       held.current = null;
       stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24;
-      if (!stick.current) takeBookmark();
       updateLatest();
     }, HOLD_MS);
     return () => clearTimeout(timer);
-  }, [expanded]);
-  useEffect(() => { setExpanded({}); followLatest(); }, [session?.id]);
+  }, [expanded, updateLatest]);
+  useEffect(() => { setExpanded({}); followLatest(); }, [session?.id, followLatest]);
   // Your own message is always shown: sending follows the conversation again even after you scrolled up.
-  useEffect(() => onFollowRequest(id => { if (id === session?.id) followLatest(); }), [session?.id]);
+  useEffect(() => onFollowRequest(id => { if (id === session?.id) followLatest(); }), [session?.id, followLatest]);
   const onFileContextMenu = useCallback((e, path) => {
     if (!path) return;
     e.preventDefault();
@@ -1030,15 +1077,10 @@ export function Transcript({ session, transcript, readOnly = false, onOpenFile }
         held.current = null;
         if (e.target.closest('.tool-output, .tool-command, .diff')) { pauseFollowing(); return; }
         if (e.deltaY < 0) pauseFollowing();
-        scrollIntent.current = true;
-      }}
-      onPointerDown={e => { if (e.target === scroller.current) scrollIntent.current = true; }}
-      onKeyDown={e => {
-        if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End'].includes(e.key)) scrollIntent.current = true;
       }}>
       <div className="transcript-inner">
         {transcript.error && <div className="block-error"><Icon name="alert" size={15} /> {transcript.error}</div>}
-        <VirtualHistory items={blocks} scroller={scroller} onMeasure={retainPosition} renderItem={block => {
+        <VirtualHistory items={blocks} scroller={scroller} onRowResize={onRowResize} renderItem={block => {
           switch (block.kind) {
             case 'user': return <UserMessage key={block.key} block={block} sessionId={session?.id} editable={!readOnly && !!session && !transcript.running && !block.steer && !block.text.startsWith('/')} />;
             case 'cron_fire': return <CronFireRow key={block.key} block={block} />;
