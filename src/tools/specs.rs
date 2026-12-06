@@ -312,10 +312,10 @@ fn common() -> Vec<ToolSpec> {
         ),
         spec(
             "reparent_session",
-            "Root session only: move an existing descendant session under a new parent within your tree without stopping or interrupting it. Subsequent reports from the moved session automatically route to its new parent. The resulting tree must stay within 3 levels (root → level-1 lead → level-2 worker; max depth 2).",
+            "Root session only: move an existing descendant session under a new parent within your tree without stopping or interrupting it. Subsequent reports from the moved session automatically route to its new parent. The resulting tree must stay within 5 levels (depth 0 root through depth 4; max depth 4).",
             json!({
                 "id": {"type": "string", "description": "Descendant session id to move."},
-                "new_parent_id": {"type": "string", "description": "Target parent session id within this tree (may be the root itself or a level-1 lead)."},
+                "new_parent_id": {"type": "string", "description": "Target parent session id within this tree (may be the root or a descendant within the 5-level limit)."},
                 "note": {"type": "string", "description": "Optional one-line handoff note delivered to the new parent."},
             }),
             &["id", "new_parent_id"],
@@ -355,7 +355,7 @@ fn common() -> Vec<ToolSpec> {
 /// In daemon mode, child sessions are full first-class sessions that can nest.
 pub const NOT_FOR_SUBAGENTS: [&str; 2] = ["ask_user", "update_goal"];
 
-const SPAWN_SESSION: &str = "Create and start a child session in the background. Every child is a full first-class session (there are no agent types): it has its own persistent history, full tool access, can spawn further child sessions up to 3 levels total (depth 0 root → depth 1 lead → depth 2 worker), and can run on any configured provider/model.
+const SPAWN_SESSION: &str = "Create and start a child session in the background. Every child is a full first-class session (there are no agent types): it has its own persistent history, full tool access, can spawn further child sessions up to 5 levels total (depth 0 root through depth 4), and can run on any configured provider/model.
 
 You get its session id immediately; its final reply arrives later as a session report (starting a new turn if you have ended yours). Never poll or wait with sleep: carry on with independent work, or end your turn.
 

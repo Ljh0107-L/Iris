@@ -328,7 +328,8 @@ async fn root_can_reparent_running_worker_and_depth_limit_and_permissions_are_en
         .await;
     let lead_id = lead["id"].as_str().unwrap().to_string();
 
-    // Create a second level-1 lead with a level-2 grandchild to test depth > 2 and cycle rejections.
+    // Create a chain down to depth 4 (5 levels total: root=0, d1=1, d2=2, d3=3, leaf=4)
+    // to test depth > 4 and cycle rejections.
     let lead2 = client
         .call(
             "sessions.spawn",
@@ -336,34 +337,48 @@ async fn root_can_reparent_running_worker_and_depth_limit_and_permissions_are_en
         )
         .await;
     let lead2_id = lead2["id"].as_str().unwrap().to_string();
+    let d2 = client
+        .call(
+            "sessions.spawn",
+            json!({"parent_id": lead2_id, "title": "Depth 2"}),
+        )
+        .await;
+    let d2_id = d2["id"].as_str().unwrap().to_string();
+    let d3 = client
+        .call(
+            "sessions.spawn",
+            json!({"parent_id": d2_id, "title": "Depth 3"}),
+        )
+        .await;
+    let d3_id = d3["id"].as_str().unwrap().to_string();
     let leaf = client
         .call(
             "sessions.spawn",
-            json!({"parent_id": lead2_id, "title": "Depth 2 Leaf"}),
+            json!({"parent_id": d3_id, "title": "Depth 4 Leaf"}),
         )
         .await;
     let leaf_id = leaf["id"].as_str().unwrap().to_string();
 
-    // Depth-2 leaf cannot spawn a depth-3 child (3-level limit: root=0, lead=1, worker=2).
+    // Depth-4 leaf cannot spawn a depth-5 child (5-level limit: root=0 through leaf=4).
     let too_deep = client
         .request(
             "sessions.spawn",
-            json!({"parent_id": leaf_id, "title": "Depth 3 Denied"}),
+            json!({"parent_id": leaf_id, "title": "Depth 5 Denied"}),
         )
         .await;
-    assert!(too_deep.is_err(), "depth 3 spawn must be rejected");
+    assert!(too_deep.is_err(), "depth 5 spawn must be rejected");
     assert!(
         too_deep
             .unwrap_err()
-            .contains("maximum session nesting depth (2)"),
+            .contains("maximum session nesting depth (4)"),
         "expected depth limit error"
     );
 
     // Root executes:
     // 1. Reparent running worker under `lead` (valid, lossless)
-    // 2. Attempt cycle: reparent `lead2` under its own child `leaf` -> error
-    // 3. Attempt exceeding max depth: reparent `lead2` (which has child `leaf`) under `lead` -> depth 3 -> error
-    // 4. Attempt reparenting under depth-2 `leaf` -> depth 3 -> error
+    // 2. Attempt cycle: reparent `lead2` under its own descendant `leaf` -> error
+    // 3. Attempt exceeding max depth: reparent `lead2` (height 3) under `lead` (depth 1) -> depth 5 -> error
+    // 4. Attempt reparenting under depth-4 `leaf` -> depth 5 -> error
     world.server.push(reply(vec![
         call(
             "reparent_session",

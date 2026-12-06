@@ -29,9 +29,9 @@ use super::{CallContext, NOT_FOR_SUBAGENTS, Toolbox};
 
 /// Maximum running child sessions at once for one session tree.
 pub const MAX_RUNNING: usize = 32;
-/// Maximum nesting depth for child sessions (root is depth 0; 3 levels total:
-/// root → level-1 lead → level-2 worker).
-pub const MAX_DEPTH: usize = 2;
+/// Maximum nesting depth for child sessions (root is depth 0; 5 levels total:
+/// depth 0 root through depth 4 leaf).
+pub const MAX_DEPTH: usize = 4;
 /// Default reply budget for standalone fallback child sessions.
 const CHILD_REPLIES: u32 = 100;
 

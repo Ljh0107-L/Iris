@@ -1112,7 +1112,7 @@ impl Hub {
 
     /// Root-only tree reorganization: moves `id` under `new_parent_id` without
     /// stopping or interrupting `id`, verifying ownership, acyclicity, and the
-    /// 3-level (`MAX_DEPTH == 2`) depth limit.
+    /// 5-level (`MAX_DEPTH == 4`) depth limit.
     pub async fn reparent_session(
         self: &Arc<Self>,
         caller_id: &str,
@@ -1155,7 +1155,7 @@ impl Hub {
         let moved_height = Self::subtree_height(&infos, id);
         if new_parent_depth + 1 + moved_height > MAX_DEPTH {
             return Err(format!(
-                "reparenting `{id}` under `{new_parent_id}` would reach depth {}, exceeding the maximum tree depth ({MAX_DEPTH}, 3 levels total: root → level-1 lead → level-2 worker)",
+                "reparenting `{id}` under `{new_parent_id}` would reach depth {}, exceeding the maximum tree depth ({MAX_DEPTH}, 5 levels total: depth 0 root through depth 4)",
                 new_parent_depth + 1 + moved_height
             ));
         }

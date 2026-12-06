@@ -43,7 +43,7 @@ Iris 将委派任务统一为一等持久化的 **Session** 从属树（没有�
 
 - 侧栏 **+ New** 下方的 **Map**（⌘⇧M）打开会话树画布，支持鼠标滚轮平滑缩放与拖拽平移，顶部可切换 **Current**（当前树）与 **All**（全部会话树）。
 - 侧栏列表只列根 Session，带子树节点计数和聚合运行/失败状态点；点击 Map 中的任意节点可直接进入该 Session 对话，顶栏显示 `Root › Parent › Current` 面包屑，并提供 **Edit**（修改标题）和 **Map** 返回画布。
-- 支持最多 3 层嵌套（根 Session → 第 1 级小 Leader → 第 2 级叶节点 Worker，单树并发最多 32 个运行中子会话）以及同树跨 Provider / 跨模型派生；Agent 可通过 `spawn_session`、`send_session`、`stop_session`、`list_sessions` 主动管理整棵树；根 Session 还可通过 `reparent_session` 在不打断运行的前提下把已有子节点无损移动到新的父节点（如新派出的小 Leader）下。
+- 支持最多 5 层嵌套（根 Session 深度 0 到深度 4，单树并发最多 32 个运行中子会话）以及同树跨 Provider / 跨模型派生；Agent 可通过 `spawn_session`、`send_session`、`stop_session`、`list_sessions` 主动管理整棵树；根 Session 还可通过 `reparent_session` 在不打断运行的前提下把已有子节点无损移动到新的父节点（如新派出的小 Leader）下。
 - 悬停 Map 节点可手动 **+ Spawn**、**Fork**、**Edit**、**Stop** 或 **Remove**（级联移除整棵子树）；在对话中也可随时直接介入子 Session 发消息。所有手动操作与人工介入都会自动同步给直接父 Session（人工插话先发被动状态，待子 Session 本轮结束后合并回复一次性唤醒父 Session）。
 - Agent 派生会话后也可以用 `update_session_meta` 把自己或子 Session 的标题改成卡片上一眼能看全的极简长度（运行中改名不打断任务），并用 `delete_session` 主动清理树内已完成或淘汰的后代 Session；你在顶栏 **Edit** 或 Map 节点的 **Edit** / **Remove** 里同样可以随时操作。
 - 对话里的派生与汇报以无框单行折叠时间线展示（`Spawned` / `From` + `Open ↗`），点开可查看完整消息内容。
