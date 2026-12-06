@@ -16,14 +16,17 @@ const MAX_LINE_CHARS: usize = 2000;
 const MAX_FILE_BYTES: u64 = 20 * 1024 * 1024;
 /// Raw image file size accepted from disk before downscaling.
 const MAX_RAW_IMAGE_BYTES: u64 = 30 * 1024 * 1024;
-/// Target encoded size per image sent to models / stored in history (matches composer-attach.js).
+/// Images already under both `MAX_IMAGE_SIDE` and this byte limit pass through untouched.
+const PASSTHROUGH_IMAGE_BYTES: usize = 1024 * 1024;
+/// PNGs above this threshold without alpha are compressed as JPEG q85 after resizing.
+const PNG_KEEP_BYTES: usize = 512 * 1024;
+/// Target encoded size per image sent to models / stored in history.
 const MAX_ENCODED_IMAGE_BYTES: usize = 3_500_000;
 /// Hard ceiling per encoded image after fallback compression.
 const MAX_HARD_IMAGE_BYTES: usize = 5 * 1024 * 1024;
 const MAX_TOTAL_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
-/// Longest-edge pixel cap: 2000px for a single image (matches composer), 1568px for multi-image batches.
-const MAX_SIDE_SINGLE: u32 = 2000;
-const MAX_SIDE_MULTI: u32 = 1568;
+/// Longest-edge pixel cap aligned with multimodal vision sweet spot (1568px).
+const MAX_IMAGE_SIDE: u32 = 1568;
 pub const MAX_IMAGES_PER_CALL: usize = 8;
 
 /// What the model has seen of each file in this process.
@@ -199,7 +202,12 @@ fn encode_resized(
 ) -> Result<(&'static str, Vec<u8>), String> {
     if !prefer_jpeg {
         let png = encode_png(img)?;
-        if png.len() <= MAX_ENCODED_IMAGE_BYTES {
+        let png_limit = if img.color().has_alpha() {
+            MAX_ENCODED_IMAGE_BYTES
+        } else {
+            PNG_KEEP_BYTES
+        };
+        if png.len() <= png_limit {
             return Ok(("image/png", png));
         }
     }
@@ -240,7 +248,7 @@ fn load_image_file(
     })?;
     let orig_dims = image_dimensions(orig_media, &raw_bytes);
     let needs_resize = orig_dims.is_some_and(|(w, h)| w > max_side || h > max_side)
-        || raw_bytes.len() > MAX_ENCODED_IMAGE_BYTES;
+        || raw_bytes.len() > PASSTHROUGH_IMAGE_BYTES;
 
     let (media_type, bytes, final_dims, resized_from) = if !needs_resize {
         (orig_media, raw_bytes, orig_dims, None)
@@ -324,7 +332,7 @@ pub fn read_or_image(
                 path.display()
             ));
         }
-        return match load_image_file(path, display_label, MAX_SIDE_SINGLE) {
+        return match load_image_file(path, display_label, MAX_IMAGE_SIDE) {
             Ok((summary, image, _)) => ToolOutput::with_images(summary, vec![image]),
             Err(error) => ToolOutput::error(error),
         };
@@ -346,11 +354,6 @@ pub fn view_images(cwd: &Path, requested: &[String], allow_images: bool) -> Tool
             requested.len()
         ));
     }
-    let max_side = if requested.len() > 1 {
-        MAX_SIDE_MULTI
-    } else {
-        MAX_SIDE_SINGLE
-    };
     let mut lines = Vec::new();
     let mut images = Vec::new();
     let mut total_bytes = 0u64;
@@ -364,7 +367,7 @@ pub fn view_images(cwd: &Path, requested: &[String], allow_images: bool) -> Tool
         } else {
             cwd.join(trimmed)
         };
-        match load_image_file(&resolved, trimmed, max_side) {
+        match load_image_file(&resolved, trimmed, MAX_IMAGE_SIDE) {
             Ok((summary, image, size)) => {
                 if total_bytes + size as u64 > MAX_TOTAL_IMAGE_BYTES {
                     lines.push(format!(

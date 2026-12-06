@@ -705,9 +705,67 @@ fn tool_result_images_serialize_across_all_four_protocols() {
         "data:image/png;base64,BBBB"
     );
 
-    // 5. Text-only model (images: false) strips tool images cleanly without failing.
+    // 5. Text-only model (images: false) strips both user and tool images cleanly without failing.
     let ant_no_img = build_request(&make_provider(Protocol::Anthropic, false), None, &ctx);
     assert!(ant_no_img.body["messages"][2]["content"][0]["content"].is_string());
     let gem_no_img = build_request(&make_provider(Protocol::Gemini, false), None, &ctx);
     assert_eq!(gem_no_img.body["contents"].as_array().unwrap().len(), 3);
+
+    // 6. Sliding wire budget caps historical tool images at the 12 most recent, replacing
+    //    older ones with a short text placeholder so multi-turn sessions never hit 413.
+    let mut long_history = Vec::new();
+    for turn in 0..15u64 {
+        long_history.push(Entry::User {
+            text: format!("turn {turn}"),
+            kind: UserKind::Input,
+            batch: turn * 2,
+            images: Vec::new(),
+            sender: None,
+        });
+        long_history.push(Entry::Assistant(Assistant {
+            protocol: Protocol::Anthropic,
+            model: "m1".into(),
+            blocks: vec![Block::tool_call(
+                ToolCall {
+                    id: format!("c{turn}"),
+                    name: "view_image".into(),
+                    arguments: format!(r#"{{"path":"img{turn}.png"}}"#),
+                },
+                None,
+            )],
+            stop: StopReason::ToolUse,
+            interrupted: false,
+            metrics: None,
+        }));
+        long_history.push(Entry::ToolResult {
+            call_id: format!("c{turn}"),
+            name: "view_image".into(),
+            output: format!("Image: img{turn}.png (image/png, 100×100, 2 KB)"),
+            is_error: false,
+            batch: turn * 2 + 1,
+            images: vec![Image {
+                media_type: "image/png".into(),
+                data: format!("IMG{turn:02}"),
+                label: Some(format!("img{turn}.png")),
+            }],
+        });
+    }
+    let long_ctx = RequestContext {
+        system: "",
+        tools: &[],
+        history: &long_history,
+        session_id: "s-long",
+        max_output_tokens: 512,
+    };
+    let capped = build_request(&make_provider(Protocol::Anthropic, true), None, &long_ctx);
+    let body_str = capped.body.to_string();
+    assert!(
+        !body_str.contains("IMG00") && !body_str.contains("IMG02"),
+        "oldest 3 images omitted"
+    );
+    assert!(
+        body_str.contains("IMG03") && body_str.contains("IMG14"),
+        "newest 12 images kept"
+    );
+    assert!(body_str.contains("earlier image omitted from request context"));
 }

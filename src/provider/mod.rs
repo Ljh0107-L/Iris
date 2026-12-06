@@ -212,16 +212,130 @@ fn portable_id(id: &str) -> String {
         .collect()
 }
 
+/// Maximum number of historical tool-result images sent on the wire in one request.
+const MAX_WIRE_TOOL_IMAGES: usize = 12;
+/// Maximum total base64 bytes of historical tool-result images sent on the wire (~9 MB raw).
+const MAX_WIRE_TOOL_IMAGE_BYTES: usize = 12 * 1024 * 1024;
+
+/// Caps historical tool-result images sent on the wire so multi-turn image sessions
+/// never hit HTTP payload limits (413) before compaction, and strips all images
+/// cleanly when switching to a text-only model (`images = false`).
+fn prepare_wire_history<'a>(
+    history: &'a [Entry],
+    allow_images: bool,
+) -> std::borrow::Cow<'a, [Entry]> {
+    let mut tool_img_count = 0usize;
+    let mut tool_img_bytes = 0usize;
+    let mut any_user_img = false;
+    for entry in history {
+        match entry {
+            Entry::ToolResult { images, .. } => {
+                tool_img_count += images.len();
+                tool_img_bytes += images.iter().map(|i| i.data.len()).sum::<usize>();
+            }
+            Entry::User { images, .. } if !images.is_empty() => any_user_img = true,
+            _ => {}
+        }
+    }
+    if (allow_images
+        && tool_img_count <= MAX_WIRE_TOOL_IMAGES
+        && tool_img_bytes <= MAX_WIRE_TOOL_IMAGE_BYTES)
+        || (!allow_images && tool_img_count == 0 && !any_user_img)
+    {
+        return std::borrow::Cow::Borrowed(history);
+    }
+
+    let mut trimmed = history.to_vec();
+    if !allow_images {
+        for entry in &mut trimmed {
+            match entry {
+                Entry::ToolResult { output, images, .. } if !images.is_empty() => {
+                    images.clear();
+                    if output.is_empty() {
+                        output.push_str("[image omitted: current model does not support images]");
+                    }
+                }
+                Entry::User { text, images, .. } if !images.is_empty() => {
+                    let count = images.len();
+                    images.clear();
+                    let note = if count == 1 {
+                        "[1 image omitted: current model does not support images]".to_string()
+                    } else {
+                        format!("[{count} images omitted: current model does not support images]")
+                    };
+                    if text.is_empty() {
+                        *text = note;
+                    } else {
+                        text.push_str("\n\n");
+                        text.push_str(&note);
+                    }
+                }
+                _ => {}
+            }
+        }
+        return std::borrow::Cow::Owned(trimmed);
+    }
+
+    // Retain the most recent tool-result images within both count and byte budgets;
+    // older tool results keep their text summary plus a concise re-read hint.
+    let mut kept_count = 0usize;
+    let mut kept_bytes = 0usize;
+    for entry in trimmed.iter_mut().rev() {
+        let Entry::ToolResult { output, images, .. } = entry else {
+            continue;
+        };
+        if images.is_empty() {
+            continue;
+        }
+        let mut keep_flags = vec![false; images.len()];
+        for (i, image) in images.iter().enumerate().rev() {
+            let len = image.data.len();
+            if kept_count < MAX_WIRE_TOOL_IMAGES
+                && (kept_bytes + len <= MAX_WIRE_TOOL_IMAGE_BYTES || kept_count == 0)
+            {
+                keep_flags[i] = true;
+                kept_count += 1;
+                kept_bytes += len;
+            }
+        }
+        let dropped = keep_flags.iter().filter(|&&k| !k).count();
+        if dropped > 0 {
+            let mut idx = 0;
+            images.retain(|_| {
+                let keep = keep_flags[idx];
+                idx += 1;
+                keep
+            });
+            if !output.is_empty() {
+                output.push('\n');
+            }
+            output.push_str(&format!(
+                "[{dropped} earlier image{} omitted from request context; call view_image to inspect again]",
+                if dropped == 1 { "" } else { "s" }
+            ));
+        }
+    }
+    std::borrow::Cow::Owned(trimmed)
+}
+
 pub fn build_request(
     provider: &Provider,
     api_key: Option<&str>,
     context: &RequestContext<'_>,
 ) -> HttpRequest {
+    let wire_history = prepare_wire_history(context.history, provider.supports_images());
+    let wire_context = RequestContext {
+        system: context.system,
+        tools: context.tools,
+        history: &wire_history,
+        session_id: context.session_id,
+        max_output_tokens: context.max_output_tokens,
+    };
     let mut request = match provider.protocol {
-        Protocol::Anthropic => anthropic::request(provider, api_key, context),
-        Protocol::OpenaiResponses => responses::request(provider, api_key, context),
-        Protocol::OpenaiChat => chat::request(provider, api_key, context),
-        Protocol::Gemini => gemini::request(provider, api_key, context),
+        Protocol::Anthropic => anthropic::request(provider, api_key, &wire_context),
+        Protocol::OpenaiResponses => responses::request(provider, api_key, &wire_context),
+        Protocol::OpenaiChat => chat::request(provider, api_key, &wire_context),
+        Protocol::Gemini => gemini::request(provider, api_key, &wire_context),
     };
     merge_extra(&mut request.body, &provider.extra_body);
     request
