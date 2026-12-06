@@ -13,6 +13,7 @@ use tokio::process::{ChildStdin, Command};
 use tokio::sync::oneshot;
 
 use crate::config::McpServer;
+use crate::message::Image;
 use crate::provider::ToolSpec;
 use crate::transport::SseDecoder;
 
@@ -397,9 +398,17 @@ impl Servers {
         .await
     }
 
-    /// Calls the tool the model knows as `name`. `Ok` carries the text and
-    /// whether the server marked it as an error.
-    pub async fn call(&self, name: &str, arguments: Value) -> Result<(String, bool), String> {
+    /// Calls the tool the model knows as `name`. `Ok` carries the text,
+    /// any returned images, and whether the server marked it as an error.
+    pub async fn call(
+        &self,
+        name: &str,
+        arguments: Value,
+    ) -> Result<(String, Vec<Image>, bool), String> {
+        const IMAGE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+        const MAX_IMAGE_CHARS: usize = 7_000_000;
+        const MAX_MCP_IMAGES: usize = 8;
+
         let server = self
             .configs
             .keys()
@@ -420,20 +429,43 @@ impl Servers {
         )
         .await
         .map_err(|_| "the tool took too long".to_string())??;
-        let mut text: Vec<String> = result["content"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|part| match part["type"].as_str() {
-                Some("text") => part["text"].as_str().unwrap_or_default().to_string(),
-                Some(other) => format!("[{other} content that Iris does not show]"),
-                None => part.to_string(),
-            })
-            .collect();
+        let mut text: Vec<String> = Vec::new();
+        let mut images: Vec<Image> = Vec::new();
+        for part in result["content"].as_array().into_iter().flatten() {
+            match part["type"].as_str() {
+                Some("text") => text.push(part["text"].as_str().unwrap_or_default().to_string()),
+                Some("image") => {
+                    let mime = part["mimeType"].as_str().unwrap_or_default();
+                    let data = part["data"].as_str().unwrap_or_default();
+                    if IMAGE_TYPES.contains(&mime)
+                        && !data.is_empty()
+                        && data.len() <= MAX_IMAGE_CHARS
+                        && images.len() < MAX_MCP_IMAGES
+                    {
+                        images.push(Image {
+                            media_type: mime.to_string(),
+                            data: data.to_string(),
+                            label: Some(format!("{tool} image {}", images.len() + 1)),
+                        });
+                    } else {
+                        text.push(format!("[image content ({mime}) omitted]"));
+                    }
+                }
+                Some(other) => text.push(format!("[{other} content that Iris does not show]")),
+                None => text.push(part.to_string()),
+            }
+        }
         if text.is_empty() && !result["structuredContent"].is_null() {
             text.push(result["structuredContent"].to_string());
         }
-        Ok((text.join("\n"), result["isError"] == true))
+        if text.is_empty() && !images.is_empty() {
+            text.push(format!(
+                "Returned {} image{}",
+                images.len(),
+                if images.len() == 1 { "" } else { "s" }
+            ));
+        }
+        Ok((text.join("\n"), images, result["isError"] == true))
     }
 
     /// Ends every server this conversation started.

@@ -956,6 +956,7 @@ impl Agent {
                 output: output.output,
                 is_error: output.is_error,
                 batch,
+                images: output.images,
             })?;
         }
         Ok(count)

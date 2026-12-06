@@ -55,29 +55,55 @@ pub fn request(
 }
 
 fn messages(provider: &Provider, context: &RequestContext<'_>) -> Vec<Value> {
+    let allow_images = provider.supports_images();
     let mut out = vec![json!({"role": "system", "content": context.system})];
     for group in groups(context.history) {
+        let mut tool_images = Vec::new();
         // Tool messages must directly follow the calls they answer.
         for entry in group {
             match entry {
                 Entry::ToolResult {
-                    call_id, output, ..
-                } => out.push(json!({
-                    "role": "tool",
-                    "tool_call_id": portable_id(call_id),
-                    "content": output,
-                })),
+                    call_id,
+                    name,
+                    output,
+                    images,
+                    ..
+                } => {
+                    out.push(json!({
+                        "role": "tool",
+                        "tool_call_id": portable_id(call_id),
+                        "content": output,
+                    }));
+                    if allow_images {
+                        for image in images {
+                            if let Some(label) = &image.label {
+                                tool_images.push(
+                                    json!({"type": "text", "text": format!("[Image from {name}: {label}]")}),
+                                );
+                            }
+                            tool_images.push(
+                                json!({"type": "image_url", "image_url": {"url": data_url(image)}}),
+                            );
+                        }
+                    }
+                }
                 Entry::Assistant(reply) => out.extend(assistant_message(provider, reply)),
                 Entry::User { .. } => {}
             }
         }
+        let mut attached_tool_images = false;
         for entry in group {
             if let Entry::User { text, images, .. } = entry {
-                if images.is_empty() {
+                if images.is_empty() && (attached_tool_images || tool_images.is_empty()) {
                     out.push(json!({"role": "user", "content": text}));
                     continue;
                 }
-                let mut content = Vec::new();
+                let mut content = if !attached_tool_images && !tool_images.is_empty() {
+                    attached_tool_images = true;
+                    std::mem::take(&mut tool_images)
+                } else {
+                    Vec::new()
+                };
                 if !text.is_empty() {
                     content.push(json!({"type": "text", "text": text}));
                 }
@@ -86,6 +112,9 @@ fn messages(provider: &Provider, context: &RequestContext<'_>) -> Vec<Value> {
                 ));
                 out.push(json!({"role": "user", "content": content}));
             }
+        }
+        if !tool_images.is_empty() {
+            out.push(json!({"role": "user", "content": tool_images}));
         }
     }
     out

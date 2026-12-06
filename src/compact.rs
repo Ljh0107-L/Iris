@@ -15,7 +15,7 @@ pub fn estimate_tokens(history: &[Entry]) -> u64 {
         .map(|entry| match entry {
             // A picture costs on the order of 1600 tokens.
             Entry::User { text, images, .. } => text.len() + images.len() * 6400,
-            Entry::ToolResult { output, .. } => output.len(),
+            Entry::ToolResult { output, images, .. } => output.len() + images.len() * 6400,
             Entry::Assistant(reply) => reply
                 .blocks
                 .iter()
@@ -68,7 +68,12 @@ pub fn transcript(history: &[Entry], max_chars: usize) -> String {
                     out.push_str(&format!("CALL {}: {}\n\n", call.name, call.arguments));
                 }
             }
-            Entry::ToolResult { name, output, .. } => {
+            Entry::ToolResult {
+                name,
+                output,
+                images,
+                ..
+            } => {
                 let cap = if result_ordinal + RECENT_FULL_RESULTS >= total_results {
                     RECENT_RESULT_CHARS
                 } else {
@@ -77,7 +82,14 @@ pub fn transcript(history: &[Entry], max_chars: usize) -> String {
                 result_ordinal += 1;
                 let short = util::truncate_middle(output, cap);
                 let output = short.as_deref().unwrap_or(output);
-                out.push_str(&format!("RESULT {name}: {output}\n\n"));
+                if images.is_empty() {
+                    out.push_str(&format!("RESULT {name}: {output}\n\n"));
+                } else {
+                    out.push_str(&format!(
+                        "RESULT {name} [{} image(s)]: {output}\n\n",
+                        images.len()
+                    ));
+                }
             }
         }
     }
@@ -166,6 +178,7 @@ mod tests {
             output: output.into(),
             is_error: false,
             batch: 1,
+            images: Vec::new(),
         }
     }
 

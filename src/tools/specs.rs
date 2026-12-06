@@ -58,11 +58,11 @@ fn standard() -> Vec<ToolSpec> {
     vec![
         spec(
             "read_file",
-            "Read a text file. Lines are returned with their numbers.",
+            "Read a text file or an image (PNG, JPEG, GIF, WebP). Text lines are returned with their numbers; images are returned visually.",
             json!({
                 "path": {"type": "string", "description": "Absolute, or relative to the working directory."},
-                "offset": {"type": "integer", "description": "First line, counting from 1."},
-                "limit": {"type": "integer", "description": "How many lines. Default 2000."},
+                "offset": {"type": "integer", "description": "First line, counting from 1 (text files only)."},
+                "limit": {"type": "integer", "description": "How many lines. Default 2000 (text files only)."},
             }),
             &["path"],
         ),
@@ -237,6 +237,15 @@ fn common() -> Vec<ToolSpec> {
                 "max_results": {"type": "integer", "description": "Maximum files returned. Default 500, at most 2000."},
             }),
             &["pattern"],
+        ),
+        spec(
+            "view_image",
+            "View one or more local image files (PNG, JPEG, GIF, WebP) visually. Pass `path` for one image or `paths` to inspect multiple images together (at most 8 per call). Use this to inspect screenshots, plots, diagrams, or rendered captures on disk.",
+            json!({
+                "path": {"type": "string", "description": "Path to a single image file, absolute or relative to the working directory."},
+                "paths": {"type": "array", "items": {"type": "string"}, "description": "Multiple image paths to view together (at most 8)."},
+            }),
+            &[],
         ),
         spec(
             "web_search",

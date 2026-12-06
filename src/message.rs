@@ -46,11 +46,14 @@ pub enum UserKind {
     Task,
 }
 
-/// A picture attached to a message, base64 encoded.
+/// A picture attached to a message or returned by a tool, base64 encoded.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Image {
     pub media_type: String,
     pub data: String,
+    /// Optional filename or path label (set by file-reading tools for UI & multi-image clarity).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
 }
 
 /// A message on its way into the conversation.
@@ -251,6 +254,8 @@ pub enum Entry {
         output: String,
         is_error: bool,
         batch: u64,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<Image>,
     },
 }
 

@@ -34,7 +34,7 @@ pub fn request(
         .collect();
     let model = provider.model.trim_start_matches("models/");
     let mut body = json!({
-        "contents": contents(context.history),
+        "contents": contents(context.history, provider.supports_images()),
         "generationConfig": {"maxOutputTokens": context.max_output_tokens},
     });
     if !context.system.is_empty() {
@@ -67,7 +67,7 @@ pub fn request(
     }
 }
 
-fn contents(history: &[Entry]) -> Vec<Value> {
+fn contents(history: &[Entry], allow_images: bool) -> Vec<Value> {
     // Ids the server itself issued; only those are echoed back.
     let native_ids: HashSet<&str> = history
         .iter()
@@ -89,6 +89,7 @@ fn contents(history: &[Entry]) -> Vec<Value> {
             continue;
         }
         let mut responses = Vec::new();
+        let mut tool_images = Vec::new();
         let mut user = Vec::new();
         for entry in group {
             match entry {
@@ -97,6 +98,7 @@ fn contents(history: &[Entry]) -> Vec<Value> {
                     name,
                     output,
                     is_error,
+                    images,
                     ..
                 } => {
                     let key = if *is_error { "error" } else { "output" };
@@ -105,6 +107,15 @@ fn contents(history: &[Entry]) -> Vec<Value> {
                         response["id"] = json!(call_id);
                     }
                     responses.push(json!({"functionResponse": response}));
+                    if allow_images {
+                        for image in images {
+                            if let Some(label) = &image.label {
+                                tool_images
+                                    .push(json!({"text": format!("[Image from {name}: {label}]")}));
+                            }
+                            tool_images.push(json!({"inlineData": {"mimeType": image.media_type, "data": image.data}}));
+                        }
+                    }
                 }
                 Entry::User { text, images, .. } => {
                     user.extend(images.iter().map(|image| {
@@ -118,12 +129,13 @@ fn contents(history: &[Entry]) -> Vec<Value> {
             }
         }
         // Keep function responses in their own turn: Gemini rejects a trailing
-        // user turn that mixes functionResponse parts with plain text.
+        // user turn that mixes functionResponse parts with plain text or inlineData.
         if !responses.is_empty() {
             out.push(json!({"role": "user", "parts": responses}));
         }
-        if !user.is_empty() {
-            out.push(json!({"role": "user", "parts": user}));
+        if !tool_images.is_empty() || !user.is_empty() {
+            tool_images.extend(user);
+            out.push(json!({"role": "user", "parts": tool_images}));
         }
     }
     out

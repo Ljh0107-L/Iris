@@ -152,6 +152,7 @@ fn gemini_separates_function_responses_from_user_text_and_handles_edge_cases() {
             output: "ok".into(),
             is_error: false,
             batch: 2,
+            images: Vec::new(),
         },
         Entry::User {
             text: "[Iris: task done]".into(),
@@ -572,4 +573,141 @@ fn a_cut_reply_never_keeps_empty_or_blank_text() {
             "{written:?}"
         );
     }
+}
+
+#[test]
+fn tool_result_images_serialize_across_all_four_protocols() {
+    use crate::config::Model;
+    use crate::message::{Assistant, UserKind};
+
+    let make_provider = |protocol: Protocol, images_ok: bool| Provider {
+        protocol,
+        base_url: "https://example.invalid".into(),
+        exact_url: false,
+        model: "m1".into(),
+        models: vec![Model {
+            id: "m1".into(),
+            images: images_ok,
+            ..Default::default()
+        }],
+        api_key_env: None,
+        api_key: None,
+        max_output_tokens: 1024,
+        context_window: 100_000,
+        headers: Default::default(),
+        extra_body: Default::default(),
+        toolset: None,
+    };
+
+    let history = vec![
+        Entry::User {
+            text: "inspect plots".into(),
+            kind: UserKind::Input,
+            batch: 0,
+            images: Vec::new(),
+            sender: None,
+        },
+        Entry::Assistant(Assistant {
+            protocol: Protocol::Anthropic,
+            model: "m1".into(),
+            blocks: vec![Block::tool_call(
+                ToolCall {
+                    id: "c1".into(),
+                    name: "view_image".into(),
+                    arguments: r#"{"paths":["a.png","b.png"]}"#.into(),
+                },
+                None,
+            )],
+            stop: StopReason::ToolUse,
+            interrupted: false,
+            metrics: None,
+        }),
+        Entry::ToolResult {
+            call_id: "c1".into(),
+            name: "view_image".into(),
+            output: "Image: a.png (image/png, 4×4, 67 B)\nImage: b.png (image/png, 4×4, 67 B)"
+                .into(),
+            is_error: false,
+            batch: 1,
+            images: vec![
+                Image {
+                    media_type: "image/png".into(),
+                    data: "AAAA".into(),
+                    label: Some("a.png".into()),
+                },
+                Image {
+                    media_type: "image/png".into(),
+                    data: "BBBB".into(),
+                    label: Some("b.png".into()),
+                },
+            ],
+        },
+    ];
+    let ctx = RequestContext {
+        system: "",
+        tools: &[],
+        history: &history,
+        session_id: "s1",
+        max_output_tokens: 512,
+    };
+
+    // 1. Anthropic Messages: tool_result.content array with text + image blocks.
+    let ant = build_request(&make_provider(Protocol::Anthropic, true), None, &ctx);
+    let ant_content = ant.body["messages"][2]["content"][0]["content"]
+        .as_array()
+        .expect("anthropic multimodal tool_result content");
+    assert_eq!(ant_content.len(), 3);
+    assert_eq!(ant_content[0]["type"], "text");
+    assert_eq!(ant_content[1]["source"]["data"], "AAAA");
+    assert_eq!(ant_content[2]["source"]["data"], "BBBB");
+
+    // 2. OpenAI Responses: function_call_output.output array with input_text + input_image.
+    let resp = build_request(&make_provider(Protocol::OpenaiResponses, true), None, &ctx);
+    let resp_out = resp.body["input"][2]["output"]
+        .as_array()
+        .expect("responses multimodal function_call_output");
+    assert_eq!(resp_out.len(), 3);
+    assert_eq!(resp_out[0]["type"], "input_text");
+    assert_eq!(resp_out[1]["type"], "input_image");
+    assert_eq!(resp_out[1]["image_url"], "data:image/png;base64,AAAA");
+    assert_eq!(resp_out[2]["image_url"], "data:image/png;base64,BBBB");
+
+    // 3. Gemini: functionResponse turn + trailing user turn with labeled inlineData.
+    let gem = build_request(&make_provider(Protocol::Gemini, true), None, &ctx);
+    let gem_contents = gem.body["contents"].as_array().unwrap();
+    assert_eq!(gem_contents.len(), 4);
+    assert!(
+        gem_contents[2]["parts"][0]
+            .get("functionResponse")
+            .is_some()
+    );
+    let gem_img_parts = gem_contents[3]["parts"].as_array().unwrap();
+    assert_eq!(gem_img_parts.len(), 4);
+    assert_eq!(gem_img_parts[0]["text"], "[Image from view_image: a.png]");
+    assert_eq!(gem_img_parts[1]["inlineData"]["data"], "AAAA");
+    assert_eq!(gem_img_parts[2]["text"], "[Image from view_image: b.png]");
+    assert_eq!(gem_img_parts[3]["inlineData"]["data"], "BBBB");
+
+    // 4. OpenAI Chat Completions: plain role:tool + trailing role:user with image_url parts.
+    let chat = build_request(&make_provider(Protocol::OpenaiChat, true), None, &ctx);
+    let chat_msgs = chat.body["messages"].as_array().unwrap();
+    assert_eq!(chat_msgs[3]["role"], "tool");
+    assert!(chat_msgs[3]["content"].is_string());
+    assert_eq!(chat_msgs[4]["role"], "user");
+    let chat_parts = chat_msgs[4]["content"].as_array().unwrap();
+    assert_eq!(chat_parts.len(), 4);
+    assert_eq!(
+        chat_parts[1]["image_url"]["url"],
+        "data:image/png;base64,AAAA"
+    );
+    assert_eq!(
+        chat_parts[3]["image_url"]["url"],
+        "data:image/png;base64,BBBB"
+    );
+
+    // 5. Text-only model (images: false) strips tool images cleanly without failing.
+    let ant_no_img = build_request(&make_provider(Protocol::Anthropic, false), None, &ctx);
+    assert!(ant_no_img.body["messages"][2]["content"][0]["content"].is_string());
+    let gem_no_img = build_request(&make_provider(Protocol::Gemini, false), None, &ctx);
+    assert_eq!(gem_no_img.body["contents"].as_array().unwrap().len(), 3);
 }

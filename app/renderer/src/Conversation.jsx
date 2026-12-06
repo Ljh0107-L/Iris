@@ -5,7 +5,7 @@ import { changesOf, commandNews, committedBlocks, estimateTokens, failureTitle, 
 import { sessionStateOf } from './session-tree.js';
 import { api, compactSession, editMessage, lastActivityAt, notify, onFollowRequest, openChanges, openSession, openSettings, stopSession, useStore } from './store.js';
 import { VirtualHistory } from './VirtualHistory.jsx';
-import { ImagePreview } from './ImagePreview.jsx';
+import { ImagePreview, ImageStrip } from './ImagePreview.jsx';
 import { changeStats, hunkLines, liveCallStats } from './diffs.js';
 import { Composer } from './Composer.jsx';
 import { AskCard } from './Asks.jsx';
@@ -107,10 +107,29 @@ function Elapsed({ since }) {
   const ms = Date.now() - since;
   return ms >= 1000 ? <span className="step-duration">{seconds(ms)}</span> : null;
 }
+const isImagePath = path => /\.(?:png|jpe?g|gif|webp)$/i.test(String(path ?? ''));
+const viewImagePaths = args => {
+  const list = [];
+  if (typeof args?.path === 'string' && args.path.trim()) list.push(args.path.trim());
+  if (Array.isArray(args?.paths)) for (const p of args.paths) if (typeof p === 'string' && p.trim()) list.push(p.trim());
+  return list;
+};
+const callImages = (call, tool) => {
+  const imgs = tool?.result?.images;
+  if (!imgs?.length) return [];
+  const argPaths = call.name === 'view_image' ? viewImagePaths(call.arguments)
+    : call.name === 'read' && call.arguments?.path ? [call.arguments.path] : [];
+  return imgs.map((img, i) => {
+    const label = img.label || argPaths[i] || `Image ${i + 1}`;
+    const path = (call.name === 'view_image' || call.name === 'read') ? (img.label || argPaths[i] || null) : null;
+    return { src: `data:${img.mimeType};base64,${img.data}`, alt: baseOf(label) || label, label, path };
+  });
+};
+
 // A step under way has no moving mark of its own: its words shimmer, and the turn's one mark is on the line under it.
 // How a step reads in a row: an icon, a short sentence, and (for files) the folder in grey.
 // A step while it runs, as the line under the turn says it: what is being done now ("Editing notes.md").
-const NOW = { read: 'Reading', write: 'Writing', edit: 'Editing', web_search: 'Searching the web for', web_fetch: 'Fetching' };
+const NOW = { read: 'Reading', view_image: 'Viewing', write: 'Writing', edit: 'Editing', web_search: 'Searching the web for', web_fetch: 'Fetching' };
 export function runningLabel(call) {
   if (call.summary && !Object.keys(call.arguments ?? {}).length) {
     const key = { exec_command: 'command', bash: 'command', web_fetch: 'url', web_search: 'query', skill: 'name', spawn_session: 'title', spawn_agent: 'description', cron_create: 'name' }[call.name] ?? 'path';
@@ -125,6 +144,7 @@ export function runningLabel(call) {
   const d = describeCall({ ...call, name });
   // A command that says what it does is read as that; a bare one is said to be running.
   if (name === 'bash') return d.raw ? `Running ${d.subject}` : d.subject;
+  if (name === 'read' && isImagePath(call.arguments?.path ?? call.arguments?.file_path)) return ['Viewing', d.subject].filter(Boolean).join(' ');
   if (NOW[name]) return [NOW[name], d.subject].filter(Boolean).join(' ');
   return d.verb ? [d.verb, d.subject].filter(Boolean).join(' ') : `Running ${d.subject}`;
 }
@@ -140,7 +160,13 @@ export function describeCall(call) {
   switch (call.name) {
     case 'bash': return a.description?.trim() ? { subject: a.description.trim(), title: a.command }
       : a.command ? { subject: shortCommand(a.command), title: a.command, raw: true } : { subject: 'a command', raw: true };
-    case 'read': return { verb: 'Read', subject: baseOf(path), title: path };
+    case 'read': return { verb: isImagePath(path) ? 'Viewed' : 'Read', subject: baseOf(path), title: path };
+    case 'view_image': {
+      const paths = viewImagePaths(a);
+      if (paths.length > 1) return { verb: 'Viewed', subject: `${paths.length} images`, detail: paths.map(baseOf).join(', '), title: paths.join('\n') };
+      if (paths.length === 1) return { verb: 'Viewed', subject: baseOf(paths[0]), title: paths[0] };
+      return { verb: 'Viewed', subject: 'images' };
+    }
     case 'write': return { verb: 'Wrote', subject: baseOf(path), title: path };
     case 'edit': return { verb: 'Edited', subject: baseOf(path), title: path };
     case 'apply_patch': return { verb: 'Patched', subject: [...String(a.input ?? a.patch ?? '').matchAll(/^\*\*\* (?:Add|Update|Delete) File: (.+)$/gm)].map(m => baseOf(m[1])).join(', ') || 'files' };
@@ -215,8 +241,10 @@ function ToolCall({ call, tool, bare = false }) {
   const failed = ['error', 'cancelled'].includes(status);
   const output = textOf(tool?.result);
   const shownOutput = outputText(output);
+  const images = useMemo(() => callImages(call, tool), [call, tool]);
   const a = call.arguments ?? {};
-  const filePath = ['read', 'edit', 'write'].includes(call.name) && !failed ? a.path : null;
+  const singleViewPath = call.name === 'view_image' && viewImagePaths(a).length === 1 ? viewImagePaths(a)[0] : null;
+  const filePath = !failed ? (['read', 'edit', 'write'].includes(call.name) ? a.path : singleViewPath) : null;
   const hunks = call.writing ? [] : call.name === 'edit' ? editHunks(a) : call.name === 'write' && typeof a.content === 'string' ? [{ oldText: null, newText: a.content }] : [];
   const stats = status !== 'error' ? (hunks.length ? changeStats({ hunks }) : liveCallStats(call)) : null;
   const openTarget = path => onOpenFile ? onOpenFile(path) : window.dispatchEvent(new CustomEvent('iris:open-file', { detail: path }));
@@ -258,13 +286,15 @@ function ToolCall({ call, tool, bare = false }) {
             : call.name?.startsWith('mcp__') || call.name === 'skill'
             ? <div className="cc-structured-detail">
                 {Object.keys(a).length > 0 && <pre className="tool-command">{JSON.stringify(a, null, 2)}</pre>}
+                {images.length > 0 && <ImageStrip images={images} maxVisible={8} onOpenFile={sessionId ? openTarget : null} />}
                 {output && <pre className={`tool-output boxed ${status === 'error' ? 'error' : ''}`}>{shownOutput}</pre>}
-                {!output && status === 'running' && <div className="tool-running">Running…</div>}
+                {!output && !images.length && status === 'running' && <div className="tool-running">Running…</div>}
               </div>
             : <>
                 {hunks.length > 0 && <EditDiff hunks={hunks} />}
+                {images.length > 0 && <ImageStrip images={images} maxVisible={8} onOpenFile={sessionId ? openTarget : null} />}
                 {output && call.name !== 'write' && (call.name !== 'edit' || status === 'error') && <pre className={`tool-output boxed ${status === 'error' ? 'error' : ''}`}>{shownOutput}</pre>}
-                {!output && status === 'running' && <div className="tool-running">Running…</div>}
+                {!output && !images.length && status === 'running' && <div className="tool-running">Running…</div>}
               </>}
           {filePath && <button className="step-open" onClick={() => openTarget(filePath)} onContextMenu={e => onFileContextMenu?.(e, filePath)}>Open {baseOf(filePath)}</button>}
         </div>
@@ -278,6 +308,9 @@ function ToolGroup({ calls, tools, live, behind = false }) {
   const background = behind && calls.some(c => tools[c.id]?.status === 'running');
   const failed = calls.filter(c => tools[c.id]?.status === 'error').length;
   const [open, setOpen] = useDisclosure(calls.map(c => `group:tool:${c.id}`));
+  const { onOpenFile, sessionId } = useContext(DisclosureContext);
+  const groupImages = useMemo(() => calls.flatMap(c => callImages(c, tools[c.id])), [calls, tools]);
+  const openTarget = path => onOpenFile ? onOpenFile(path) : window.dispatchEvent(new CustomEvent('iris:open-file', { detail: path }));
   return (
     <div className="tool-group">
       <button className="tool-group-head" onClick={() => setOpen(o => !o)}>
@@ -285,6 +318,7 @@ function ToolGroup({ calls, tools, live, behind = false }) {
         {failed > 0 && <span className="tool-failed">{failed} failed</span>}
         <Icon name={open ? 'caretDown' : 'caretRight'} size={14} />
       </button>
+      {!open && groupImages.length > 0 && <ImageStrip images={groupImages} onOpenFile={sessionId ? openTarget : null} />}
       {open && <div className="tool-group-body">{calls.map(call => <ToolCall key={call.id} call={call} tool={tools[call.id]} />)}</div>}
     </div>
   );
@@ -367,8 +401,10 @@ const WorkGroup = memo(function WorkGroup({ items, tools, live, behind = false }
   }, { added: 0, removed: 0 }), [calls, tools]);
   const only = calls.length === 1 ? describeCall(calls[0]) : null;
   const onlyCall = calls.length === 1 ? calls[0] : null;
-  const onlyFile = onlyCall && ['read', 'edit', 'write'].includes(onlyCall.name) && tools[onlyCall.id]?.status !== 'error'
-    ? onlyCall.arguments?.path : null;
+  const onlyViewPath = onlyCall?.name === 'view_image' && viewImagePaths(onlyCall.arguments).length === 1 ? viewImagePaths(onlyCall.arguments)[0] : null;
+  const onlyFile = onlyCall && tools[onlyCall.id]?.status !== 'error'
+    ? (['read', 'edit', 'write'].includes(onlyCall.name) ? onlyCall.arguments?.path : onlyViewPath) : null;
+  const groupImages = useMemo(() => calls.flatMap(c => callImages(c, tools[c.id])), [calls, tools]);
   const summary = (only && !only.mono && !only.raw ? [only.verb, only.subject].filter(Boolean).join(' ') : toolSummary(calls)) || (running ? '' : thoughtLabel(thinkMs));
   const latest = items.at(-1);
   const thinkingNow = running && latest?.kind === 'thinking' && latest.streaming;
@@ -422,6 +458,7 @@ const WorkGroup = memo(function WorkGroup({ items, tools, live, behind = false }
           <Icon name="fileDiff" size={12} />
         </button>
       )}
+      {!open && groupImages.length > 0 && <ImageStrip images={groupImages} onOpenFile={sessionId ? openTarget : null} />}
       {open && <WorkSteps items={items} calls={calls} tools={tools} />}
     </div>
   );

@@ -863,6 +863,7 @@ impl Session {
                 output: output.to_string(),
                 is_error: true,
                 batch,
+                images: Vec::new(),
             })?;
         }
         Ok(())

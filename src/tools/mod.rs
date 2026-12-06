@@ -24,7 +24,7 @@ use crate::control::Control;
 use crate::event::Event;
 use crate::journal::Journal;
 use crate::mcp;
-use crate::message::{Entry, Protocol, ToolCall};
+use crate::message::{Entry, Image, Protocol, ToolCall};
 use crate::provider::Usage;
 use crate::skills::Skill;
 use crate::tasks::{Tasks, Watch};
@@ -48,6 +48,7 @@ pub const NOT_RUN: &str = "Not run: the user stopped the turn before this call s
 pub struct ToolOutput {
     pub output: String,
     pub is_error: bool,
+    pub images: Vec<Image>,
 }
 
 impl ToolOutput {
@@ -55,6 +56,15 @@ impl ToolOutput {
         ToolOutput {
             output: output.into(),
             is_error: false,
+            images: Vec::new(),
+        }
+    }
+
+    pub fn with_images(output: impl Into<String>, images: Vec<Image>) -> Self {
+        ToolOutput {
+            output: output.into(),
+            is_error: false,
+            images,
         }
     }
 
@@ -62,6 +72,7 @@ impl ToolOutput {
         ToolOutput {
             output: output.into(),
             is_error: true,
+            images: Vec::new(),
         }
     }
 }
@@ -260,7 +271,7 @@ pub struct CallContext {
 pub fn runs_in_parallel(name: &str) -> bool {
     matches!(
         name,
-        "read_file" | "web_fetch" | "web_search" | "grep_files" | "glob_files"
+        "read_file" | "view_image" | "web_fetch" | "web_search" | "grep_files" | "glob_files"
     )
 }
 
@@ -279,6 +290,15 @@ pub fn summary(call: &ToolCall) -> String {
             .as_str()
             .and_then(|input| patch::paths(input).ok());
         return paths.unwrap_or_default().join(", ");
+    }
+    if call.name == "view_image" {
+        let paths = image_paths(&arguments);
+        if paths.len() > 1 {
+            return format!("{} images", paths.len());
+        }
+        if let Some(first) = paths.first() {
+            return first.clone();
+        }
     }
     let text = [
         "command",
@@ -310,6 +330,25 @@ pub fn summary(call: &ToolCall) -> String {
         line.push('…');
     }
     line
+}
+
+fn image_paths(arguments: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(single) = arguments["path"].as_str()
+        && !single.trim().is_empty()
+    {
+        out.push(single.trim().to_string());
+    }
+    if let Some(list) = arguments["paths"].as_array() {
+        for item in list {
+            if let Some(path) = item.as_str()
+                && !path.trim().is_empty()
+            {
+                out.push(path.trim().to_string());
+            }
+        }
+    }
+    out
 }
 
 fn required<'a>(arguments: &'a Value, key: &str) -> Result<&'a str, ToolOutput> {
@@ -352,15 +391,22 @@ async fn dispatch(
     }
     let path = || required(arguments, "path").map(|path| resolve(&toolbox.cwd, path));
     let number = |key: &str| arguments[key].as_u64().map(|value| value as usize);
+    let allow_images = toolbox.model().0.supports_images();
     Ok(match call.name.as_str() {
-        "read_file" => files::read(
-            &toolbox.seen,
-            &path()?,
-            number("offset"),
-            number("limit"),
-            toolbox.max_output_chars,
-        )
-        .into(),
+        "read_file" => {
+            let raw_path = required(arguments, "path")?;
+            let resolved = resolve(&toolbox.cwd, raw_path);
+            files::read_or_image(
+                &toolbox.seen,
+                &resolved,
+                raw_path,
+                number("offset"),
+                number("limit"),
+                toolbox.max_output_chars,
+                allow_images,
+            )
+        }
+        "view_image" => files::view_images(&toolbox.cwd, &image_paths(arguments), allow_images),
         "write_file" => {
             let (path, content) = (path()?, required(arguments, "content")?);
             toolbox
@@ -421,10 +467,11 @@ async fn dispatch(
             tokio::select! {
                 _ = context.stop.cancelled() => ToolOutput::error(NOT_RUN),
                 result = toolbox.mcp.call(name, arguments.clone()) => match result {
-                    Ok((text, is_error)) => {
+                    Ok((text, images, is_error)) => {
                         let text = util::truncate_middle(&text, toolbox.max_output_chars)
                             .unwrap_or(text);
-                        ToolOutput { output: text, is_error }
+                        let images = if allow_images { images } else { Vec::new() };
+                        ToolOutput { output: text, is_error, images }
                     }
                     Err(error) => ToolOutput::error(error),
                 },
@@ -504,6 +551,7 @@ fn exit_output(process: &Process, code: Option<i32>, max_chars: usize) -> ToolOu
     ToolOutput {
         output: finish(process, &status, max_chars),
         is_error: failed,
+        images: Vec::new(),
     }
 }
 

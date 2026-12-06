@@ -59,12 +59,14 @@ pub(crate) fn sanitize_entry(entry: &Entry) -> Entry {
             output,
             is_error,
             batch,
+            images,
         } => Entry::ToolResult {
             call_id: call_id.clone(),
             name: name.clone(),
             output: clamp_chars(output, LIVE_TOOL_OUTPUT_CHARS),
             is_error: *is_error,
             batch: *batch,
+            images: images.clone(),
         },
         Entry::User { .. } => entry.clone(),
     }
@@ -428,6 +430,7 @@ mod tests {
             output: long_cjk,
             is_error: false,
             batch: 0,
+            images: Vec::new(),
         };
         let Entry::ToolResult { output, .. } = sanitize_entry(&tool) else {
             panic!("expected tool result");

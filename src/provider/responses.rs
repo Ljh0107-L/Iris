@@ -35,7 +35,7 @@ pub fn request(
         body: json!({
             "model": provider.model,
             "instructions": context.system,
-            "input": input(context.history),
+            "input": input(context.history, provider.supports_images()),
             "tools": tools,
             "stream": true,
             "store": false,
@@ -46,7 +46,7 @@ pub fn request(
     }
 }
 
-fn input(history: &[Entry]) -> Vec<Value> {
+fn input(history: &[Entry], allow_images: bool) -> Vec<Value> {
     let mut items = Vec::new();
     for entry in history {
         match entry {
@@ -62,12 +62,29 @@ fn input(history: &[Entry]) -> Vec<Value> {
             }
             Entry::Assistant(reply) => assistant_items(reply, &mut items),
             Entry::ToolResult {
-                call_id, output, ..
-            } => items.push(json!({
-                "type": "function_call_output",
-                "call_id": portable_id(call_id),
-                "output": output,
-            })),
+                call_id,
+                output,
+                images,
+                ..
+            } => {
+                let payload = if images.is_empty() || !allow_images {
+                    json!(output)
+                } else {
+                    let mut parts = Vec::with_capacity(images.len() + 1);
+                    if !output.is_empty() {
+                        parts.push(json!({"type": "input_text", "text": output}));
+                    }
+                    for image in images {
+                        parts.push(json!({"type": "input_image", "image_url": data_url(image)}));
+                    }
+                    Value::Array(parts)
+                };
+                items.push(json!({
+                    "type": "function_call_output",
+                    "call_id": portable_id(call_id),
+                    "output": payload,
+                }));
+            }
         }
     }
     items

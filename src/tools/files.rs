@@ -3,12 +3,20 @@
 
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+
+use crate::message::Image;
+use crate::tools::ToolOutput;
+use crate::util;
 
 const DEFAULT_LINES: usize = 2000;
 const MAX_LINE_CHARS: usize = 2000;
 const MAX_FILE_BYTES: u64 = 20 * 1024 * 1024;
+const MAX_IMAGE_BYTES: u64 = 5 * 1024 * 1024;
+const MAX_TOTAL_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
+pub const MAX_IMAGES_PER_CALL: usize = 8;
 
 /// What the model has seen of each file in this process.
 #[derive(Default)]
@@ -64,6 +72,222 @@ fn load(path: &Path) -> Result<String, String> {
         return Err(format!("{} is a binary file", path.display()));
     }
     String::from_utf8(bytes).map_err(|_| format!("{} is not valid UTF-8", path.display()))
+}
+
+fn image_media_type(header: &[u8]) -> Option<&'static str> {
+    if header.len() >= 8 && &header[..8] == b"\x89PNG\r\n\x1a\n" {
+        Some("image/png")
+    } else if header.len() >= 3 && header[0] == 0xFF && header[1] == 0xD8 && header[2] == 0xFF {
+        Some("image/jpeg")
+    } else if header.len() >= 6 && (&header[..6] == b"GIF87a" || &header[..6] == b"GIF89a") {
+        Some("image/gif")
+    } else if header.len() >= 12 && &header[..4] == b"RIFF" && &header[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+fn image_dimensions(media_type: &str, bytes: &[u8]) -> Option<(u32, u32)> {
+    match media_type {
+        "image/png" if bytes.len() >= 24 => Some((
+            u32::from_be_bytes(bytes[16..20].try_into().ok()?),
+            u32::from_be_bytes(bytes[20..24].try_into().ok()?),
+        )),
+        "image/gif" if bytes.len() >= 10 => Some((
+            u32::from(u16::from_le_bytes(bytes[6..8].try_into().ok()?)),
+            u32::from(u16::from_le_bytes(bytes[8..10].try_into().ok()?)),
+        )),
+        "image/jpeg" => {
+            let mut i = 2usize;
+            while i + 4 <= bytes.len() {
+                while i < bytes.len() && bytes[i] == 0xFF {
+                    i += 1;
+                }
+                if i >= bytes.len() {
+                    break;
+                }
+                let marker = bytes[i];
+                i += 1;
+                if matches!(marker, 0xD8 | 0xD9 | 0x01) || (0xD0..=0xD7).contains(&marker) {
+                    continue;
+                }
+                if i + 2 > bytes.len() {
+                    break;
+                }
+                let seg_len = usize::from(u16::from_be_bytes([bytes[i], bytes[i + 1]]));
+                if seg_len < 2 || i + seg_len > bytes.len() {
+                    break;
+                }
+                let is_sof =
+                    (0xC0..=0xCF).contains(&marker) && !matches!(marker, 0xC4 | 0xC8 | 0xCC);
+                if is_sof && i + 7 <= bytes.len() {
+                    let h = u32::from(u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]));
+                    let w = u32::from(u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]));
+                    return Some((w, h));
+                }
+                i += seg_len;
+            }
+            None
+        }
+        "image/webp" if bytes.len() >= 30 => match &bytes[12..16] {
+            b"VP8X" => {
+                let w = u32::from_le_bytes([bytes[24], bytes[25], bytes[26], 0]) + 1;
+                let h = u32::from_le_bytes([bytes[27], bytes[28], bytes[29], 0]) + 1;
+                Some((w, h))
+            }
+            b"VP8 " => {
+                let w = u32::from(u16::from_le_bytes([bytes[26], bytes[27]]) & 0x3FFF);
+                let h = u32::from(u16::from_le_bytes([bytes[28], bytes[29]]) & 0x3FFF);
+                Some((w, h))
+            }
+            b"VP8L" => {
+                let v = u32::from_le_bytes(bytes[21..25].try_into().ok()?);
+                Some(((v & 0x3FFF) + 1, ((v >> 14) & 0x3FFF) + 1))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn format_bytes(size: usize) -> String {
+    if size < 1024 {
+        format!("{size} B")
+    } else if size < 1024 * 1024 {
+        format!("{} KB", (size + 512) / 1024)
+    } else {
+        format!("{:.1} MB", size as f64 / (1024.0 * 1024.0))
+    }
+}
+
+fn peek_image_media_type(path: &Path) -> Option<&'static str> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut header = [0u8; 16];
+    let n = file.read(&mut header).ok()?;
+    image_media_type(&header[..n])
+}
+
+fn load_image_file(path: &Path, display_label: &str) -> Result<(String, Image, usize), String> {
+    let metadata =
+        std::fs::metadata(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    if metadata.is_dir() {
+        return Err(format!("{} is a directory, not an image", path.display()));
+    }
+    if !metadata.is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+    if metadata.len() > MAX_IMAGE_BYTES {
+        return Err(format!(
+            "{} is too large ({}; image limit is 5 MB): resize or crop it first",
+            path.display(),
+            format_bytes(metadata.len() as usize)
+        ));
+    }
+    let bytes = std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let media_type = image_media_type(&bytes).ok_or_else(|| {
+        format!(
+            "{} is not a supported image (PNG, JPEG, GIF, WebP)",
+            path.display()
+        )
+    })?;
+    let dims = image_dimensions(media_type, &bytes);
+    let size = bytes.len();
+    let summary = match dims {
+        Some((w, h)) => format!(
+            "Image: {display_label} ({media_type}, {w}×{h}, {})",
+            format_bytes(size)
+        ),
+        None => format!(
+            "Image: {display_label} ({media_type}, {})",
+            format_bytes(size)
+        ),
+    };
+    let image = Image {
+        media_type: media_type.to_string(),
+        data: util::base64(&bytes),
+        label: Some(display_label.to_string()),
+    };
+    Ok((summary, image, size))
+}
+
+/// Reads a text file, or visually returns a PNG/JPEG/GIF/WebP image when the
+/// target file is a supported raster image.
+pub fn read_or_image(
+    seen: &Seen,
+    path: &Path,
+    display_label: &str,
+    offset: Option<usize>,
+    limit: Option<usize>,
+    max_chars: usize,
+    allow_images: bool,
+) -> ToolOutput {
+    if peek_image_media_type(path).is_some() {
+        if !allow_images {
+            return ToolOutput::error(format!(
+                "{}: the current model does not support images",
+                path.display()
+            ));
+        }
+        return match load_image_file(path, display_label) {
+            Ok((summary, image, _)) => ToolOutput::with_images(summary, vec![image]),
+            Err(error) => ToolOutput::error(error),
+        };
+    }
+    read(seen, path, offset, limit, max_chars).into()
+}
+
+/// Loads one or more local image files (PNG, JPEG, GIF, WebP) for visual inspection.
+pub fn view_images(cwd: &Path, requested: &[String], allow_images: bool) -> ToolOutput {
+    if !allow_images {
+        return ToolOutput::error("the current model does not support images");
+    }
+    if requested.is_empty() {
+        return ToolOutput::error("provide `path` or a non-empty `paths` array");
+    }
+    if requested.len() > MAX_IMAGES_PER_CALL {
+        return ToolOutput::error(format!(
+            "view at most {MAX_IMAGES_PER_CALL} images per call (got {})",
+            requested.len()
+        ));
+    }
+    let mut lines = Vec::new();
+    let mut images = Vec::new();
+    let mut total_bytes = 0u64;
+    for raw_path in requested {
+        let trimmed = raw_path.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let resolved = if Path::new(trimmed).is_absolute() {
+            PathBuf::from(trimmed)
+        } else {
+            cwd.join(trimmed)
+        };
+        match load_image_file(&resolved, trimmed) {
+            Ok((summary, image, size)) => {
+                if total_bytes + size as u64 > MAX_TOTAL_IMAGE_BYTES {
+                    lines.push(format!(
+                        "Error ({trimmed}): combined image batch exceeds 16 MB limit"
+                    ));
+                    continue;
+                }
+                total_bytes += size as u64;
+                lines.push(summary);
+                images.push(image);
+            }
+            Err(error) => lines.push(format!("Error ({trimmed}): {error}")),
+        }
+    }
+    if images.is_empty() {
+        ToolOutput::error(if lines.is_empty() {
+            "no valid image paths were provided".to_string()
+        } else {
+            lines.join("\n")
+        })
+    } else {
+        ToolOutput::with_images(lines.join("\n"), images)
+    }
 }
 
 pub fn read(

@@ -118,6 +118,11 @@ impl Provider {
         self.models.iter().find(|model| model.id == id)
     }
 
+    /// Whether the active model accepts image inputs.
+    pub fn supports_images(&self) -> bool {
+        self.listed(&self.model).is_none_or(|model| model.images)
+    }
+
     /// Makes `id` the model to talk to, with its own limits. A model that is
     /// not listed keeps the service's.
     pub fn select(&mut self, id: &str) {

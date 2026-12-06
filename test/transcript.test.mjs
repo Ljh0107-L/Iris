@@ -159,3 +159,41 @@ test('isWideTable marks dense or wide multi-column tables while keeping compact 
     + '| `B = 16` | `~120 ms` | `42.5 ms` | `18.2 ms` | `24.0 ms` | `31.4 ms` | `~64 ms` | Sort |',
   )), true);
 });
+
+test('toolStates preserves tool result images and toolSummary describes single and multi-image reads', () => {
+  const t = run([
+    entry(1, user('check the screenshots')),
+    entry(2, assistant([
+      { type: 'tool_call', id: 'c1', name: 'view_image', arguments: JSON.stringify({ paths: ['shots/a.png', 'shots/b.png'] }) },
+      { type: 'tool_call', id: 'c2', name: 'read_file', arguments: JSON.stringify({ path: 'src/app.js' }) },
+    ])),
+    entry(3, {
+      role: 'tool_result',
+      call_id: 'c1',
+      name: 'view_image',
+      output: 'Image: shots/a.png (image/png, 800×600, 12 KB)\nImage: shots/b.png (image/png, 800×600, 14 KB)',
+      is_error: false,
+      batch: 1,
+      images: [
+        { media_type: 'image/png', data: 'AAAA', label: 'shots/a.png' },
+        { media_type: 'image/png', data: 'BBBB', label: 'shots/b.png' },
+      ],
+    }),
+    entry(4, { role: 'tool_result', call_id: 'c2', name: 'read_file', output: '1\tconst x = 1;', is_error: false, batch: 1 }),
+  ]);
+  const tools = toolStates(t);
+  assert.equal(tools.c1.status, 'done');
+  assert.deepEqual(tools.c1.result.images, [
+    { data: 'AAAA', mimeType: 'image/png', label: 'shots/a.png' },
+    { data: 'BBBB', mimeType: 'image/png', label: 'shots/b.png' },
+  ]);
+  assert.equal(tools.c2.result.images, undefined);
+
+  assert.equal(toolSummary([{ name: 'view_image', arguments: { path: 'charts/loss.png' } }]), 'Viewed loss.png');
+  assert.equal(toolSummary([{ name: 'read', arguments: { path: 'charts/loss.png' } }]), 'Viewed loss.png');
+  assert.equal(toolSummary([{ name: 'view_image', arguments: { paths: ['a.png', 'b.png', 'c.png'] } }]), 'Viewed 3 images');
+  assert.equal(toolSummary([
+    { name: 'read', arguments: { path: 'src/app.js' } },
+    { name: 'view_image', arguments: { paths: ['a.png', 'b.png'] } },
+  ]), 'Read app.js, viewed 2 images');
+});

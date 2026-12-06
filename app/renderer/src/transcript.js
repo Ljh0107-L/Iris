@@ -88,13 +88,16 @@ const toCall = (id, name, args) => ({ id, name: SHOWN_NAMES[name] ?? name, tool:
 
 const STOPPED = /^(Interrupted by the user|Not run:|Not completed:|Not asked:|No answer:)/;
 const resultStatus = entry => !entry.is_error ? 'done' : STOPPED.test(entry.output) ? 'cancelled' : 'error';
-const content = text => ({ content: text ? [{ type: 'text', text }] : [] });
+const content = (text, images) => ({
+  content: text ? [{ type: 'text', text }] : [],
+  ...(images?.length ? { images: images.map(i => ({ data: i.data, mimeType: i.media_type, label: i.label ?? null })) } : {}),
+});
 
 /** What each call did, by call id: finished ones from history, the rest from what is running. */
 export function toolStates(t) {
   const tools = {};
   for (const { entry } of t.entries) {
-    if (entry.role === 'tool_result') tools[entry.call_id] = { status: resultStatus(entry), result: content(entry.output) };
+    if (entry.role === 'tool_result') tools[entry.call_id] = { status: resultStatus(entry), result: content(entry.output, entry.images) };
   }
   for (const [id, running] of Object.entries(t.tools)) {
     if (!tools[id]) tools[id] = { status: 'running', startedAt: running.started_at, result: content(running.output) };
@@ -501,8 +504,23 @@ export function toolSummary(calls) {
     if (created.length || counts.write) parts.push(verb('created', named(created, Math.max(created.length, counts.write ?? 0))));
     if (changed.length || counts.edit || counts.NotebookEdit) parts.push(verb('edited', named(changed, Math.max(changed.length, (counts.edit ?? 0) + (counts.NotebookEdit ?? 0)))));
   }
-  const readPaths = [...new Set(calls.filter(c => c.name === 'read').map(c => c.arguments?.path ?? c.arguments?.file_path).filter(Boolean))];
-  if (counts.read) parts.push(`${parts.length ? 'read' : 'Read'} ${readPaths.length === 1 ? readPaths[0].split('/').pop() : plural(counts.read, 'file', 'files')}`);
+  const isImagePath = p => /\.(?:png|jpe?g|gif|webp)$/i.test(String(p ?? ''));
+  const imagePathsOf = c => {
+    const a = c.arguments ?? {};
+    const list = [];
+    if (typeof a.path === 'string' && a.path.trim()) list.push(a.path.trim());
+    if (Array.isArray(a.paths)) for (const p of a.paths) if (typeof p === 'string' && p.trim()) list.push(p.trim());
+    return list;
+  };
+  const readCalls = calls.filter(c => c.name === 'read');
+  const imageReadCalls = readCalls.filter(c => isImagePath(pathOf(c)));
+  const textReadCalls = readCalls.filter(c => !isImagePath(pathOf(c)));
+  const readPaths = [...new Set(textReadCalls.map(pathOf).filter(Boolean))];
+  if (textReadCalls.length) parts.push(`${parts.length ? 'read' : 'Read'} ${readPaths.length === 1 ? readPaths[0].split('/').pop() : plural(textReadCalls.length, 'file', 'files')}`);
+  const viewCalls = calls.filter(c => c.name === 'view_image');
+  const viewedPaths = [...new Set([...imageReadCalls.map(pathOf).filter(Boolean), ...viewCalls.flatMap(imagePathsOf)])];
+  const viewedCount = imageReadCalls.length + viewCalls.reduce((n, c) => n + Math.max(1, imagePathsOf(c).length), 0);
+  if (viewedCount) parts.push(`${parts.length ? 'viewed' : 'Viewed'} ${viewedCount === 1 && viewedPaths.length === 1 ? viewedPaths[0].split('/').pop() : plural(viewedCount, 'image', 'images')}`);
   const searched = (counts.grep ?? 0) + (counts.find ?? 0) + (counts.ls ?? 0);
   if (searched) parts.push(`${parts.length ? 'searched' : 'Searched'} ${plural(searched, 'time', 'times')}`);
   if (counts.WebSearch) parts.push(`${parts.length ? 'searched' : 'Searched'} the web${counts.WebSearch > 1 ? ` (${counts.WebSearch})` : ''}`);
@@ -513,7 +531,7 @@ export function toolSummary(calls) {
   if (counts.subagent) parts.push(`Delegated ${plural(calls.filter(c => c.name === 'subagent').reduce((n, c) => n + (c.arguments?.tasks?.length ?? 0), 0), 'subtask', 'subtasks')}`);
   const tasks = (counts.manage_task ?? 0) + (counts['Run manage_task'] ?? 0);
   if (tasks) parts.push(`${parts.length ? 'checked' : 'Checked'} background tasks`);
-  const accounted = tasks + (counts.bash ?? 0) + (counts.edit ?? 0) + (counts.write ?? 0) + (counts.NotebookEdit ?? 0) + (counts.read ?? 0) + searched + (counts.WebSearch ?? 0) + (counts.WebFetch ?? 0) + (counts.Skill ?? 0) + mcpCount + (counts.subagent ?? 0) + (counts.AskUserQuestion ?? 0);
+  const accounted = tasks + (counts.bash ?? 0) + (counts.edit ?? 0) + (counts.write ?? 0) + (counts.NotebookEdit ?? 0) + (counts.read ?? 0) + (counts.view_image ?? 0) + searched + (counts.WebSearch ?? 0) + (counts.WebFetch ?? 0) + (counts.Skill ?? 0) + mcpCount + (counts.subagent ?? 0) + (counts.AskUserQuestion ?? 0);
   const other = calls.length - accounted;
   if (other) parts.push(`${parts.length ? 'used' : 'Used'} ${plural(other, 'tool', 'tools')}`);
   if (skipped) parts.push(`${plural(skipped, 'tool call', 'tool calls')} not executed`);

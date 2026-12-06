@@ -393,3 +393,60 @@ async fn characters_split_between_reads_stay_whole() {
     }
     assert_eq!(live, "a中b");
 }
+
+#[tokio::test]
+async fn read_file_and_view_image_load_single_and_multiple_images() {
+    let f = fixture();
+    // Minimal PNG header + IHDR (12x8) and minimal GIF89a header (4x3).
+    let mut png = Vec::from(&b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"[..]);
+    png.extend_from_slice(&12u32.to_be_bytes());
+    png.extend_from_slice(&8u32.to_be_bytes());
+    png.extend_from_slice(&[8, 6, 0, 0, 0]);
+    std::fs::write(f.temp.path().join("plot.png"), &png).unwrap();
+
+    let mut gif = Vec::from(&b"GIF89a"[..]);
+    gif.extend_from_slice(&4u16.to_le_bytes());
+    gif.extend_from_slice(&3u16.to_le_bytes());
+    std::fs::write(f.temp.path().join("anim.gif"), &gif).unwrap();
+    std::fs::write(f.temp.path().join("raw.bin"), b"\x00\x01\x02\x03").unwrap();
+
+    // read_file auto-detects raster images and returns them visually with dimensions.
+    let single = f.call("read_file", json!({"path": "plot.png"})).await;
+    assert!(!single.is_error, "{}", single.output);
+    assert_eq!(single.images.len(), 1);
+    assert_eq!(single.images[0].media_type, "image/png");
+    assert_eq!(single.images[0].label.as_deref(), Some("plot.png"));
+    assert!(single.output.contains("12×8"), "{}", single.output);
+
+    // Non-image binaries are still rejected by read_file.
+    let bin = f.call("read_file", json!({"path": "raw.bin"})).await;
+    assert!(bin.is_error && bin.output.contains("binary"));
+
+    // view_image loads multiple images in one call.
+    let multi = f
+        .call("view_image", json!({"paths": ["plot.png", "anim.gif"]}))
+        .await;
+    assert!(!multi.is_error, "{}", multi.output);
+    assert_eq!(multi.images.len(), 2);
+    assert_eq!(multi.images[0].media_type, "image/png");
+    assert_eq!(multi.images[1].media_type, "image/gif");
+    assert_eq!(multi.images[1].label.as_deref(), Some("anim.gif"));
+    assert!(multi.output.contains("4×3"), "{}", multi.output);
+
+    // Enforces per-call image limit and model images=false guard.
+    let too_many = f
+        .call("view_image", json!({"paths": vec!["plot.png"; 9]}))
+        .await;
+    assert!(too_many.is_error && too_many.output.contains("at most 8"));
+
+    let (mut provider, key) = f.context.toolbox.model();
+    provider.model = "text-only".into();
+    provider.models = vec![iris::config::Model {
+        id: "text-only".into(),
+        images: false,
+        ..Default::default()
+    }];
+    f.context.toolbox.set_model(provider, key);
+    let refused = f.call("view_image", json!({"path": "plot.png"})).await;
+    assert!(refused.is_error && refused.output.contains("does not support images"));
+}

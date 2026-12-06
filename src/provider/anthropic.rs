@@ -38,12 +38,12 @@ pub fn request(
             "cache_control": {"type": "ephemeral"},
             "system": context.system,
             "tools": tools,
-            "messages": messages(context.history),
+            "messages": messages(context.history, provider.supports_images()),
         }),
     }
 }
 
-fn messages(history: &[Entry]) -> Vec<Value> {
+fn messages(history: &[Entry], allow_images: bool) -> Vec<Value> {
     let mut out = Vec::new();
     for group in groups(history) {
         if let [Entry::Assistant(reply)] = group {
@@ -60,13 +60,30 @@ fn messages(history: &[Entry]) -> Vec<Value> {
                 call_id,
                 output,
                 is_error,
+                images,
                 ..
             } = entry
             {
+                let tool_content = if images.is_empty() || !allow_images {
+                    json!(output)
+                } else {
+                    let mut blocks = Vec::with_capacity(images.len() + 1);
+                    if !output.is_empty() {
+                        blocks.push(json!({"type": "text", "text": output}));
+                    }
+                    for image in images {
+                        blocks.push(json!({"type": "image", "source": {
+                            "type": "base64",
+                            "media_type": image.media_type,
+                            "data": image.data,
+                        }}));
+                    }
+                    Value::Array(blocks)
+                };
                 content.push(json!({
                     "type": "tool_result",
                     "tool_use_id": portable_id(call_id),
-                    "content": output,
+                    "content": tool_content,
                     "is_error": is_error,
                 }));
             }

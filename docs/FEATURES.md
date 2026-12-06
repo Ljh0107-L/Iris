@@ -109,6 +109,12 @@
 | 手动停掉的后台任务一律告诉模型 | 完成 | `tests/background.rs::watched_output_wakes_and_a_server_is_left_alone` `tests/background.rs::a_stop_is_told_even_when_the_model_was_reading_the_command` |
 | 右侧栏：上下文占用（重开应用后仍在）和输出速度 | 完成 | `test/ui/stage2.ui.mjs::model services, the Keychain, switching models, context and compaction` `tests/daemon_sessions.rs::a_conversation_opened_again_still_says_how_full_it_is` |
 
+## v1.4.8：Agent 读图能力（单图/多图与 SSH 远端）与前端缩略图灯箱展示
+
+| 功能 | 状态 | 自动测试 |
+|---|---|---|
+| 新增通用 `view_image`（支持单图 `path` / 多图 `paths` 最多 8 张）并升级 `read_file` 自动识别 PNG/JPEG/GIF/WebP 与 MCP 图片透传；`Entry::ToolResult` 扩展 `images` 适配四大协议；前端折叠工作组与展开步骤展示单图/多图缩略图条与键盘可翻页灯箱 | 完成 | `src/provider/tests.rs::tool_result_images_serialize_across_all_four_protocols` `tests/tools.rs::read_file_and_view_image_load_single_and_multiple_images` `test/transcript.test.mjs::toolStates preserves tool result images and toolSummary describes single and multi-image reads` |
+
 ## v1.4.7：Gemini `<ctrlN>` 泄漏熔断与历史清洗、纯空白超时加固与流式防闪字
 
 | 功能 | 状态 | 自动测试 |

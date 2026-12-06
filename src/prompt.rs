@@ -104,6 +104,7 @@ pub fn prompt_for(cwd: &Path, no_folder: bool, instructions: &str, codex: bool) 
          - Read the relevant code before changing it. Verify your changes by running the project's own checks.\n\
          - Do what was asked. Do not widen the task: no extra features, refactors, comments or abstractions beyond it. Three similar lines are better than a premature helper; delete code that is dead or no longer needed.\n\
          - Search the codebase with grep_files (regular-expression content) and glob_files (file names) first; they return path:line hits and do not depend on the shell. {search_shell}\n\
+         - Use view_image to inspect screenshots, plots, or images on disk (accepts a single `path` or multiple `paths`).\n\
          - {editing}\n\
          - Your commands and changes run at once: nobody is asked to approve them. Do not run anything destructive unless the user asked for it.\n\
          - When several tool calls are independent, issue them in the same response so they run in parallel; run dependent calls sequentially.\n\
