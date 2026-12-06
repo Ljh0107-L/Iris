@@ -70,11 +70,17 @@ fn input(history: &[Entry], allow_images: bool) -> Vec<Value> {
                 let payload = if images.is_empty() || !allow_images {
                     json!(output)
                 } else {
-                    let mut parts = Vec::with_capacity(images.len() + 1);
+                    let multi = images.len() > 1;
+                    let mut parts = Vec::with_capacity(images.len() * 2 + 1);
                     if !output.is_empty() {
                         parts.push(json!({"type": "input_text", "text": output}));
                     }
                     for image in images {
+                        if multi && let Some(label) = &image.label {
+                            parts.push(
+                                json!({"type": "input_text", "text": format!("[Image: {label}]")}),
+                            );
+                        }
                         parts.push(json!({"type": "input_image", "image_url": data_url(image)}));
                     }
                     Value::Array(parts)

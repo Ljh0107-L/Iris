@@ -479,7 +479,7 @@ export function retainWorkKeys(previous, next) {
   });
 }
 
-export function toolSummary(calls) {
+export function toolSummary(calls, tools = {}) {
   const skipped = calls.filter(call => call.__trace?.status === 'skipped').length;
   calls = calls.filter(call => call.__trace?.status !== 'skipped');
   const counts = {};
@@ -508,18 +508,34 @@ export function toolSummary(calls) {
   const imagePathsOf = c => {
     const a = c.arguments ?? {};
     const list = [];
-    if (typeof a.path === 'string' && a.path.trim()) list.push(a.path.trim());
-    if (Array.isArray(a.paths)) for (const p of a.paths) if (typeof p === 'string' && p.trim()) list.push(p.trim());
+    if (typeof a.path === 'string' && a.path.trim()) list.push(a.path);
+    if (Array.isArray(a.paths)) for (const p of a.paths) if (typeof p === 'string' && p.trim()) list.push(p);
     return list;
   };
+  const readIsImage = c => {
+    const t = tools[c.id];
+    if (t?.status === 'done') return (t.result?.images?.length ?? 0) > 0;
+    return isImagePath(pathOf(c));
+  };
   const readCalls = calls.filter(c => c.name === 'read');
-  const imageReadCalls = readCalls.filter(c => isImagePath(pathOf(c)));
-  const textReadCalls = readCalls.filter(c => !isImagePath(pathOf(c)));
+  const imageReadCalls = readCalls.filter(readIsImage);
+  const textReadCalls = readCalls.filter(c => !readIsImage(c));
   const readPaths = [...new Set(textReadCalls.map(pathOf).filter(Boolean))];
   if (textReadCalls.length) parts.push(`${parts.length ? 'read' : 'Read'} ${readPaths.length === 1 ? readPaths[0].split('/').pop() : plural(textReadCalls.length, 'file', 'files')}`);
   const viewCalls = calls.filter(c => c.name === 'view_image');
-  const viewedPaths = [...new Set([...imageReadCalls.map(pathOf).filter(Boolean), ...viewCalls.flatMap(imagePathsOf)])];
-  const viewedCount = imageReadCalls.length + viewCalls.reduce((n, c) => n + Math.max(1, imagePathsOf(c).length), 0);
+  const viewedPaths = [...new Set([
+    ...imageReadCalls.map(c => tools[c.id]?.result?.images?.[0]?.label ?? pathOf(c)).filter(Boolean),
+    ...viewCalls.flatMap(c => {
+      const t = tools[c.id];
+      if (t?.status === 'done' && t.result?.images?.length) return t.result.images.map(i => i.label).filter(Boolean);
+      return imagePathsOf(c);
+    }),
+  ])];
+  const viewedCount = imageReadCalls.length + viewCalls.reduce((n, c) => {
+    const t = tools[c.id];
+    if (t?.status === 'done' && t.result?.images?.length) return n + t.result.images.length;
+    return n + Math.max(1, imagePathsOf(c).length);
+  }, 0);
   if (viewedCount) parts.push(`${parts.length ? 'viewed' : 'Viewed'} ${viewedCount === 1 && viewedPaths.length === 1 ? viewedPaths[0].split('/').pop() : plural(viewedCount, 'image', 'images')}`);
   const searched = (counts.grep ?? 0) + (counts.find ?? 0) + (counts.ls ?? 0);
   if (searched) parts.push(`${parts.length ? 'searched' : 'Searched'} ${plural(searched, 'time', 'times')}`);

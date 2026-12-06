@@ -397,20 +397,21 @@ async fn characters_split_between_reads_stay_whole() {
 #[tokio::test]
 async fn read_file_and_view_image_load_single_and_multiple_images() {
     let f = fixture();
-    // Minimal PNG header + IHDR (12x8) and minimal GIF89a header (4x3).
-    let mut png = Vec::from(&b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"[..]);
-    png.extend_from_slice(&12u32.to_be_bytes());
-    png.extend_from_slice(&8u32.to_be_bytes());
-    png.extend_from_slice(&[8, 6, 0, 0, 0]);
-    std::fs::write(f.temp.path().join("plot.png"), &png).unwrap();
-
-    let mut gif = Vec::from(&b"GIF89a"[..]);
-    gif.extend_from_slice(&4u16.to_le_bytes());
-    gif.extend_from_slice(&3u16.to_le_bytes());
-    std::fs::write(f.temp.path().join("anim.gif"), &gif).unwrap();
+    // Write real valid PNG (12x8) and real valid GIF (4x3), plus a truncated fake PNG and a binary file.
+    image::RgbImage::from_pixel(12, 8, image::Rgb([10, 80, 160]))
+        .save(f.temp.path().join("plot.png"))
+        .unwrap();
+    image::RgbaImage::from_pixel(4, 3, image::Rgba([200, 50, 20, 255]))
+        .save(f.temp.path().join("anim.gif"))
+        .unwrap();
+    let mut bad_png = Vec::from(&b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"[..]);
+    bad_png.extend_from_slice(&12u32.to_be_bytes());
+    bad_png.extend_from_slice(&8u32.to_be_bytes());
+    bad_png.extend_from_slice(&[8, 6, 0, 0, 0]);
+    std::fs::write(f.temp.path().join("broken.png"), &bad_png).unwrap();
     std::fs::write(f.temp.path().join("raw.bin"), b"\x00\x01\x02\x03").unwrap();
 
-    // read_file auto-detects raster images and returns them visually with dimensions.
+    // read_file auto-detects valid raster images and returns them visually with dimensions.
     let single = f.call("read_file", json!({"path": "plot.png"})).await;
     assert!(!single.is_error, "{}", single.output);
     assert_eq!(single.images.len(), 1);
@@ -418,25 +419,40 @@ async fn read_file_and_view_image_load_single_and_multiple_images() {
     assert_eq!(single.images[0].label.as_deref(), Some("plot.png"));
     assert!(single.output.contains("12×8"), "{}", single.output);
 
+    // Truncated/corrupt image headers must be rejected instead of poisoning conversation history.
+    let broken = f.call("read_file", json!({"path": "broken.png"})).await;
+    assert!(
+        broken.is_error,
+        "truncated PNG must fail: {}",
+        broken.output
+    );
+    assert!(broken.images.is_empty());
+
     // Non-image binaries are still rejected by read_file.
     let bin = f.call("read_file", json!({"path": "raw.bin"})).await;
     assert!(bin.is_error && bin.output.contains("binary"));
 
-    // view_image loads multiple images in one call.
+    // view_image loads multiple images in one call, deduplicates identical paths, and normalizes GIF -> PNG.
     let multi = f
-        .call("view_image", json!({"paths": ["plot.png", "anim.gif"]}))
+        .call(
+            "view_image",
+            json!({"paths": ["plot.png", "plot.png", "anim.gif"]}),
+        )
         .await;
     assert!(!multi.is_error, "{}", multi.output);
     assert_eq!(multi.images.len(), 2);
     assert_eq!(multi.images[0].media_type, "image/png");
-    assert_eq!(multi.images[1].media_type, "image/gif");
+    assert_eq!(multi.images[1].media_type, "image/png");
     assert_eq!(multi.images[1].label.as_deref(), Some("anim.gif"));
-    assert!(multi.output.contains("4×3"), "{}", multi.output);
+    assert!(
+        multi.output.contains("4×3") && multi.output.contains("first frame from GIF"),
+        "{}",
+        multi.output
+    );
 
-    // Enforces per-call image limit and model images=false guard.
-    let too_many = f
-        .call("view_image", json!({"paths": vec!["plot.png"; 9]}))
-        .await;
+    // Enforces per-call image limit on distinct paths.
+    let nine: Vec<String> = (0..9).map(|i| format!("img{i}.png")).collect();
+    let too_many = f.call("view_image", json!({"paths": nine})).await;
     assert!(too_many.is_error && too_many.output.contains("at most 8"));
 
     // Oversized images auto-scale cleanly to <= 1568px while preserving original dimensions in text.

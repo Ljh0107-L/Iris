@@ -216,10 +216,12 @@ fn portable_id(id: &str) -> String {
 const MAX_WIRE_TOOL_IMAGES: usize = 12;
 /// Maximum total base64 bytes of historical tool-result images sent on the wire (~9 MB raw).
 const MAX_WIRE_TOOL_IMAGE_BYTES: usize = 12 * 1024 * 1024;
+/// Generous ceiling for fresh (never-yet-observed) tool results right after the last assistant turn.
+const MAX_WIRE_FRESH_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 
 /// Caps historical tool-result images sent on the wire so multi-turn image sessions
-/// never hit HTTP payload limits (413) before compaction, and strips all images
-/// cleanly when switching to a text-only model (`images = false`).
+/// never hit HTTP payload limits (413) before compaction, preserves fresh unobserved
+/// tool results, and strips all images cleanly when switching to a text-only model.
 fn prepare_wire_history<'a>(
     history: &'a [Entry],
     allow_images: bool,
@@ -276,42 +278,77 @@ fn prepare_wire_history<'a>(
         return std::borrow::Cow::Owned(trimmed);
     }
 
-    // Retain the most recent tool-result images within both count and byte budgets;
-    // older tool results keep their text summary plus a concise re-read hint.
+    // Entries after the final assistant turn are fresh tool results not yet seen by the model.
+    let fresh_start = trimmed
+        .iter()
+        .rposition(|entry| matches!(entry, Entry::Assistant(_)))
+        .map_or(0, |pos| pos + 1);
+
+    // Retain all fresh images (up to MAX_WIRE_FRESH_IMAGE_BYTES) plus a strictly contiguous
+    // suffix of older historical images within MAX_WIRE_TOOL_IMAGES / MAX_WIRE_TOOL_IMAGE_BYTES.
     let mut kept_count = 0usize;
     let mut kept_bytes = 0usize;
-    for entry in trimmed.iter_mut().rev() {
+    let mut history_exhausted = false;
+    for (entry_idx, entry) in trimmed.iter_mut().enumerate().rev() {
         let Entry::ToolResult { output, images, .. } = entry else {
             continue;
         };
         if images.is_empty() {
             continue;
         }
+        let is_fresh = entry_idx >= fresh_start;
         let mut keep_flags = vec![false; images.len()];
         for (i, image) in images.iter().enumerate().rev() {
             let len = image.data.len();
-            if kept_count < MAX_WIRE_TOOL_IMAGES
-                && (kept_bytes + len <= MAX_WIRE_TOOL_IMAGE_BYTES || kept_count == 0)
+            let keep = if is_fresh {
+                kept_bytes + len <= MAX_WIRE_FRESH_IMAGE_BYTES || kept_count == 0
+            } else if !history_exhausted
+                && kept_count < MAX_WIRE_TOOL_IMAGES
+                && kept_bytes + len <= MAX_WIRE_TOOL_IMAGE_BYTES
             {
+                true
+            } else {
+                history_exhausted = true;
+                false
+            };
+            if keep {
                 keep_flags[i] = true;
                 kept_count += 1;
                 kept_bytes += len;
             }
         }
-        let dropped = keep_flags.iter().filter(|&&k| !k).count();
+        let mut dropped_labels = Vec::new();
+        let mut dropped = 0usize;
+        let mut idx = 0usize;
+        images.retain(|img| {
+            let keep = keep_flags[idx];
+            idx += 1;
+            if !keep {
+                dropped += 1;
+                if let Some(label) = &img.label {
+                    dropped_labels.push(label.clone());
+                }
+            }
+            keep
+        });
         if dropped > 0 {
-            let mut idx = 0;
-            images.retain(|_| {
-                let keep = keep_flags[idx];
-                idx += 1;
-                keep
-            });
             if !output.is_empty() {
                 output.push('\n');
             }
+            let detail = if dropped_labels.is_empty() {
+                format!(
+                    "{dropped} earlier image{}",
+                    if dropped == 1 { "" } else { "s" }
+                )
+            } else {
+                format!(
+                    "earlier image{}: {}",
+                    if dropped == 1 { "" } else { "s" },
+                    dropped_labels.join(", ")
+                )
+            };
             output.push_str(&format!(
-                "[{dropped} earlier image{} omitted from request context; call view_image to inspect again]",
-                if dropped == 1 { "" } else { "s" }
+                "[{detail} omitted from request context; call view_image to inspect again]"
             ));
         }
     }

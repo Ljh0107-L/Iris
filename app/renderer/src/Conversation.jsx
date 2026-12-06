@@ -148,7 +148,7 @@ export function runningLabel(call) {
   if (NOW[name]) return [NOW[name], d.subject].filter(Boolean).join(' ');
   return d.verb ? [d.verb, d.subject].filter(Boolean).join(' ') : `Running ${d.subject}`;
 }
-export function describeCall(call) {
+export function describeCall(call, tool = null) {
   const a = call.arguments ?? {};
   const path = a.path ?? a.file_path ?? '';
   const firstWords = value => String(value ?? '').split('\n')[0].slice(0, 120);
@@ -160,11 +160,16 @@ export function describeCall(call) {
   switch (call.name) {
     case 'bash': return a.description?.trim() ? { subject: a.description.trim(), title: a.command }
       : a.command ? { subject: shortCommand(a.command), title: a.command, raw: true } : { subject: 'a command', raw: true };
-    case 'read': return { verb: isImagePath(path) ? 'Viewed' : 'Read', subject: baseOf(path), title: path };
+    case 'read': {
+      const asImage = tool?.status === 'done' ? (tool.result?.images?.length ?? 0) > 0 : isImagePath(path);
+      return { verb: asImage ? 'Viewed' : 'Read', subject: baseOf(path), title: path };
+    }
     case 'view_image': {
-      const paths = viewImagePaths(a);
-      if (paths.length > 1) return { verb: 'Viewed', subject: `${paths.length} images`, detail: paths.map(baseOf).join(', '), title: paths.join('\n') };
-      if (paths.length === 1) return { verb: 'Viewed', subject: baseOf(paths[0]), title: paths[0] };
+      const loaded = tool?.status === 'done' ? (tool.result?.images ?? []) : null;
+      const paths = loaded?.length ? loaded.map(i => i.label).filter(Boolean) : viewImagePaths(a);
+      const count = loaded?.length ?? paths.length;
+      if (count > 1) return { verb: 'Viewed', subject: `${count} images`, detail: paths.map(baseOf).join(', '), title: paths.join('\n') };
+      if (count === 1 && paths.length === 1) return { verb: 'Viewed', subject: baseOf(paths[0]), title: paths[0] };
       return { verb: 'Viewed', subject: 'images' };
     }
     case 'write': return { verb: 'Wrote', subject: baseOf(path), title: path };
@@ -232,14 +237,15 @@ const outputText = text => text.length > 8000 ? text.slice(0, 8000) + '\n…' : 
 function ToolCall({ call, tool, bare = false }) {
   const [opened, setOpen] = useDisclosure(`tool:${call.id}`);
   const open = bare || opened;
-  const { onOpenFile, onFileContextMenu, sessionId, setExpanded } = useContext(DisclosureContext);
+  const { onOpenFile, onFileContextMenu, sessionId, setExpanded, pauseFollowing } = useContext(DisclosureContext);
   // Shown open as the only step, it stays open when the group gains another: what someone is reading must
   // not fold away under them.
   useEffect(() => { if (bare) setExpanded(previous => previous[`tool:${call.id}`] ? previous : { ...previous, [`tool:${call.id}`]: true }); }, [bare, call.id, setExpanded]);
-  const { verb, subject, detail, mono, title } = describeCall(call);
+  const { verb, subject, detail, mono, title } = describeCall(call, tool);
   const status = tool?.status ?? 'pending';
   const failed = ['error', 'cancelled'].includes(status);
   const output = textOf(tool?.result);
+  const partialErrors = call.name === 'view_image' && !failed ? output.split('\n').filter(l => l.startsWith('Error (')).length : 0;
   const shownOutput = outputText(output);
   const images = useMemo(() => callImages(call, tool), [call, tool]);
   const a = call.arguments ?? {};
@@ -264,6 +270,7 @@ function ToolCall({ call, tool, bare = false }) {
         </FadeText>
         {stats && <span className="step-stats">{stats.added > 0 && <span className="plus">+{stats.added}</span>}{stats.removed > 0 && <span className="minus">−{stats.removed}</span>}</span>}
         {failed && <span className="step-failed">{status === 'cancelled' ? 'Cancelled' : 'Failed'}</span>}
+        {!failed && partialErrors > 0 && <span className="step-failed">{partialErrors} failed</span>}
         <Caret open={open} />
       </div>}
       {open && (
@@ -286,13 +293,13 @@ function ToolCall({ call, tool, bare = false }) {
             : call.name?.startsWith('mcp__') || call.name === 'skill'
             ? <div className="cc-structured-detail">
                 {Object.keys(a).length > 0 && <pre className="tool-command">{JSON.stringify(a, null, 2)}</pre>}
-                {images.length > 0 && <ImageStrip images={images} maxVisible={8} onOpenFile={sessionId ? openTarget : null} />}
+                {images.length > 0 && <ImageStrip images={images} maxVisible={8} onOpenFile={sessionId ? openTarget : null} onOpenPreview={pauseFollowing} />}
                 {output && <pre className={`tool-output boxed ${status === 'error' ? 'error' : ''}`}>{shownOutput}</pre>}
                 {!output && !images.length && status === 'running' && <div className="tool-running">Running…</div>}
               </div>
             : <>
                 {hunks.length > 0 && <EditDiff hunks={hunks} />}
-                {images.length > 0 && <ImageStrip images={images} maxVisible={8} onOpenFile={sessionId ? openTarget : null} />}
+                {images.length > 0 && <ImageStrip images={images} maxVisible={8} onOpenFile={sessionId ? openTarget : null} onOpenPreview={pauseFollowing} />}
                 {output && call.name !== 'write' && (call.name !== 'edit' || status === 'error') && <pre className={`tool-output boxed ${status === 'error' ? 'error' : ''}`}>{shownOutput}</pre>}
                 {!output && !images.length && status === 'running' && <div className="tool-running">Running…</div>}
               </>}
@@ -308,17 +315,17 @@ function ToolGroup({ calls, tools, live, behind = false }) {
   const background = behind && calls.some(c => tools[c.id]?.status === 'running');
   const failed = calls.filter(c => tools[c.id]?.status === 'error').length;
   const [open, setOpen] = useDisclosure(calls.map(c => `group:tool:${c.id}`));
-  const { onOpenFile, sessionId } = useContext(DisclosureContext);
+  const { onOpenFile, sessionId, pauseFollowing } = useContext(DisclosureContext);
   const groupImages = useMemo(() => calls.flatMap(c => callImages(c, tools[c.id])), [calls, tools]);
   const openTarget = path => onOpenFile ? onOpenFile(path) : window.dispatchEvent(new CustomEvent('iris:open-file', { detail: path }));
   return (
     <div className="tool-group">
       <button className="tool-group-head" onClick={() => setOpen(o => !o)}>
-        <span className={running && !background ? 'shimmer' : undefined}>{toolSummary(calls)}{background && <span className="group-still">, still running</span>}</span>
+        <span className={running && !background ? 'shimmer' : undefined}>{toolSummary(calls, tools)}{background && <span className="group-still">, still running</span>}</span>
         {failed > 0 && <span className="tool-failed">{failed} failed</span>}
         <Icon name={open ? 'caretDown' : 'caretRight'} size={14} />
       </button>
-      {!open && groupImages.length > 0 && <ImageStrip images={groupImages} onOpenFile={sessionId ? openTarget : null} />}
+      {!open && groupImages.length > 0 && <ImageStrip images={groupImages} onOpenFile={sessionId ? openTarget : null} onOpenPreview={pauseFollowing} />}
       {open && <div className="tool-group-body">{calls.map(call => <ToolCall key={call.id} call={call} tool={tools[call.id]} />)}</div>}
     </div>
   );
@@ -388,10 +395,15 @@ function ThoughtText({ text, sessionId, historyRef, id }) {
 // step is then not what is happening now: it says it is still running, and the line under the turn names it.
 const WorkGroup = memo(function WorkGroup({ items, tools, live, behind = false }) {
   const [open, setOpen] = useDisclosure(groupIds(items));
-  const { onOpenFile, onFileContextMenu, sessionId } = useContext(DisclosureContext);
+  const { onOpenFile, onFileContextMenu, sessionId, pauseFollowing } = useContext(DisclosureContext);
   const calls = useMemo(() => items.flatMap(i => i.kind === 'tools' ? i.calls : []), [items]);
   const running = items.some(i => i.streaming) || calls.some(c => tools[c.id]?.status === 'running' || (!tools[c.id] && live));
-  const failed = calls.filter(c => tools[c.id]?.status === 'error').length;
+  const failed = calls.reduce((n, c) => {
+    const t = tools[c.id];
+    if (t?.status === 'error') return n + 1;
+    if (c.name === 'view_image' && t?.status === 'done') return n + textOf(t.result).split('\n').filter(l => l.startsWith('Error (')).length;
+    return n;
+  }, 0);
   const thinkMs = items.reduce((n, i) => n + (i.kind === 'thinking' ? i.durationMs ?? 0 : 0), 0);
   const groupChanges = useMemo(() => changesOf([{ role: 'assistant', content: calls }], tools), [calls, tools]);
   const edits = useMemo(() => calls.reduce((t, c) => {
@@ -399,13 +411,13 @@ const WorkGroup = memo(function WorkGroup({ items, tools, live, behind = false }
     const s = liveCallStats(c);
     return s ? { added: t.added + s.added, removed: t.removed + s.removed } : t;
   }, { added: 0, removed: 0 }), [calls, tools]);
-  const only = calls.length === 1 ? describeCall(calls[0]) : null;
   const onlyCall = calls.length === 1 ? calls[0] : null;
+  const only = onlyCall ? describeCall(onlyCall, tools[onlyCall.id]) : null;
   const onlyViewPath = onlyCall?.name === 'view_image' && viewImagePaths(onlyCall.arguments).length === 1 ? viewImagePaths(onlyCall.arguments)[0] : null;
   const onlyFile = onlyCall && tools[onlyCall.id]?.status !== 'error'
     ? (['read', 'edit', 'write'].includes(onlyCall.name) ? onlyCall.arguments?.path : onlyViewPath) : null;
   const groupImages = useMemo(() => calls.flatMap(c => callImages(c, tools[c.id])), [calls, tools]);
-  const summary = (only && !only.mono && !only.raw ? [only.verb, only.subject].filter(Boolean).join(' ') : toolSummary(calls)) || (running ? '' : thoughtLabel(thinkMs));
+  const summary = (only && !only.mono && !only.raw ? [only.verb, only.subject].filter(Boolean).join(' ') : toolSummary(calls, tools)) || (running ? '' : thoughtLabel(thinkMs));
   const latest = items.at(-1);
   const thinkingNow = running && latest?.kind === 'thinking' && latest.streaming;
   // While a step runs, the line names it ("Running make check"): a long command otherwise reads as the agent
@@ -428,7 +440,7 @@ const WorkGroup = memo(function WorkGroup({ items, tools, live, behind = false }
             step's line coming and going there made the end of the conversation jump with every short command.) */}
         <FadeText className={`group-summary ${running && !background ? 'shimmer' : ''}`}>
           {thinkingNow ? (firstLine(latest.text) || 'Thinking')
-            : background ? <>{only ? [only.verb, only.subject].filter(Boolean).join(' ') : toolSummary(calls)}<span className="group-still">{only ? ', still running' : `, ${stillRunning} still running`}</span></>
+            : background ? <>{only ? [only.verb, only.subject].filter(Boolean).join(' ') : toolSummary(calls, tools)}<span className="group-still">{only ? ', still running' : `, ${stillRunning} still running`}</span></>
             : nowText ? <>{nowText}{othersRunning > 0 && <span className="group-also"> · {othersRunning} more running</span>}</>
             : onlyFile && only?.verb ? <>
                 <span>{only.verb} </span>
@@ -458,7 +470,7 @@ const WorkGroup = memo(function WorkGroup({ items, tools, live, behind = false }
           <Icon name="fileDiff" size={12} />
         </button>
       )}
-      {!open && groupImages.length > 0 && <ImageStrip images={groupImages} onOpenFile={sessionId ? openTarget : null} />}
+      {!open && groupImages.length > 0 && <ImageStrip images={groupImages} onOpenFile={sessionId ? openTarget : null} onOpenPreview={pauseFollowing} />}
       {open && <WorkSteps items={items} calls={calls} tools={tools} />}
     </div>
   );

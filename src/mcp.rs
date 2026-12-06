@@ -406,7 +406,7 @@ impl Servers {
         arguments: Value,
     ) -> Result<(String, Vec<Image>, bool), String> {
         const IMAGE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
-        const MAX_IMAGE_CHARS: usize = 7_000_000;
+        const MAX_MCP_BASE64_CHARS: usize = 40_000_000; // ~30 MB raw before resize
         const MAX_MCP_IMAGES: usize = 8;
 
         let server = self
@@ -431,24 +431,49 @@ impl Servers {
         .map_err(|_| "the tool took too long".to_string())??;
         let mut text: Vec<String> = Vec::new();
         let mut images: Vec<Image> = Vec::new();
+        let mut total_img_bytes = 0usize;
         for part in result["content"].as_array().into_iter().flatten() {
             match part["type"].as_str() {
                 Some("text") => text.push(part["text"].as_str().unwrap_or_default().to_string()),
                 Some("image") => {
-                    let mime = part["mimeType"].as_str().unwrap_or_default();
+                    let mime = part["mimeType"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .trim()
+                        .to_ascii_lowercase();
                     let data = part["data"].as_str().unwrap_or_default();
-                    if IMAGE_TYPES.contains(&mime)
-                        && !data.is_empty()
-                        && data.len() <= MAX_IMAGE_CHARS
-                        && images.len() < MAX_MCP_IMAGES
+                    if !IMAGE_TYPES.contains(&mime.as_str())
+                        || data.is_empty()
+                        || data.len() > MAX_MCP_BASE64_CHARS
+                        || images.len() >= MAX_MCP_IMAGES
                     {
-                        images.push(Image {
-                            media_type: mime.to_string(),
-                            data: data.to_string(),
-                            label: Some(format!("{tool} image {}", images.len() + 1)),
-                        });
-                    } else {
                         text.push(format!("[image content ({mime}) omitted]"));
+                        continue;
+                    }
+                    let label = format!("{tool} image {}", images.len() + 1);
+                    let raw = data.to_string();
+                    let decoded = tokio::task::spawn_blocking(move || {
+                        let bytes = crate::util::decode_base64_strict(&raw)
+                            .ok_or_else(|| "invalid base64 image payload".to_string())?;
+                        crate::tools::files::decode_and_normalize_image(
+                            &bytes,
+                            &label,
+                            crate::tools::files::MAX_IMAGE_SIDE,
+                        )
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(format!("image validation failed: {e}")));
+                    match decoded {
+                        Ok((_, image, size)) if total_img_bytes + size <= 8 * 1024 * 1024 => {
+                            total_img_bytes += size;
+                            images.push(image);
+                        }
+                        Ok(_) => {
+                            text.push(format!("[image content ({mime}) omitted: batch limit]"))
+                        }
+                        Err(reason) => {
+                            text.push(format!("[invalid image content omitted: {reason}]"))
+                        }
                     }
                 }
                 Some(other) => text.push(format!("[{other} content that Iris does not show]")),

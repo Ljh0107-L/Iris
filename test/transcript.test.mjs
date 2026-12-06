@@ -196,4 +196,18 @@ test('toolStates preserves tool result images and toolSummary describes single a
     { name: 'read', arguments: { path: 'src/app.js' } },
     { name: 'view_image', arguments: { paths: ['a.png', 'b.png'] } },
   ]), 'Read app.js, viewed 2 images');
+
+  // Completed reads classify by actual returned images (not file extension), and partial view_image uses loaded count.
+  assert.equal(toolSummary(
+    [{ id: 'r1', name: 'read', arguments: { path: 'screenshot' } }],
+    { r1: { status: 'done', result: { content: [], images: [{ data: 'AA', mimeType: 'image/png', label: 'screenshot' }] } } },
+  ), 'Viewed screenshot');
+  assert.equal(toolSummary(
+    [{ id: 'r2', name: 'read', arguments: { path: 'notes.png' } }],
+    { r2: { status: 'done', result: { content: [{ type: 'text', text: '1\thello' }] } } },
+  ), 'Read notes.png');
+  assert.equal(toolSummary(
+    [{ id: 'v1', name: 'view_image', arguments: { paths: ['missing.png', 'ok.png'] } }],
+    { v1: { status: 'done', result: { content: [], images: [{ data: 'AA', mimeType: 'image/png', label: 'ok.png' }] } } },
+  ), 'Viewed ok.png');
 });

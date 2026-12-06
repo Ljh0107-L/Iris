@@ -651,26 +651,30 @@ fn tool_result_images_serialize_across_all_four_protocols() {
         max_output_tokens: 512,
     };
 
-    // 1. Anthropic Messages: tool_result.content array with text + image blocks.
+    // 1. Anthropic Messages: tool_result.content array with summary + labeled image blocks.
     let ant = build_request(&make_provider(Protocol::Anthropic, true), None, &ctx);
     let ant_content = ant.body["messages"][2]["content"][0]["content"]
         .as_array()
         .expect("anthropic multimodal tool_result content");
-    assert_eq!(ant_content.len(), 3);
+    assert_eq!(ant_content.len(), 5);
     assert_eq!(ant_content[0]["type"], "text");
-    assert_eq!(ant_content[1]["source"]["data"], "AAAA");
-    assert_eq!(ant_content[2]["source"]["data"], "BBBB");
+    assert_eq!(ant_content[1]["text"], "[Image: a.png]");
+    assert_eq!(ant_content[2]["source"]["data"], "AAAA");
+    assert_eq!(ant_content[3]["text"], "[Image: b.png]");
+    assert_eq!(ant_content[4]["source"]["data"], "BBBB");
 
-    // 2. OpenAI Responses: function_call_output.output array with input_text + input_image.
+    // 2. OpenAI Responses: function_call_output.output array with summary + labeled input_image.
     let resp = build_request(&make_provider(Protocol::OpenaiResponses, true), None, &ctx);
     let resp_out = resp.body["input"][2]["output"]
         .as_array()
         .expect("responses multimodal function_call_output");
-    assert_eq!(resp_out.len(), 3);
+    assert_eq!(resp_out.len(), 5);
     assert_eq!(resp_out[0]["type"], "input_text");
-    assert_eq!(resp_out[1]["type"], "input_image");
-    assert_eq!(resp_out[1]["image_url"], "data:image/png;base64,AAAA");
-    assert_eq!(resp_out[2]["image_url"], "data:image/png;base64,BBBB");
+    assert_eq!(resp_out[1]["text"], "[Image: a.png]");
+    assert_eq!(resp_out[2]["type"], "input_image");
+    assert_eq!(resp_out[2]["image_url"], "data:image/png;base64,AAAA");
+    assert_eq!(resp_out[3]["text"], "[Image: b.png]");
+    assert_eq!(resp_out[4]["image_url"], "data:image/png;base64,BBBB");
 
     // 3. Gemini: functionResponse turn + trailing user turn with labeled inlineData.
     let gem = build_request(&make_provider(Protocol::Gemini, true), None, &ctx);
@@ -767,5 +771,80 @@ fn tool_result_images_serialize_across_all_four_protocols() {
         body_str.contains("IMG03") && body_str.contains("IMG14"),
         "newest 12 images kept"
     );
-    assert!(body_str.contains("earlier image omitted from request context"));
+    assert!(body_str.contains("earlier image: img0.png omitted from request context"));
+
+    // 7. Fresh unobserved parallel tool calls (e.g. two 8-image calls = 16 images) are
+    //    never evicted before the model gets to observe them once.
+    let make_fresh_imgs = |prefix: &str| -> Vec<Image> {
+        (0..8)
+            .map(|i| Image {
+                media_type: "image/png".into(),
+                data: format!("{prefix}{i}"),
+                label: Some(format!("{prefix}_{i}.png")),
+            })
+            .collect()
+    };
+    let fresh_history = vec![
+        Entry::User {
+            text: "inspect 16 images".into(),
+            kind: UserKind::Input,
+            batch: 0,
+            images: Vec::new(),
+            sender: None,
+        },
+        Entry::Assistant(Assistant {
+            protocol: Protocol::Anthropic,
+            model: "m1".into(),
+            blocks: vec![
+                Block::tool_call(
+                    ToolCall {
+                        id: "f1".into(),
+                        name: "view_image".into(),
+                        arguments: "{}".into(),
+                    },
+                    None,
+                ),
+                Block::tool_call(
+                    ToolCall {
+                        id: "f2".into(),
+                        name: "view_image".into(),
+                        arguments: "{}".into(),
+                    },
+                    None,
+                ),
+            ],
+            stop: StopReason::ToolUse,
+            interrupted: false,
+            metrics: None,
+        }),
+        Entry::ToolResult {
+            call_id: "f1".into(),
+            name: "view_image".into(),
+            output: "batch 1".into(),
+            is_error: false,
+            batch: 1,
+            images: make_fresh_imgs("FRESH_A"),
+        },
+        Entry::ToolResult {
+            call_id: "f2".into(),
+            name: "view_image".into(),
+            output: "batch 2".into(),
+            is_error: false,
+            batch: 1,
+            images: make_fresh_imgs("FRESH_B"),
+        },
+    ];
+    let fresh_req = build_request(
+        &make_provider(Protocol::Anthropic, true),
+        None,
+        &RequestContext {
+            system: "",
+            tools: &[],
+            history: &fresh_history,
+            session_id: "s-fresh",
+            max_output_tokens: 512,
+        },
+    );
+    let fresh_str = fresh_req.body.to_string();
+    assert!(fresh_str.contains("FRESH_A0") && fresh_str.contains("FRESH_B7"));
 }

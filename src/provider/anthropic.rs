@@ -67,11 +67,16 @@ fn messages(history: &[Entry], allow_images: bool) -> Vec<Value> {
                 let tool_content = if images.is_empty() || !allow_images {
                     json!(output)
                 } else {
-                    let mut blocks = Vec::with_capacity(images.len() + 1);
+                    let multi = images.len() > 1;
+                    let mut blocks = Vec::with_capacity(images.len() * 2 + 1);
                     if !output.is_empty() {
                         blocks.push(json!({"type": "text", "text": output}));
                     }
                     for image in images {
+                        if multi && let Some(label) = &image.label {
+                            blocks
+                                .push(json!({"type": "text", "text": format!("[Image: {label}]")}));
+                        }
                         blocks.push(json!({"type": "image", "source": {
                             "type": "base64",
                             "media_type": image.media_type,

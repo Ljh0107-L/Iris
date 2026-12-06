@@ -23,16 +23,21 @@ export function ImagePreview({ src, alt = 'Image', onOpen }) {
 }
 
 /** Compact thumbnail strip for one or many images viewed by the Agent, with a multi-image lightbox. */
-export function ImageStrip({ images, maxVisible = 6, onOpenFile = null }) {
+export function ImageStrip({ images, maxVisible = 6, onOpenFile = null, onOpenPreview = null }) {
   const valid = (images ?? []).filter(img => SAFE_IMAGE.test(img?.src ?? ''));
   const [index, setIndex] = useState(null);
-  const open = index !== null && valid[index];
+  const activeIndex = index !== null && valid.length > 0 ? Math.min(index, valid.length - 1) : null;
+  const open = activeIndex !== null && valid[activeIndex];
+  const openAt = i => { onOpenPreview?.(); setIndex(i); };
 
   useEffect(() => {
     if (!open || valid.length <= 1) return;
     const onKey = e => {
-      if (e.key === 'ArrowLeft') { e.preventDefault(); setIndex(i => (i == null ? null : (i - 1 + valid.length) % valid.length)); }
-      else if (e.key === 'ArrowRight') { e.preventDefault(); setIndex(i => (i == null ? null : (i + 1) % valid.length)); }
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      const tag = document.activeElement?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || document.activeElement?.isContentEditable) return;
+      if (e.key === 'ArrowLeft') { e.preventDefault(); setIndex(i => (i == null ? null : (Math.min(i, valid.length - 1) - 1 + valid.length) % valid.length)); }
+      else if (e.key === 'ArrowRight') { e.preventDefault(); setIndex(i => (i == null ? null : (Math.min(i, valid.length - 1) + 1) % valid.length)); }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
@@ -41,10 +46,10 @@ export function ImageStrip({ images, maxVisible = 6, onOpenFile = null }) {
   if (!valid.length) return null;
   const shown = valid.slice(0, maxVisible);
   const overflow = valid.length - shown.length;
-  const current = open ? valid[index] : null;
-  const currentName = current ? shortName(current.label || current.alt || `Image ${index + 1}`) : '';
+  const current = open ? valid[activeIndex] : null;
+  const currentName = current ? shortName(current.label || current.alt || `Image ${activeIndex + 1}`) : '';
   const modalTitle = current
-    ? (valid.length > 1 ? `${index + 1} / ${valid.length} · ${currentName}` : currentName)
+    ? (valid.length > 1 ? `${activeIndex + 1} / ${valid.length} · ${currentName}` : currentName)
     : '';
 
   return <>
@@ -54,7 +59,7 @@ export function ImageStrip({ images, maxVisible = 6, onOpenFile = null }) {
         return (
           <button key={i} type="button" role="listitem" className="tool-image-card"
             title={img.label || cap} aria-label={`View image: ${cap}`}
-            onClick={e => { e.stopPropagation(); setIndex(i); }}>
+            onClick={e => { e.stopPropagation(); openAt(i); }}>
             <img src={img.src} alt={img.alt || cap} loading="lazy" />
             <span className="tool-image-cap">{cap}</span>
           </button>
@@ -63,7 +68,7 @@ export function ImageStrip({ images, maxVisible = 6, onOpenFile = null }) {
       {overflow > 0 && (
         <button type="button" className="tool-image-more"
           title={`View all ${valid.length} images`} aria-label={`View ${overflow} more images`}
-          onClick={e => { e.stopPropagation(); setIndex(maxVisible); }}>
+          onClick={e => { e.stopPropagation(); openAt(maxVisible); }}>
           +{overflow}
         </button>
       )}
@@ -73,14 +78,14 @@ export function ImageStrip({ images, maxVisible = 6, onOpenFile = null }) {
         <div className="image-lightbox-stage">
           {valid.length > 1 && (
             <button type="button" className="image-lightbox-nav prev" aria-label="Previous image"
-              onClick={() => setIndex(i => (i - 1 + valid.length) % valid.length)}>
+              onClick={() => setIndex(i => (Math.min(i ?? 0, valid.length - 1) - 1 + valid.length) % valid.length)}>
               <Icon name="back" size={18} />
             </button>
           )}
           <div className="image-lightbox"><img src={current.src} alt={current.alt || currentName} /></div>
           {valid.length > 1 && (
             <button type="button" className="image-lightbox-nav next" aria-label="Next image"
-              onClick={() => setIndex(i => (i + 1) % valid.length)}>
+              onClick={() => setIndex(i => (Math.min(i ?? 0, valid.length - 1) + 1) % valid.length)}>
               <Icon name="chevronRight" size={18} />
             </button>
           )}
@@ -98,7 +103,7 @@ export function ImageStrip({ images, maxVisible = 6, onOpenFile = null }) {
             {valid.length > 1 && (
               <div className="image-lightbox-thumbs">
                 {valid.map((img, i) => (
-                  <button key={i} type="button" className={`image-lightbox-thumb ${i === index ? 'active' : ''}`}
+                  <button key={i} type="button" className={`image-lightbox-thumb ${i === activeIndex ? 'active' : ''}`}
                     title={img.label || shortName(img.alt)} aria-label={`Show image ${i + 1}`}
                     onClick={() => setIndex(i)}>
                     <img src={img.src} alt="" />

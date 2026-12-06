@@ -124,6 +124,54 @@ pub fn decode_base64(text: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Strict RFC 4648 base64 decoder (ignores ASCII whitespace, rejects malformed padding/lengths).
+pub fn decode_base64_strict(text: &str) -> Option<Vec<u8>> {
+    let clean: Vec<u8> = text.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if clean.is_empty() || !clean.len().is_multiple_of(4) {
+        return None;
+    }
+    let val = |b: u8| -> Option<u32> {
+        match b {
+            b'A'..=b'Z' => Some(u32::from(b - b'A')),
+            b'a'..=b'z' => Some(u32::from(b - b'a' + 26)),
+            b'0'..=b'9' => Some(u32::from(b - b'0' + 52)),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity(clean.len() / 4 * 3);
+    let (chunks, _) = clean.as_chunks::<4>();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let last = idx + 1 == chunks.len();
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        if chunk[2] == b'=' {
+            if !last || chunk[3] != b'=' || (b & 0x0F) != 0 {
+                return None;
+            }
+            out.push(((a << 2) | (b >> 4)) as u8);
+        } else if chunk[3] == b'=' {
+            if !last {
+                return None;
+            }
+            let c = val(chunk[2])?;
+            if (c & 0x03) != 0 {
+                return None;
+            }
+            out.push(((a << 2) | (b >> 4)) as u8);
+            out.push((((b & 0x0F) << 4) | (c >> 2)) as u8);
+        } else {
+            let c = val(chunk[2])?;
+            let d = val(chunk[3])?;
+            out.push(((a << 2) | (b >> 4)) as u8);
+            out.push((((b & 0x0F) << 4) | (c >> 2)) as u8);
+            out.push((((c & 0x03) << 6) | d) as u8);
+        }
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -141,5 +189,19 @@ mod tests {
         let cut = truncate_middle(&"abcdefghij".repeat(10), 10).unwrap();
         assert!(cut.starts_with("abcde") && cut.ends_with("fghij"));
         assert!(cut.contains("90 characters omitted"));
+    }
+
+    #[test]
+    fn strict_base64_validates_padding_and_characters() {
+        for text in ["a", "ab", "abc", "hello world"] {
+            assert_eq!(
+                decode_base64_strict(&base64(text.as_bytes())).unwrap(),
+                text.as_bytes()
+            );
+        }
+        assert!(decode_base64_strict("").is_none());
+        assert!(decode_base64_strict("!!!").is_none());
+        assert!(decode_base64_strict("AA=").is_none());
+        assert!(decode_base64_strict("AA=A").is_none());
     }
 }

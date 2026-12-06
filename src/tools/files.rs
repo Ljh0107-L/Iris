@@ -1,11 +1,14 @@
 //! Reading, writing and editing files. A change the user made after the model
 //! read a file is never silently overwritten.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+
+use image::ImageDecoder;
+use tokio_util::sync::CancellationToken;
 
 use crate::message::Image;
 use crate::tools::ToolOutput;
@@ -24,9 +27,13 @@ const PNG_KEEP_BYTES: usize = 512 * 1024;
 const MAX_ENCODED_IMAGE_BYTES: usize = 3_500_000;
 /// Hard ceiling per encoded image after fallback compression.
 const MAX_HARD_IMAGE_BYTES: usize = 5 * 1024 * 1024;
-const MAX_TOTAL_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
+/// Combined binary cap per `view_image` call (8 MiB binary ≈ 10.7 MiB base64 < 12 MiB wire budget).
+const MAX_TOTAL_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
+/// Decoded image memory cap to guard against decompression bombs.
+const MAX_DECODED_IMAGE_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_DECODED_IMAGE_DIM: u32 = 20_000;
 /// Longest-edge pixel cap aligned with multimodal vision sweet spot (1568px).
-const MAX_IMAGE_SIDE: u32 = 1568;
+pub const MAX_IMAGE_SIDE: u32 = 1568;
 pub const MAX_IMAGES_PER_CALL: usize = 8;
 
 /// What the model has seen of each file in this process.
@@ -85,80 +92,17 @@ fn load(path: &Path) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|_| format!("{} is not valid UTF-8", path.display()))
 }
 
-fn image_media_type(header: &[u8]) -> Option<&'static str> {
+fn image_media_type(header: &[u8]) -> Option<(&'static str, image::ImageFormat)> {
     if header.len() >= 8 && &header[..8] == b"\x89PNG\r\n\x1a\n" {
-        Some("image/png")
+        Some(("image/png", image::ImageFormat::Png))
     } else if header.len() >= 3 && header[0] == 0xFF && header[1] == 0xD8 && header[2] == 0xFF {
-        Some("image/jpeg")
+        Some(("image/jpeg", image::ImageFormat::Jpeg))
     } else if header.len() >= 6 && (&header[..6] == b"GIF87a" || &header[..6] == b"GIF89a") {
-        Some("image/gif")
+        Some(("image/gif", image::ImageFormat::Gif))
     } else if header.len() >= 12 && &header[..4] == b"RIFF" && &header[8..12] == b"WEBP" {
-        Some("image/webp")
+        Some(("image/webp", image::ImageFormat::WebP))
     } else {
         None
-    }
-}
-
-fn image_dimensions(media_type: &str, bytes: &[u8]) -> Option<(u32, u32)> {
-    match media_type {
-        "image/png" if bytes.len() >= 24 => Some((
-            u32::from_be_bytes(bytes[16..20].try_into().ok()?),
-            u32::from_be_bytes(bytes[20..24].try_into().ok()?),
-        )),
-        "image/gif" if bytes.len() >= 10 => Some((
-            u32::from(u16::from_le_bytes(bytes[6..8].try_into().ok()?)),
-            u32::from(u16::from_le_bytes(bytes[8..10].try_into().ok()?)),
-        )),
-        "image/jpeg" => {
-            let mut i = 2usize;
-            while i + 4 <= bytes.len() {
-                while i < bytes.len() && bytes[i] == 0xFF {
-                    i += 1;
-                }
-                if i >= bytes.len() {
-                    break;
-                }
-                let marker = bytes[i];
-                i += 1;
-                if matches!(marker, 0xD8 | 0xD9 | 0x01) || (0xD0..=0xD7).contains(&marker) {
-                    continue;
-                }
-                if i + 2 > bytes.len() {
-                    break;
-                }
-                let seg_len = usize::from(u16::from_be_bytes([bytes[i], bytes[i + 1]]));
-                if seg_len < 2 || i + seg_len > bytes.len() {
-                    break;
-                }
-                let is_sof =
-                    (0xC0..=0xCF).contains(&marker) && !matches!(marker, 0xC4 | 0xC8 | 0xCC);
-                if is_sof && i + 7 <= bytes.len() {
-                    let h = u32::from(u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]));
-                    let w = u32::from(u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]));
-                    return Some((w, h));
-                }
-                i += seg_len;
-            }
-            None
-        }
-        "image/webp" if bytes.len() >= 30 => match &bytes[12..16] {
-            b"VP8X" => {
-                let w = u32::from_le_bytes([bytes[24], bytes[25], bytes[26], 0]) + 1;
-                let h = u32::from_le_bytes([bytes[27], bytes[28], bytes[29], 0]) + 1;
-                Some((w, h))
-            }
-            b"VP8 " => {
-                let w = u32::from(u16::from_le_bytes([bytes[26], bytes[27]]) & 0x3FFF);
-                let h = u32::from(u16::from_le_bytes([bytes[28], bytes[29]]) & 0x3FFF);
-                Some((w, h))
-            }
-            b"VP8L" => {
-                let v = u32::from_le_bytes(bytes[21..25].try_into().ok()?);
-                Some(((v & 0x3FFF) + 1, ((v >> 14) & 0x3FFF) + 1))
-            }
-            _ => None,
-        },
-        _ => None,
     }
 }
 
@@ -172,11 +116,15 @@ fn format_bytes(size: usize) -> String {
     }
 }
 
+/// Checks regular-file metadata BEFORE opening so FIFOs/named pipes/devices never block.
 fn peek_image_media_type(path: &Path) -> Option<&'static str> {
+    if !std::fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
     let mut file = std::fs::File::open(path).ok()?;
     let mut header = [0u8; 16];
     let n = file.read(&mut header).ok()?;
-    image_media_type(&header[..n])
+    image_media_type(&header[..n]).map(|(media, _)| media)
 }
 
 fn encode_png(img: &image::DynamicImage) -> Result<Vec<u8>, String> {
@@ -186,8 +134,27 @@ fn encode_png(img: &image::DynamicImage) -> Result<Vec<u8>, String> {
     Ok(buf.into_inner())
 }
 
+/// Composites any alpha channel onto a clean white background before JPEG encoding so
+/// transparent plots/diagrams never turn black or expose uninitialized RGB beneath alpha.
+fn composite_on_white(img: &image::DynamicImage) -> image::RgbImage {
+    if !img.color().has_alpha() {
+        return img.to_rgb8();
+    }
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    let mut rgb = image::RgbImage::new(w, h);
+    for (dst, src) in rgb.pixels_mut().zip(rgba.pixels()) {
+        let a = u16::from(src[3]);
+        let inv = 255 - a;
+        dst[0] = ((u16::from(src[0]) * a + 255 * inv + 127) / 255) as u8;
+        dst[1] = ((u16::from(src[1]) * a + 255 * inv + 127) / 255) as u8;
+        dst[2] = ((u16::from(src[2]) * a + 255 * inv + 127) / 255) as u8;
+    }
+    rgb
+}
+
 fn encode_jpeg(img: &image::DynamicImage, quality: u8) -> Result<Vec<u8>, String> {
-    let rgb = img.to_rgb8();
+    let rgb = composite_on_white(img);
     let mut buf = Vec::new();
     let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, quality);
     encoder
@@ -219,6 +186,94 @@ fn encode_resized(
     Ok(("image/jpeg", smaller))
 }
 
+/// Strictly decodes, validates (with decompression-bomb limits), applies EXIF orientation,
+/// normalizes GIFs to PNG for cross-provider compatibility, and downscales oversized images.
+pub fn decode_and_normalize_image(
+    raw_bytes: &[u8],
+    display_label: &str,
+    max_side: u32,
+) -> Result<(String, Image, usize), String> {
+    if raw_bytes.len() as u64 > MAX_RAW_IMAGE_BYTES {
+        return Err(format!(
+            "{display_label} is too large ({}; raw image limit is 30 MB): resize or crop it first",
+            format_bytes(raw_bytes.len())
+        ));
+    }
+    let (orig_media, format) = image_media_type(raw_bytes).ok_or_else(|| {
+        format!("{display_label} is not a supported image (PNG, JPEG, GIF, WebP)")
+    })?;
+
+    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(raw_bytes), format);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_DECODED_IMAGE_DIM);
+    limits.max_image_height = Some(MAX_DECODED_IMAGE_DIM);
+    limits.max_alloc = Some(MAX_DECODED_IMAGE_BYTES);
+    reader.limits(limits);
+
+    let mut decoder = reader
+        .into_decoder()
+        .map_err(|e| format!("{display_label} is not a valid readable image: {e}"))?;
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut decoded = image::DynamicImage::from_decoder(decoder)
+        .map_err(|e| format!("{display_label} could not be decoded: {e}"))?;
+    decoded.apply_orientation(orientation);
+
+    let (ow, oh) = (decoded.width(), decoded.height());
+    let is_gif = orig_media == "image/gif";
+    // Gemini does not accept `image/gif` and OpenAI rejects animated GIFs, so GIFs always
+    // normalize to a clean still PNG frame; upright compact PNG/JPEG/WebP pass through losslessly.
+    let needs_reencode = is_gif
+        || orientation != image::metadata::Orientation::NoTransforms
+        || ow > max_side
+        || oh > max_side
+        || raw_bytes.len() > PASSTHROUGH_IMAGE_BYTES;
+
+    let (media_type, bytes, (fw, fh), resized_from) = if !needs_reencode {
+        (orig_media, raw_bytes.to_vec(), (ow, oh), None)
+    } else {
+        let mut current = if ow > max_side || oh > max_side {
+            decoded.resize(max_side, max_side, image::imageops::FilterType::CatmullRom)
+        } else {
+            decoded
+        };
+        let prefer_jpeg = orig_media == "image/jpeg" && !current.color().has_alpha();
+        let (mut media, mut encoded) = encode_resized(&current, prefer_jpeg)?;
+        if encoded.len() > MAX_HARD_IMAGE_BYTES {
+            let half = (max_side / 2).max(512);
+            current = current.resize(half, half, image::imageops::FilterType::CatmullRom);
+            (media, encoded) = encode_resized(&current, true)?;
+        }
+        if encoded.len() > MAX_HARD_IMAGE_BYTES {
+            return Err(format!(
+                "{display_label} is still too large after resizing ({}; limit 5 MB)",
+                format_bytes(encoded.len())
+            ));
+        }
+        let dims = (current.width(), current.height());
+        let from = (dims.0 != ow || dims.1 != oh).then_some((ow, oh));
+        (media, encoded, dims, from)
+    };
+
+    let size = bytes.len();
+    let mut notes = vec![media_type.to_string(), format!("{fw}×{fh}")];
+    if is_gif {
+        notes.push("first frame from GIF".into());
+    }
+    if let Some((orig_w, orig_h)) = resized_from {
+        notes.push(format!("resized from {orig_w}×{orig_h}"));
+    }
+    notes.push(format_bytes(size));
+    let summary = format!("Image: {display_label} ({})", notes.join(", "));
+    let image = Image {
+        media_type: media_type.to_string(),
+        data: util::base64(&bytes),
+        label: Some(display_label.to_string()),
+    };
+    Ok((summary, image, size))
+}
+
 fn load_image_file(
     path: &Path,
     display_label: &str,
@@ -240,78 +295,7 @@ fn load_image_file(
         ));
     }
     let raw_bytes = std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
-    let orig_media = image_media_type(&raw_bytes).ok_or_else(|| {
-        format!(
-            "{} is not a supported image (PNG, JPEG, GIF, WebP)",
-            path.display()
-        )
-    })?;
-    let orig_dims = image_dimensions(orig_media, &raw_bytes);
-    let needs_resize = orig_dims.is_some_and(|(w, h)| w > max_side || h > max_side)
-        || raw_bytes.len() > PASSTHROUGH_IMAGE_BYTES;
-
-    let (media_type, bytes, final_dims, resized_from) = if !needs_resize {
-        (orig_media, raw_bytes, orig_dims, None)
-    } else {
-        match image::load_from_memory(&raw_bytes) {
-            Ok(decoded) => {
-                let (ow, oh) = (decoded.width(), decoded.height());
-                let mut current = if ow > max_side || oh > max_side {
-                    decoded.resize(max_side, max_side, image::imageops::FilterType::CatmullRom)
-                } else {
-                    decoded
-                };
-                let prefer_jpeg = orig_media == "image/jpeg" && !current.color().has_alpha();
-                let (mut media, mut encoded) = encode_resized(&current, prefer_jpeg)?;
-                if encoded.len() > MAX_HARD_IMAGE_BYTES {
-                    let half = (max_side / 2).max(512);
-                    current = current.resize(half, half, image::imageops::FilterType::CatmullRom);
-                    (media, encoded) = encode_resized(&current, true)?;
-                }
-                if encoded.len() > MAX_HARD_IMAGE_BYTES {
-                    return Err(format!(
-                        "{} is still too large after resizing ({}; limit 5 MB)",
-                        path.display(),
-                        format_bytes(encoded.len())
-                    ));
-                }
-                let (fw, fh) = (current.width(), current.height());
-                let from = (fw != ow || fh != oh).then_some((ow, oh));
-                (media, encoded, Some((fw, fh)), from)
-            }
-            Err(_) if raw_bytes.len() <= MAX_HARD_IMAGE_BYTES => {
-                (orig_media, raw_bytes, orig_dims, None)
-            }
-            Err(error) => {
-                return Err(format!(
-                    "{} could not be decoded for resizing: {error}",
-                    path.display()
-                ));
-            }
-        }
-    };
-
-    let size = bytes.len();
-    let summary = match (final_dims, resized_from) {
-        (Some((w, h)), Some((ow, oh))) => format!(
-            "Image: {display_label} ({media_type}, {w}×{h}, resized from {ow}×{oh}, {})",
-            format_bytes(size)
-        ),
-        (Some((w, h)), None) => format!(
-            "Image: {display_label} ({media_type}, {w}×{h}, {})",
-            format_bytes(size)
-        ),
-        (None, _) => format!(
-            "Image: {display_label} ({media_type}, {})",
-            format_bytes(size)
-        ),
-    };
-    let image = Image {
-        media_type: media_type.to_string(),
-        data: util::base64(&bytes),
-        label: Some(display_label.to_string()),
-    };
-    Ok((summary, image, size))
+    decode_and_normalize_image(&raw_bytes, display_label, max_side)
 }
 
 /// Reads a text file, or visually returns a PNG/JPEG/GIF/WebP image when the
@@ -341,37 +325,51 @@ pub fn read_or_image(
 }
 
 /// Loads one or more local image files (PNG, JPEG, GIF, WebP) for visual inspection.
-pub fn view_images(cwd: &Path, requested: &[String], allow_images: bool) -> ToolOutput {
+pub fn view_images(
+    cwd: &Path,
+    requested: &[String],
+    allow_images: bool,
+    stop: Option<&CancellationToken>,
+) -> ToolOutput {
     if !allow_images {
         return ToolOutput::error("the current model does not support images");
     }
-    if requested.is_empty() {
+    let mut unique: Vec<(String, PathBuf)> = Vec::new();
+    let mut seen_paths: HashSet<PathBuf> = HashSet::new();
+    for raw_path in requested {
+        if raw_path.trim().is_empty() {
+            continue;
+        }
+        let resolved = if Path::new(raw_path).is_absolute() {
+            PathBuf::from(raw_path)
+        } else {
+            cwd.join(raw_path)
+        };
+        if seen_paths.insert(resolved.clone()) {
+            unique.push((raw_path.clone(), resolved));
+        }
+    }
+    if unique.is_empty() {
         return ToolOutput::error("provide `path` or a non-empty `paths` array");
     }
-    if requested.len() > MAX_IMAGES_PER_CALL {
+    if unique.len() > MAX_IMAGES_PER_CALL {
         return ToolOutput::error(format!(
             "view at most {MAX_IMAGES_PER_CALL} images per call (got {})",
-            requested.len()
+            unique.len()
         ));
     }
     let mut lines = Vec::new();
     let mut images = Vec::new();
     let mut total_bytes = 0u64;
-    for raw_path in requested {
-        let trimmed = raw_path.trim();
-        if trimmed.is_empty() {
-            continue;
+    for (raw_path, resolved) in unique {
+        if stop.is_some_and(CancellationToken::is_cancelled) {
+            return ToolOutput::error(crate::tools::NOT_RUN);
         }
-        let resolved = if Path::new(trimmed).is_absolute() {
-            PathBuf::from(trimmed)
-        } else {
-            cwd.join(trimmed)
-        };
-        match load_image_file(&resolved, trimmed, MAX_IMAGE_SIDE) {
+        match load_image_file(&resolved, &raw_path, MAX_IMAGE_SIDE) {
             Ok((summary, image, size)) => {
                 if total_bytes + size as u64 > MAX_TOTAL_IMAGE_BYTES {
                     lines.push(format!(
-                        "Error ({trimmed}): combined image batch exceeds 16 MB limit"
+                        "Error ({raw_path}): combined image batch exceeds 8 MB limit"
                     ));
                     continue;
                 }
@@ -379,15 +377,11 @@ pub fn view_images(cwd: &Path, requested: &[String], allow_images: bool) -> Tool
                 lines.push(summary);
                 images.push(image);
             }
-            Err(error) => lines.push(format!("Error ({trimmed}): {error}")),
+            Err(error) => lines.push(format!("Error ({raw_path}): {error}")),
         }
     }
     if images.is_empty() {
-        ToolOutput::error(if lines.is_empty() {
-            "no valid image paths were provided".to_string()
-        } else {
-            lines.join("\n")
-        })
+        ToolOutput::error(lines.join("\n"))
     } else {
         ToolOutput::with_images(lines.join("\n"), images)
     }

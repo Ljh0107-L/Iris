@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::Value;
+use tokio::sync::Semaphore;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
 
@@ -332,19 +333,22 @@ pub fn summary(call: &ToolCall) -> String {
     line
 }
 
+/// Bounds concurrent CPU-heavy image decoding/resizing on blocking worker threads.
+static IMAGE_WORKERS: Semaphore = Semaphore::const_new(4);
+
 fn image_paths(arguments: &Value) -> Vec<String> {
     let mut out = Vec::new();
     if let Some(single) = arguments["path"].as_str()
         && !single.trim().is_empty()
     {
-        out.push(single.trim().to_string());
+        out.push(single.to_string());
     }
     if let Some(list) = arguments["paths"].as_array() {
         for item in list {
             if let Some(path) = item.as_str()
                 && !path.trim().is_empty()
             {
-                out.push(path.trim().to_string());
+                out.push(path.to_string());
             }
         }
     }
@@ -394,19 +398,44 @@ async fn dispatch(
     let allow_images = toolbox.model().0.supports_images();
     Ok(match call.name.as_str() {
         "read_file" => {
-            let raw_path = required(arguments, "path")?;
-            let resolved = resolve(&toolbox.cwd, raw_path);
-            files::read_or_image(
-                &toolbox.seen,
-                &resolved,
-                raw_path,
-                number("offset"),
-                number("limit"),
-                toolbox.max_output_chars,
-                allow_images,
-            )
+            let raw_path = required(arguments, "path")?.to_string();
+            let resolved = resolve(&toolbox.cwd, &raw_path);
+            let offset = number("offset");
+            let limit = number("limit");
+            let max_chars = toolbox.max_output_chars;
+            let toolbox_clone = toolbox.clone();
+            let _permit = tokio::select! {
+                _ = context.stop.cancelled() => return Ok(ToolOutput::error(NOT_RUN)),
+                permit = IMAGE_WORKERS.acquire() => permit.ok(),
+            };
+            tokio::task::spawn_blocking(move || {
+                files::read_or_image(
+                    &toolbox_clone.seen,
+                    &resolved,
+                    &raw_path,
+                    offset,
+                    limit,
+                    max_chars,
+                    allow_images,
+                )
+            })
+            .await
+            .unwrap_or_else(|e| ToolOutput::error(format!("read_file failed: {e}")))
         }
-        "view_image" => files::view_images(&toolbox.cwd, &image_paths(arguments), allow_images),
+        "view_image" => {
+            let paths = image_paths(arguments);
+            let cwd = toolbox.cwd.clone();
+            let stop = context.stop.clone();
+            let _permit = tokio::select! {
+                _ = context.stop.cancelled() => return Ok(ToolOutput::error(NOT_RUN)),
+                permit = IMAGE_WORKERS.acquire() => permit.ok(),
+            };
+            tokio::task::spawn_blocking(move || {
+                files::view_images(&cwd, &paths, allow_images, Some(&stop))
+            })
+            .await
+            .unwrap_or_else(|e| ToolOutput::error(format!("view_image failed: {e}")))
+        }
         "write_file" => {
             let (path, content) = (path()?, required(arguments, "content")?);
             toolbox
@@ -470,7 +499,8 @@ async fn dispatch(
                     Ok((text, images, is_error)) => {
                         let text = util::truncate_middle(&text, toolbox.max_output_chars)
                             .unwrap_or(text);
-                        let images = if allow_images { images } else { Vec::new() };
+                        // Keep images in ToolOutput for history/UI; provider wire prep strips
+                        // them cleanly when targeting a text-only (`images = false`) model.
                         ToolOutput { output: text, is_error, images }
                     }
                     Err(error) => ToolOutput::error(error),
