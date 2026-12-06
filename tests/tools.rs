@@ -439,6 +439,30 @@ async fn read_file_and_view_image_load_single_and_multiple_images() {
         .await;
     assert!(too_many.is_error && too_many.output.contains("at most 8"));
 
+    // Oversized images auto-scale cleanly: <= 2000px for single, <= 1568px for multi-image batches.
+    let big = image::RgbImage::from_pixel(2400, 1200, image::Rgb([40, 120, 200]));
+    big.save(f.temp.path().join("wide4k.png")).unwrap();
+    let single_big = f.call("read_file", json!({"path": "wide4k.png"})).await;
+    assert!(!single_big.is_error, "{}", single_big.output);
+    assert!(
+        single_big
+            .output
+            .contains("2000×1000, resized from 2400×1200"),
+        "{}",
+        single_big.output
+    );
+    let multi_big = f
+        .call("view_image", json!({"paths": ["wide4k.png", "plot.png"]}))
+        .await;
+    assert!(!multi_big.is_error, "{}", multi_big.output);
+    assert!(
+        multi_big
+            .output
+            .contains("1568×784, resized from 2400×1200"),
+        "{}",
+        multi_big.output
+    );
+
     let (mut provider, key) = f.context.toolbox.model();
     provider.model = "text-only".into();
     provider.models = vec![iris::config::Model {

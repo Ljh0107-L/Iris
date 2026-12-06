@@ -14,8 +14,16 @@ use crate::util;
 const DEFAULT_LINES: usize = 2000;
 const MAX_LINE_CHARS: usize = 2000;
 const MAX_FILE_BYTES: u64 = 20 * 1024 * 1024;
-const MAX_IMAGE_BYTES: u64 = 5 * 1024 * 1024;
+/// Raw image file size accepted from disk before downscaling.
+const MAX_RAW_IMAGE_BYTES: u64 = 30 * 1024 * 1024;
+/// Target encoded size per image sent to models / stored in history (matches composer-attach.js).
+const MAX_ENCODED_IMAGE_BYTES: usize = 3_500_000;
+/// Hard ceiling per encoded image after fallback compression.
+const MAX_HARD_IMAGE_BYTES: usize = 5 * 1024 * 1024;
 const MAX_TOTAL_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
+/// Longest-edge pixel cap: 2000px for a single image (matches composer), 1568px for multi-image batches.
+const MAX_SIDE_SINGLE: u32 = 2000;
+const MAX_SIDE_MULTI: u32 = 1568;
 pub const MAX_IMAGES_PER_CALL: usize = 8;
 
 /// What the model has seen of each file in this process.
@@ -168,7 +176,46 @@ fn peek_image_media_type(path: &Path) -> Option<&'static str> {
     image_media_type(&header[..n])
 }
 
-fn load_image_file(path: &Path, display_label: &str) -> Result<(String, Image, usize), String> {
+fn encode_png(img: &image::DynamicImage) -> Result<Vec<u8>, String> {
+    let mut buf = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut buf, image::ImageFormat::Png)
+        .map_err(|e| format!("failed to encode PNG: {e}"))?;
+    Ok(buf.into_inner())
+}
+
+fn encode_jpeg(img: &image::DynamicImage, quality: u8) -> Result<Vec<u8>, String> {
+    let rgb = img.to_rgb8();
+    let mut buf = Vec::new();
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, quality);
+    encoder
+        .encode_image(&rgb)
+        .map_err(|e| format!("failed to encode JPEG: {e}"))?;
+    Ok(buf)
+}
+
+fn encode_resized(
+    img: &image::DynamicImage,
+    prefer_jpeg: bool,
+) -> Result<(&'static str, Vec<u8>), String> {
+    if !prefer_jpeg {
+        let png = encode_png(img)?;
+        if png.len() <= MAX_ENCODED_IMAGE_BYTES {
+            return Ok(("image/png", png));
+        }
+    }
+    let jpg = encode_jpeg(img, 85)?;
+    if jpg.len() <= MAX_ENCODED_IMAGE_BYTES {
+        return Ok(("image/jpeg", jpg));
+    }
+    let smaller = encode_jpeg(img, 70)?;
+    Ok(("image/jpeg", smaller))
+}
+
+fn load_image_file(
+    path: &Path,
+    display_label: &str,
+    max_side: u32,
+) -> Result<(String, Image, usize), String> {
     let metadata =
         std::fs::metadata(path).map_err(|error| format!("{}: {error}", path.display()))?;
     if metadata.is_dir() {
@@ -177,28 +224,76 @@ fn load_image_file(path: &Path, display_label: &str) -> Result<(String, Image, u
     if !metadata.is_file() {
         return Err(format!("{} is not a regular file", path.display()));
     }
-    if metadata.len() > MAX_IMAGE_BYTES {
+    if metadata.len() > MAX_RAW_IMAGE_BYTES {
         return Err(format!(
-            "{} is too large ({}; image limit is 5 MB): resize or crop it first",
+            "{} is too large ({}; raw image limit is 30 MB): resize or crop it first",
             path.display(),
             format_bytes(metadata.len() as usize)
         ));
     }
-    let bytes = std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
-    let media_type = image_media_type(&bytes).ok_or_else(|| {
+    let raw_bytes = std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let orig_media = image_media_type(&raw_bytes).ok_or_else(|| {
         format!(
             "{} is not a supported image (PNG, JPEG, GIF, WebP)",
             path.display()
         )
     })?;
-    let dims = image_dimensions(media_type, &bytes);
+    let orig_dims = image_dimensions(orig_media, &raw_bytes);
+    let needs_resize = orig_dims.is_some_and(|(w, h)| w > max_side || h > max_side)
+        || raw_bytes.len() > MAX_ENCODED_IMAGE_BYTES;
+
+    let (media_type, bytes, final_dims, resized_from) = if !needs_resize {
+        (orig_media, raw_bytes, orig_dims, None)
+    } else {
+        match image::load_from_memory(&raw_bytes) {
+            Ok(decoded) => {
+                let (ow, oh) = (decoded.width(), decoded.height());
+                let mut current = if ow > max_side || oh > max_side {
+                    decoded.resize(max_side, max_side, image::imageops::FilterType::CatmullRom)
+                } else {
+                    decoded
+                };
+                let prefer_jpeg = orig_media == "image/jpeg" && !current.color().has_alpha();
+                let (mut media, mut encoded) = encode_resized(&current, prefer_jpeg)?;
+                if encoded.len() > MAX_HARD_IMAGE_BYTES {
+                    let half = (max_side / 2).max(512);
+                    current = current.resize(half, half, image::imageops::FilterType::CatmullRom);
+                    (media, encoded) = encode_resized(&current, true)?;
+                }
+                if encoded.len() > MAX_HARD_IMAGE_BYTES {
+                    return Err(format!(
+                        "{} is still too large after resizing ({}; limit 5 MB)",
+                        path.display(),
+                        format_bytes(encoded.len())
+                    ));
+                }
+                let (fw, fh) = (current.width(), current.height());
+                let from = (fw != ow || fh != oh).then_some((ow, oh));
+                (media, encoded, Some((fw, fh)), from)
+            }
+            Err(_) if raw_bytes.len() <= MAX_HARD_IMAGE_BYTES => {
+                (orig_media, raw_bytes, orig_dims, None)
+            }
+            Err(error) => {
+                return Err(format!(
+                    "{} could not be decoded for resizing: {error}",
+                    path.display()
+                ));
+            }
+        }
+    };
+
     let size = bytes.len();
-    let summary = match dims {
-        Some((w, h)) => format!(
+    let summary = match (final_dims, resized_from) {
+        (Some((w, h)), Some((ow, oh))) => format!(
+            "Image: {display_label} ({media_type}, {w}×{h}, resized from {ow}×{oh}, {})",
+            format_bytes(size)
+        ),
+        (Some((w, h)), None) => format!(
             "Image: {display_label} ({media_type}, {w}×{h}, {})",
             format_bytes(size)
         ),
-        None => format!(
+        (None, _) => format!(
             "Image: {display_label} ({media_type}, {})",
             format_bytes(size)
         ),
@@ -229,7 +324,7 @@ pub fn read_or_image(
                 path.display()
             ));
         }
-        return match load_image_file(path, display_label) {
+        return match load_image_file(path, display_label, MAX_SIDE_SINGLE) {
             Ok((summary, image, _)) => ToolOutput::with_images(summary, vec![image]),
             Err(error) => ToolOutput::error(error),
         };
@@ -251,6 +346,11 @@ pub fn view_images(cwd: &Path, requested: &[String], allow_images: bool) -> Tool
             requested.len()
         ));
     }
+    let max_side = if requested.len() > 1 {
+        MAX_SIDE_MULTI
+    } else {
+        MAX_SIDE_SINGLE
+    };
     let mut lines = Vec::new();
     let mut images = Vec::new();
     let mut total_bytes = 0u64;
@@ -264,7 +364,7 @@ pub fn view_images(cwd: &Path, requested: &[String], allow_images: bool) -> Tool
         } else {
             cwd.join(trimmed)
         };
-        match load_image_file(&resolved, trimmed) {
+        match load_image_file(&resolved, trimmed, max_side) {
             Ok((summary, image, size)) => {
                 if total_bytes + size as u64 > MAX_TOTAL_IMAGE_BYTES {
                     lines.push(format!(
