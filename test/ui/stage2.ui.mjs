@@ -124,6 +124,9 @@ test('model services, the Keychain, switching models, context and compaction', a
   assert.deepEqual([await on('Images'), await on('Fast'), await on('Ultrafast')], ['true', 'false', 'false']);
   assert.equal(await large.getByRole('switch', { name: 'Reasoning' }).count(), 0);
   await large.getByRole('switch', { name: 'Fast', exact: true }).click();
+  // Kept for this Mac: a conversation here goes on using it.
+  assert.equal(await on('Local only'), 'false');
+  await large.getByRole('switch', { name: 'Local only', exact: true }).click();
   // Every effort level is offered until it is taken away.
   const levels = large.getByRole('group', { name: 'Effort levels' }).getByRole('button');
   assert.deepEqual(await levels.allTextContents(), ['Low', 'Medium', 'High', 'Extra', 'Max']);
@@ -136,6 +139,7 @@ test('model services, the Keychain, switching models, context and compaction', a
   await shots(page, 'stage2-settings');
   const config = readFileSync(join(home, 'config.toml'), 'utf8');
   assert.ok(config.includes('[[providers.local.models]]') && !config.includes(secret));
+  assert.ok(config.includes('local_only = true'), config);
   assert.ok(existsSync(join(w.temp, 'test.keychain')));
   // Editing shows what was saved, and a second model typed by hand is kept.
   await added.getByRole('button', { name: 'Edit' }).click();

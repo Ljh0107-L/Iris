@@ -98,6 +98,9 @@ pub struct Model {
     pub fast: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ultrafast: bool,
+    /// Kept for this computer: hosts reached over SSH neither get nor use it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local_only: bool,
     /// Effort level to the value the service takes. An empty value says the
     /// model does not have the level.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -159,7 +162,8 @@ pub struct Limits {
     /// for heavy hidden reasoning, doubling on retries up to `idle_timeout_ms`).
     pub first_token_timeout_ms: u64,
     /// Optional override for max silence between meaningful deltas once output has
-    /// started (0 = automatic: 45 s standard, 90 s heavy thinking).
+    /// started (0 = automatic: 45 s standard, 90 s heavy streamed thinking,
+    /// `idle_timeout_ms` for heavy hidden reasoning).
     pub stream_idle_timeout_ms: u64,
     /// How much of a tool's output the model sees.
     pub tool_output_chars: usize,
@@ -214,12 +218,18 @@ impl Limits {
     }
 
     /// How long a stream may stall without meaningful deltas once output has begun.
-    pub fn stream_idle_timeout(&self, heavy_thinking: bool) -> Duration {
+    /// A model that thinks hard without showing it may pause between its words.
+    pub fn stream_idle_timeout(&self, heavy_thinking: bool, streams_thinking: bool) -> Duration {
         let idle = self.idle_timeout();
         if self.stream_idle_timeout_ms > 0 {
             return Duration::from_millis(self.stream_idle_timeout_ms).min(idle);
         }
-        Duration::from_secs(if heavy_thinking { 90 } else { 45 }).min(idle)
+        let secs = match (heavy_thinking, streams_thinking) {
+            (false, _) => 45,
+            (true, true) => 90,
+            (true, false) => return idle,
+        };
+        Duration::from_secs(secs).min(idle)
     }
 }
 
@@ -316,9 +326,20 @@ mod tests {
             limits.first_token_timeout(true, false, 0),
             Duration::from_secs(300)
         );
-        // Stream idle timeouts: 45s standard, 90s heavy thinking.
-        assert_eq!(limits.stream_idle_timeout(false), Duration::from_secs(45));
-        assert_eq!(limits.stream_idle_timeout(true), Duration::from_secs(90));
+        // Stream idle timeouts: 45s standard, 90s heavy streamed thinking, and
+        // the full ceiling where heavy thinking is hidden.
+        assert_eq!(
+            limits.stream_idle_timeout(false, false),
+            Duration::from_secs(45)
+        );
+        assert_eq!(
+            limits.stream_idle_timeout(true, true),
+            Duration::from_secs(90)
+        );
+        assert_eq!(
+            limits.stream_idle_timeout(true, false),
+            Duration::from_secs(300)
+        );
 
         // Lower idle_timeout_ms caps both phased timeouts cleanly.
         let tight = Limits {
@@ -329,7 +350,10 @@ mod tests {
             tight.first_token_timeout(false, false, 0),
             Duration::from_millis(400)
         );
-        assert_eq!(tight.stream_idle_timeout(true), Duration::from_millis(400));
+        assert_eq!(
+            tight.stream_idle_timeout(true, true),
+            Duration::from_millis(400)
+        );
 
         // Explicit overrides take precedence (still capped by idle_timeout_ms).
         let custom = Limits {
@@ -341,6 +365,9 @@ mod tests {
             custom.first_token_timeout(true, false, 0),
             Duration::from_secs(20)
         );
-        assert_eq!(custom.stream_idle_timeout(true), Duration::from_secs(15));
+        assert_eq!(
+            custom.stream_idle_timeout(true, false),
+            Duration::from_secs(15)
+        );
     }
 }

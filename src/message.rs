@@ -220,6 +220,17 @@ pub struct Metrics {
 }
 
 impl Assistant {
+    /// Stops this reply's signed thinking from being sent again; its words stay
+    /// for the interface. The Messages API ties each such block to everything
+    /// before it, so it must not go back once any of that has changed.
+    pub fn retire_thinking(&mut self) {
+        if self.protocol == Protocol::Anthropic {
+            for block in self.blocks.iter_mut().filter(|block| block.is_thinking()) {
+                block.raw = None;
+            }
+        }
+    }
+
     pub fn tool_calls(&self) -> impl Iterator<Item = &ToolCall> {
         self.blocks.iter().filter_map(Block::as_tool_call)
     }

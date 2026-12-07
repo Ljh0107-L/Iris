@@ -27,7 +27,7 @@ export const SPEED_NAMES = { standard: 'Standard', fast: 'Fast', ultrafast: 'Ult
 export const toRow = m => ({
   base: m, id: m.id, name: m.name && m.name !== m.id ? m.name : '',
   contextWindow: tokenField(m.context_window ?? DEFAULT_CONTEXT_WINDOW), maxTokens: tokenField(m.max_output_tokens ?? DEFAULT_MAX_TOKENS),
-  images: m.images ?? true, fast: m.fast ?? false, ultrafast: m.ultrafast ?? false,
+  images: m.images ?? true, fast: m.fast ?? false, ultrafast: m.ultrafast ?? false, localOnly: m.local_only ?? false,
   // A level the model does not have is written with an empty value.
   removed: LEVELS.filter(level => m.thinking?.[level] === ''),
   // Values a level is sent as, written by hand in config.toml, are kept.
@@ -43,6 +43,7 @@ export const fromRow = r => ({
   images: r.images,
   fast: r.fast,
   ultrafast: r.ultrafast,
+  local_only: r.localOnly,
   thinking: { ...r.sentAs, ...Object.fromEntries(r.removed.map(level => [level, ''])) },
 });
 
@@ -63,3 +64,23 @@ export function chosenModel(settings, provider, model) {
   return { service, id, model: service.models.find(m => m.id === id) ?? null };
 }
 export const modelName = (model, id) => model?.name || id;
+
+/** What can be chosen where a conversation runs: a host over SSH has none of the models kept for this Mac. */
+export function offeredOn(settings, host) {
+  if (!host) return settings;
+  const providers = settings.providers
+    .map(p => ({ ...p, models: p.models.filter(m => !m.local_only) }))
+    .filter(p => p.models.length)
+    .map(p => p.models.some(m => m.id === p.model) ? p : { ...p, model: p.models[0].id });
+  const kept = providers.some(p => p.name === settings.default);
+  return { ...settings, providers, default: kept ? settings.default : providers[0]?.name ?? null };
+}
+
+/** The model a new conversation there starts with: the one asked for, unless it is kept for this Mac. */
+export function chosenOn(settings, host, provider, model) {
+  const asked = chosenModel(settings, provider, model);
+  if (!host || !asked.model?.local_only) return asked;
+  const offered = offeredOn(settings, host);
+  const same = chosenModel(offered, asked.service.name);
+  return same.service ? same : chosenModel(offered);
+}

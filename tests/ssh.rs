@@ -666,3 +666,95 @@ async fn a_host_added_by_hand_is_reached_with_its_port_and_key() {
         assert!(client.request("hosts.add", bad).await.is_err());
     }
 }
+
+/// A model set to be used only on this computer is neither offered to a host nor
+/// asked there, and a save that is slow to reach the host does not undo a later one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_kept_for_this_computer_is_not_used_on_a_host() {
+    let host = Host::start();
+    let world = host.world(Protocol::Anthropic).await;
+    let mut client = world.client().await;
+    let base_url = format!("{}/v1", world.server.url);
+    let models = |kept: bool| {
+        json!({"name": "fake", "previous_name": "fake", "protocol": "anthropic",
+               "base_url": base_url,
+               "models": [{"id": "fake-model"}, {"id": "mac-model", "local_only": kept}]})
+    };
+    client.call("providers.save", models(false)).await;
+    add(&mut client, &host, "auto").await;
+
+    // The host works with the model while it is allowed to.
+    let there = |model: &str| json!({"host": "testbox", "cwd": host.project(), "provider": "fake", "model": model});
+    let id = client.call("sessions.create", there("mac-model")).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    client.call("session.open", json!({"id": id})).await;
+    world.server.push(reply(vec![text("Allowed.")]));
+    client
+        .call("session.send", json!({"id": id, "text": "hello"}))
+        .await;
+    idle(&mut client, &id).await;
+
+    // An address that never answers keeps a push waiting for eight seconds. The
+    // address is removed and the model kept here before that push gets through:
+    // it must not arrive last and undo this.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let slow = format!("http://0.0.0.0:{}/v1", silent.local_addr().unwrap().port());
+    client
+        .call(
+            "providers.save",
+            json!({"name": "slow", "protocol": "anthropic", "base_url": slow,
+                   "models": [{"id": "slow-model"}]}),
+        )
+        .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    client
+        .call("providers.delete", json!({"name": "slow"}))
+        .await;
+    let saved = client.call("providers.save", models(true)).await;
+    assert!(saved.to_string().contains("\"local_only\":true"), "{saved}");
+    tokio::time::sleep(Duration::from_secs(12)).await;
+    let refused = client
+        .request("sessions.create", there("mac-model"))
+        .await
+        .unwrap_err();
+    assert!(refused.contains("only on your own computer"), "{refused}");
+
+    // The conversation already using it says so at its next request.
+    let asked = world.server.bodies().len();
+    client.drop_pending();
+    client
+        .call("session.send", json!({"id": id, "text": "again"}))
+        .await;
+    let failed = client.wait(|e| e["data"]["type"] == "error").await;
+    assert!(
+        failed["data"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("only on your own computer"),
+        "{failed}"
+    );
+    idle(&mut client, &id).await;
+    assert_eq!(world.server.bodies().len(), asked, "it was asked anyway");
+
+    // Another model carries the conversation on.
+    client
+        .call("session.update", json!({"id": id, "model": "fake-model"}))
+        .await;
+    world.server.push(reply(vec![text("Carried on.")]));
+    client
+        .call("session.send", json!({"id": id, "text": "now?"}))
+        .await;
+    idle(&mut client, &id).await;
+    assert_eq!(world.server.bodies().last().unwrap()["model"], "fake-model");
+
+    // This computer still has it.
+    let here = client
+        .call(
+            "sessions.create",
+            json!({"cwd": world.project(), "provider": "fake", "model": "mac-model"}),
+        )
+        .await;
+    assert_eq!(here["model"], "mac-model");
+}

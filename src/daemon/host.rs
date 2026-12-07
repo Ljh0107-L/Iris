@@ -745,9 +745,15 @@ impl Host {
             return Ok(());
         }
         let info = self.info();
+        // A model taken away from this host must not be asked again.
+        if let Some(why) = self.hub.kept_elsewhere(&info.provider, &info.model) {
+            self.control.refuse(Some(why));
+            return Ok(());
+        }
         let target = self
             .hub
             .target(&info.provider, &info.model, &info.thinking, &info.speed)?;
+        self.control.refuse(None);
         self.control.set_target(target.provider, target.api_key);
         Ok(())
     }

@@ -70,6 +70,9 @@ pub struct Target {
 pub struct Pushed {
     pub providers: BTreeMap<String, Provider>,
     pub default: Option<String>,
+    /// By service, the models that computer keeps to itself.
+    #[serde(default)]
+    pub local_only: BTreeMap<String, Vec<String>>,
 }
 
 /// A service's models as an interface shows and edits them. A service that
@@ -98,6 +101,7 @@ fn model_list(provider: &Provider) -> Vec<Value> {
                 "levels": crate::thinking::offered(Some(model)),
                 "fast": model.fast,
                 "ultrafast": model.ultrafast,
+                "local_only": model.local_only,
                 "speeds": crate::thinking::speeds(provider.protocol, model),
             })
         })
@@ -1418,6 +1422,22 @@ impl Hub {
         self.remotes.settings_changed(self);
     }
 
+    /// Why `model` of the service `provider` may not be used here, if the app
+    /// that set this host up keeps it for its own computer.
+    pub fn kept_elsewhere(&self, provider: &str, model: &str) -> Option<String> {
+        lock(&self.pushed)
+            .as_ref()?
+            .local_only
+            .get(provider)?
+            .iter()
+            .any(|kept| kept == model)
+            .then(|| {
+                format!(
+                    "`{model}` is set to be used only on your own computer. Pick another model."
+                )
+            })
+    }
+
     /// Resolves what a session should talk to. Empty names mean the default.
     pub fn target(
         &self,
@@ -1428,9 +1448,16 @@ impl Hub {
     ) -> Result<Target, String> {
         let config = self.config()?;
         let wanted = (!provider.is_empty()).then_some(provider);
+        // Asked first: a service with nothing but such models is not here at all.
+        if let Some(why) = self.kept_elsewhere(provider, model) {
+            return Err(why);
+        }
         let (name, mut found) = config.provider(wanted)?;
         if !model.is_empty() {
             found.select(model);
+        }
+        if let Some(why) = self.kept_elsewhere(&name, &found.model) {
+            return Err(why);
         }
         crate::thinking::apply(&mut found, thinking);
         crate::thinking::apply_speed(&mut found, speed);

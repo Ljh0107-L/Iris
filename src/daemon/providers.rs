@@ -145,8 +145,12 @@ fn model_table(model: &Model) -> Table {
     if !model.images {
         table["images"] = value(false);
     }
-    for (key, sold) in [("fast", model.fast), ("ultrafast", model.ultrafast)] {
-        if sold {
+    for (key, on) in [
+        ("fast", model.fast),
+        ("ultrafast", model.ultrafast),
+        ("local_only", model.local_only),
+    ] {
+        if on {
             table[key] = value(true);
         }
     }

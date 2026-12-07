@@ -278,6 +278,9 @@ fn search_result(protocol: Protocol, reply: &Value) -> (String, Vec<(String, Str
 }
 
 async fn run_search(query: &str, context: &CallContext) -> Result<String, String> {
+    if let Some(why) = context.control.refused() {
+        return Err(why);
+    }
     let (provider, key) = context.toolbox.model();
     let request = search_request(&provider, key.as_deref(), query)?;
     let client = crate::transport::client(&provider.base_url)?;

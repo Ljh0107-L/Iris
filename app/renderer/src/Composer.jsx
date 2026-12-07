@@ -2,7 +2,7 @@ import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Icon } from './Icons.jsx';
 import { MenuItem, MenuSection, Popover, Trigger, baseName, shortPath } from './ui.jsx';
 import { api, notify, openSettings, reportTyping, setAttachments, setDraft, setDraftText, stopSession, takeBack, useDraftText, useStore, getState } from './store.js';
-import { SPEED_NAMES, chosenModel, effectiveLevel, levelName, modelName } from './model-settings.js';
+import { SPEED_NAMES, chosenModel, chosenOn, effectiveLevel, levelName, modelName, offeredOn } from './model-settings.js';
 import { autoIndent, continueList, nestItem } from './composer-lists.js';
 import { attachment } from './composer-attach.js';
 import { RemoteFolderDialog } from './Hosts.jsx';
@@ -356,7 +356,11 @@ export function ModelMenu({ providers, value, onPick, close, effort, speed }) {
 export const ComposerBar = memo(function ComposerBar({ session }) {
   const settings = useStore(s => s.providers);
   const draft = useStore(s => s.draft);
-  const { service, id, model } = chosenModel(settings, session ? session.provider : draft.provider, session ? session.model : draft.model);
+  const host = session ? session.host : draft.host;
+  // A conversation shows the model it has, offered there or not; a new one only what it could start with.
+  const { service, id, model } = session
+    ? chosenModel(settings, session.provider, session.model)
+    : chosenOn(settings, host, draft.provider, draft.model);
   const chosen = session ? session.thinking ?? '' : draft.thinking;
   const levels = model ? model.levels : [];
   const thinking = effectiveLevel(levels, chosen);
@@ -382,7 +386,7 @@ export const ComposerBar = memo(function ComposerBar({ session }) {
     <div className="composer-bar model-bar">
       <Trigger label="Model" width={250} placement="top-end" menuClassName="compact-menu" title={service ? `${service.name}/${id}` : undefined}
         className="model-trigger" reserveRight={SUBMENU_WIDTH}
-        menu={close => <ModelMenu providers={settings.providers} value={{ provider: service?.name, id }} onPick={pick} close={close}
+        menu={close => <ModelMenu providers={offeredOn(settings, host).providers} value={{ provider: service?.name, id }} onPick={pick} close={close}
           effort={{ levels, value: thinking, onPick: level => { change({ thinking: level }); close(); } }}
           speed={{ speeds, value: speed, onPick: next => { change({ speed: next === 'standard' ? '' : next }); close(); } }} />}>
         <span className="bar-model">{id ? modelName(model, id) : 'Choose a model'}</span>

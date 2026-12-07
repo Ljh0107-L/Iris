@@ -8,7 +8,7 @@ use std::time::Duration;
 use iris::message::Protocol;
 use serde_json::{Value, json};
 use support::daemon::{Client, World};
-use support::script::{Point, call, reply, text};
+use support::script::{Point, call, reply, text, thinking};
 
 async fn start(client: &mut Client, world: &World) -> String {
     let info = client
@@ -228,6 +228,20 @@ async fn older_session_receives_newly_added_builtin_tools_after_reopen() {
     let mut world = World::new(Protocol::Anthropic).await;
     let mut client = world.client().await;
     let session = start(&mut client, &world).await;
+    // A reply with signed thinking, made before the tools change.
+    world
+        .server
+        .push(reply(vec![thinking("old plan"), text("Noted.")]));
+    client
+        .call("session.send", json!({"id": session, "text": "remember"}))
+        .await;
+    for _ in 0..200 {
+        let live = client.call("session.open", json!({"id": session})).await["live"].clone();
+        if live["running"] == false && live.to_string().contains("Noted.") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
     drop(client);
     world.stop().await;
 
@@ -277,8 +291,12 @@ async fn older_session_receives_newly_added_builtin_tools_after_reopen() {
     }
     assert!(renamed, "older session did not receive update_session_meta");
 
-    // The request sent to the model must declare all newly added built-in tools.
-    let sent_tools: Vec<String> = world.server.bodies()[0]["tools"]
+    // The request sent to the model must declare all newly added built-in tools,
+    // and must not send back the thinking signed under the old list.
+    let upgraded = world.server.bodies()[1].clone();
+    assert!(upgraded.to_string().contains("Noted."));
+    assert!(!upgraded.to_string().contains("old plan"), "{upgraded}");
+    let sent_tools: Vec<String> = upgraded["tools"]
         .as_array()
         .unwrap()
         .iter()

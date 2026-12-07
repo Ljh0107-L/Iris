@@ -39,3 +39,20 @@ test('nothing of the other agents is left in the app', () => {
       .filter(Boolean)));
   assert.deepEqual(offending, []);
 });
+
+test('links to a heading lead to one', () => {
+  const slug = heading => heading.toLowerCase().replace(/[^\p{L}\p{N}\s_-]/gu, '').trim().replace(/\s/g, '-');
+  const files = ['README.md', ...readdirSync(join(root, 'docs')).map(name => `docs/${name}`)];
+  const broken = files.flatMap(file => [...read(file).matchAll(/\]\(([^)\s]*\.md)?#([^)\s]+)\)/g)]
+    .filter(([, target, anchor]) => {
+      const text = read(target ? join(dirname(file), target) : file);
+      return ![...text.matchAll(/^#{1,6} (.+)$/gm)].some(([, heading]) => slug(heading) === anchor);
+    })
+    .map(([link]) => `${file}: ${link}`));
+  assert.deepEqual(broken, []);
+});
+
+test('the guide names no feature that was removed', () => {
+  const guide = read('docs/GUIDE.md');
+  assert.deepEqual(['Requests', 'All | Mine', 'Ultracode'].filter(name => guide.includes(name)), []);
+});

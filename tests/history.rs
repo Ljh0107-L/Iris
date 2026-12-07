@@ -259,3 +259,46 @@ async fn instruction_files_are_read_from_the_repository_root_down() {
     let prompt = iris::prompt::system_prompt(&nested, false, &text);
     assert!(prompt.contains("ROOT RULE") && prompt.contains("NESTED RULE"));
 }
+
+/// Old images are left out once there are many. The fake service refuses signed
+/// thinking whose past has changed, so this also covers what goes back with them.
+#[tokio::test]
+async fn piling_up_images_never_sends_back_thinking_whose_past_changed() {
+    let mut harness = Harness::new(Protocol::Anthropic).await;
+    // A 1×1 PNG.
+    let png: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f,
+        0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8,
+        0xcf, 0xc0, 0xf0, 0x1f, 0x00, 0x05, 0x00, 0x01, 0xff, 0x89, 0x99, 0x3d, 0x1d, 0x00, 0x00,
+        0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+    std::fs::write(harness.project.join("a.png"), png).unwrap();
+    for turn in 0..30 {
+        harness.server.push(reply(vec![
+            thinking(&format!("look {turn}")),
+            call("view_image", json!({"path": "a.png"})),
+        ]));
+    }
+    harness
+        .server
+        .push(reply(vec![thinking("enough"), text("done")]));
+    harness.run("look at it many times").await;
+    harness.assert_clean();
+
+    let bodies = harness.server.bodies();
+    let count = |body: &Value, kind: &str| {
+        body.to_string()
+            .matches(&format!("\"type\":\"{kind}\""))
+            .count()
+    };
+    let last = bodies.last().unwrap();
+    assert!(count(last, "image") <= 12, "{}", count(last, "image"));
+    assert!(count(last, "thinking") > 0, "all thinking was dropped");
+    // What was sent changes only when a batch of images is left out.
+    let changes = bodies
+        .windows(2)
+        .filter(|pair| !is_prefix(&conversation(&pair[0]), &conversation(&pair[1])))
+        .count();
+    assert!((1..=4).contains(&changes), "{changes} rewrites");
+}

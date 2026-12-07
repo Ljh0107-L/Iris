@@ -3,6 +3,7 @@ import { useCallback, useRef, useSyncExternalStore } from 'react';
 import { applyAppearance, chosenAppearance, readAppearance } from './appearance.js';
 import { applyEvent, emptyTranscript, fromSnapshot } from './live.js';
 import { relativeSessionPath } from './file-paths.js';
+import { chosenModel, chosenOn } from './model-settings.js';
 import { buildTreeIndex } from './session-tree.js';
 import { isWebMode } from './web-bridge.js';
 
@@ -567,7 +568,14 @@ export async function sendMessage(id, text, { queue = false, attachments = [] } 
 }
 
 export async function startSession(text, options) {
-  const { cwd, host, provider, model, thinking, speed } = state.draft;
+  const { cwd, host, thinking, speed } = state.draft;
+  let { provider, model } = state.draft;
+  // A model chosen for this Mac only does not go to a host.
+  if (host && chosenModel(state.providers, provider, model).model?.local_only) {
+    const instead = chosenOn(state.providers, host, provider, model);
+    provider = instead.service?.name;
+    model = instead.id;
+  }
   const { warnings = [], ...info } = await api('sessions.create', { cwd, ...(host ? { host } : {}), ...(provider ? { provider } : {}), ...(model ? { model } : {}), thinking, ...(speed ? { speed } : {}) });
   for (const warning of warnings) notify(warning, 'error');
   set(s => ({ sessions: [info, ...s.sessions.filter(x => x.id !== info.id)] }));

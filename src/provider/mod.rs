@@ -218,37 +218,48 @@ const MAX_WIRE_TOOL_IMAGES: usize = 12;
 const MAX_WIRE_TOOL_IMAGE_BYTES: usize = 12 * 1024 * 1024;
 /// Generous ceiling for fresh (never-yet-observed) tool results right after the last assistant turn.
 const MAX_WIRE_FRESH_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+/// How many images are left out at a time. One at a time would change what was
+/// already sent, and so lose the cache, with every new image.
+const WIRE_IMAGE_STEP: usize = 6;
+
+/// How many of the oldest tool images a request leaves out. `sizes` are those it
+/// could carry, oldest first, of which the model has replied to the first
+/// `seen`. A longer history never leaves out fewer.
+fn left_out(sizes: &[usize], seen: usize) -> usize {
+    let bytes = |from: usize| sizes[from..].iter().sum::<usize>();
+    let mut out = 0;
+    while out < seen
+        && (sizes.len() - out > MAX_WIRE_TOOL_IMAGES || bytes(out) > MAX_WIRE_TOOL_IMAGE_BYTES)
+    {
+        out = (out + WIRE_IMAGE_STEP).min(seen);
+    }
+    // Images the model has not seen go only if the request would be too big.
+    while out + 1 < sizes.len() && bytes(out) > MAX_WIRE_FRESH_IMAGE_BYTES {
+        out += 1;
+    }
+    out
+}
 
 /// Caps historical tool-result images sent on the wire so multi-turn image sessions
-/// never hit HTTP payload limits (413) before compaction, preserves fresh unobserved
-/// tool results, and strips all images cleanly when switching to a text-only model.
+/// never hit HTTP payload limits (413) before compaction, and strips all images
+/// cleanly when switching to a text-only model.
+///
+/// What a request leaves out depends on the history alone, so it can be told what
+/// each earlier request left out: signed thinking goes back only if everything
+/// before it is still as it was when it was signed.
 fn prepare_wire_history<'a>(
     history: &'a [Entry],
     allow_images: bool,
 ) -> std::borrow::Cow<'a, [Entry]> {
-    let mut tool_img_count = 0usize;
-    let mut tool_img_bytes = 0usize;
-    let mut any_user_img = false;
-    for entry in history {
-        match entry {
-            Entry::ToolResult { images, .. } => {
-                tool_img_count += images.len();
-                tool_img_bytes += images.iter().map(|i| i.data.len()).sum::<usize>();
-            }
-            Entry::User { images, .. } if !images.is_empty() => any_user_img = true,
-            _ => {}
-        }
-    }
-    if (allow_images
-        && tool_img_count <= MAX_WIRE_TOOL_IMAGES
-        && tool_img_bytes <= MAX_WIRE_TOOL_IMAGE_BYTES)
-        || (!allow_images && tool_img_count == 0 && !any_user_img)
-    {
-        return std::borrow::Cow::Borrowed(history);
-    }
-
-    let mut trimmed = history.to_vec();
     if !allow_images {
+        let any = history.iter().any(|entry| match entry {
+            Entry::User { images, .. } | Entry::ToolResult { images, .. } => !images.is_empty(),
+            Entry::Assistant(_) => false,
+        });
+        if !any {
+            return std::borrow::Cow::Borrowed(history);
+        }
+        let mut trimmed = history.to_vec();
         for entry in &mut trimmed {
             match entry {
                 Entry::ToolResult { output, images, .. } if !images.is_empty() => {
@@ -278,78 +289,61 @@ fn prepare_wire_history<'a>(
         return std::borrow::Cow::Owned(trimmed);
     }
 
-    // Entries after the final assistant turn are fresh tool results not yet seen by the model.
-    let fresh_start = trimmed
-        .iter()
-        .rposition(|entry| matches!(entry, Entry::Assistant(_)))
-        .map_or(0, |pos| pos + 1);
+    let mut sizes = Vec::new();
+    let mut seen = 0;
+    // For each reply: where it is, the images before it, and how many of those
+    // its request left out.
+    let mut replies = Vec::new();
+    for (index, entry) in history.iter().enumerate() {
+        match entry {
+            Entry::ToolResult { images, .. } => {
+                sizes.extend(images.iter().map(|image| image.data.len()));
+            }
+            Entry::Assistant(_) => {
+                replies.push((index, sizes.len(), left_out(&sizes, seen)));
+                seen = sizes.len();
+            }
+            Entry::User { .. } => {}
+        }
+    }
+    let out = left_out(&sizes, seen);
+    if out == 0 {
+        return std::borrow::Cow::Borrowed(history);
+    }
 
-    // Retain all fresh images (up to MAX_WIRE_FRESH_IMAGE_BYTES) plus a strictly contiguous
-    // suffix of older historical images within MAX_WIRE_TOOL_IMAGES / MAX_WIRE_TOOL_IMAGE_BYTES.
-    let mut kept_count = 0usize;
-    let mut kept_bytes = 0usize;
-    let mut history_exhausted = false;
-    for (entry_idx, entry) in trimmed.iter_mut().enumerate().rev() {
+    let mut trimmed = history.to_vec();
+    let mut before = 0;
+    for entry in &mut trimmed {
         let Entry::ToolResult { output, images, .. } = entry else {
             continue;
         };
-        if images.is_empty() {
+        let here = out.saturating_sub(before).min(images.len());
+        before += images.len();
+        if here == 0 {
             continue;
         }
-        let is_fresh = entry_idx >= fresh_start;
-        let mut keep_flags = vec![false; images.len()];
-        for (i, image) in images.iter().enumerate().rev() {
-            let len = image.data.len();
-            let keep = if is_fresh {
-                kept_bytes + len <= MAX_WIRE_FRESH_IMAGE_BYTES || kept_count == 0
-            } else if !history_exhausted
-                && kept_count < MAX_WIRE_TOOL_IMAGES
-                && kept_bytes + len <= MAX_WIRE_TOOL_IMAGE_BYTES
-            {
-                true
-            } else {
-                history_exhausted = true;
-                false
-            };
-            if keep {
-                keep_flags[i] = true;
-                kept_count += 1;
-                kept_bytes += len;
-            }
+        let dropped_labels: Vec<String> = images
+            .drain(..here)
+            .filter_map(|image| image.label)
+            .collect();
+        if !output.is_empty() {
+            output.push('\n');
         }
-        let mut dropped_labels = Vec::new();
-        let mut dropped = 0usize;
-        let mut idx = 0usize;
-        images.retain(|img| {
-            let keep = keep_flags[idx];
-            idx += 1;
-            if !keep {
-                dropped += 1;
-                if let Some(label) = &img.label {
-                    dropped_labels.push(label.clone());
-                }
-            }
-            keep
-        });
-        if dropped > 0 {
-            if !output.is_empty() {
-                output.push('\n');
-            }
-            let detail = if dropped_labels.is_empty() {
-                format!(
-                    "{dropped} earlier image{}",
-                    if dropped == 1 { "" } else { "s" }
-                )
-            } else {
-                format!(
-                    "earlier image{}: {}",
-                    if dropped == 1 { "" } else { "s" },
-                    dropped_labels.join(", ")
-                )
-            };
-            output.push_str(&format!(
-                "[{detail} omitted from request context; call view_image to inspect again]"
-            ));
+        let plural = if here == 1 { "" } else { "s" };
+        let detail = if dropped_labels.is_empty() {
+            format!("{here} earlier image{plural}")
+        } else {
+            format!("earlier image{plural}: {}", dropped_labels.join(", "))
+        };
+        output.push_str(&format!(
+            "[{detail} omitted from request context; call view_image to inspect again]"
+        ));
+    }
+    for (index, images_before, left_then) in replies {
+        if out.min(images_before) != left_then
+            && let Entry::Assistant(reply) = &mut trimmed[index]
+        {
+            reply.retire_thinking();
         }
     }
     std::borrow::Cow::Owned(trimmed)

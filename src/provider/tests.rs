@@ -715,8 +715,8 @@ fn tool_result_images_serialize_across_all_four_protocols() {
     let gem_no_img = build_request(&make_provider(Protocol::Gemini, false), None, &ctx);
     assert_eq!(gem_no_img.body["contents"].as_array().unwrap().len(), 3);
 
-    // 6. Sliding wire budget caps historical tool images at the 12 most recent, replacing
-    //    older ones with a short text placeholder so multi-turn sessions never hit 413.
+    // 6. The wire budget keeps at most 12 historical tool images, leaving older ones
+    //    out six at a time with a short text placeholder, so sessions never hit 413.
     let mut long_history = Vec::new();
     for turn in 0..15u64 {
         long_history.push(Entry::User {
@@ -764,12 +764,12 @@ fn tool_result_images_serialize_across_all_four_protocols() {
     let capped = build_request(&make_provider(Protocol::Anthropic, true), None, &long_ctx);
     let body_str = capped.body.to_string();
     assert!(
-        !body_str.contains("IMG00") && !body_str.contains("IMG02"),
-        "oldest 3 images omitted"
+        !body_str.contains("IMG00") && !body_str.contains("IMG05"),
+        "oldest 6 images omitted"
     );
     assert!(
-        body_str.contains("IMG03") && body_str.contains("IMG14"),
-        "newest 12 images kept"
+        body_str.contains("IMG06") && body_str.contains("IMG14"),
+        "the rest kept"
     );
     assert!(body_str.contains("earlier image: img0.png omitted from request context"));
 

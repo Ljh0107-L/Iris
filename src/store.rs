@@ -240,6 +240,7 @@ impl Replay {
                     if let Some(found) = meta.as_mut() {
                         found.tools = tools;
                     }
+                    retire_thinking(&mut history);
                 }
                 Record::Models { models } => known_models = models,
                 Record::Usage {
@@ -788,6 +789,7 @@ impl Session {
             self.write(&Record::Tools {
                 tools: self.meta.tools.clone(),
             })?;
+            retire_thinking(&mut self.history);
         }
         Ok(added)
     }
@@ -876,6 +878,15 @@ impl Session {
     }
 }
 
+/// Thinking signed before the tool list changed is not sent again.
+fn retire_thinking(history: &mut [Entry]) {
+    for entry in history {
+        if let Entry::Assistant(reply) = entry {
+            reply.retire_thinking();
+        }
+    }
+}
+
 fn record_path(home: &Home, id: &str) -> PathBuf {
     home.sessions().join(format!("{id}.jsonl"))
 }
@@ -891,6 +902,59 @@ mod tests {
             description: format!("tool {name}"),
             parameters: json!({"type": "object"}),
         }
+    }
+
+    #[test]
+    fn new_tools_retire_the_thinking_signed_before_them() {
+        use crate::message::{Assistant, Block, StopReason};
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::new(dir.path().to_path_buf());
+        let project = dir.path().join("project");
+        fs::create_dir(&project).unwrap();
+        let initial = vec![dummy_tool("read_file")];
+        let mut session = Session::create(
+            &home,
+            NewSession {
+                cwd: Some(project),
+                tools: initial.clone(),
+            },
+        )
+        .unwrap();
+        let id = session.id().to_string();
+        for protocol in [Protocol::Anthropic, Protocol::OpenaiResponses] {
+            session
+                .append(Entry::Assistant(Assistant {
+                    protocol,
+                    model: "m".into(),
+                    blocks: vec![
+                        Block::thinking("plan", Some(json!({"signature": "s"}))),
+                        Block::text("ok", None),
+                    ],
+                    stop: StopReason::EndTurn,
+                    interrupted: false,
+                    metrics: None,
+                }))
+                .unwrap();
+        }
+        let signed = |session: &Session| -> Vec<bool> {
+            session
+                .history()
+                .iter()
+                .map(|entry| match entry {
+                    Entry::Assistant(reply) => reply.blocks[0].raw.is_some(),
+                    _ => false,
+                })
+                .collect()
+        };
+        session.sync_builtin_tools(&initial).unwrap();
+        assert_eq!(signed(&session), [true, true], "nothing changed");
+        let upgraded = vec![dummy_tool("read_file"), dummy_tool("view_image")];
+        session.sync_builtin_tools(&upgraded).unwrap();
+        assert_eq!(signed(&session), [false, true]);
+        drop(session);
+        let reopened = Session::open(&home, &id).unwrap();
+        assert_eq!(signed(&reopened), [false, true]);
     }
 
     #[test]

@@ -6,7 +6,7 @@
 - `test/*.test.mjs`：`npm test`。
 - `test/ui/*.ui.mjs`：`npm run test:ui`，驱动打包后的应用，动画开启，不显示窗口。界面测试的假服务只实现 Anthropic 协议；四种协议由 Rust 测试覆盖。
 
-**假服务通过不等于真实接口或真实主机可用。** 没验证过的清单见 [README](../README.md#还没有用真实接口或真实主机验证的清单)。
+**假服务通过不等于真实接口或真实主机可用。** 没验证过的清单见 [README](../README.md#还没有在真实环境里系统验证的)。
 
 ## 阶段 1：连接和最小闭环
 
@@ -109,6 +109,16 @@
 | 手动停掉的后台任务一律告诉模型 | 完成 | `tests/background.rs::watched_output_wakes_and_a_server_is_left_alone` `tests/background.rs::a_stop_is_told_even_when_the_model_was_reading_the_command` |
 | 右侧栏：上下文占用（重开应用后仍在）和输出速度 | 完成 | `test/ui/stage2.ui.mjs::model services, the Keychain, switching models, context and compaction` `tests/daemon_sessions.rs::a_conversation_opened_again_still_says_how_full_it_is` |
 
+## v1.5.0：本机专用模型、长思考与历史回传修复
+
+| 功能 | 状态 | 自动测试 |
+|---|---|---|
+| 模型可设为 *Local only*：SSH 主机拿不到、不能用，正在用它的主机对话下一次请求报错 | 完成 | `tests/ssh.rs::a_model_kept_for_this_computer_is_not_used_on_a_host` `src/daemon/remote.rs::a_host_gets_no_model_kept_for_this_computer` `test/model-settings.test.mjs::a host is offered no model kept for this Mac` |
+| 连续保存模型设置时，主机按顺序收到，慢的旧设置不会盖掉新的 | 完成 | `tests/ssh.rs::a_model_kept_for_this_computer_is_not_used_on_a_host` |
+| 不回传思考文字的模型不再被按“会流式思考”掐断 | 完成（假服务） | `src/agent.rs::only_thinking_shown_in_words_counts_as_streamed` `src/config.rs::phased_timeouts_adapt_to_thinking_mode_and_retries` |
+| 图片成批省略；省略或补工具后，签名失效的思考块不再回传 | 完成（假服务的历史检查；没有连真实接口） | `tests/history.rs::piling_up_images_never_sends_back_thinking_whose_past_changed` `tests/session_meta.rs::older_session_receives_newly_added_builtin_tools_after_reopen` `src/store.rs::new_tools_retire_the_thinking_signed_before_them` |
+| 密钥经标准输入写入钥匙串，不出现在进程参数里（超过约 4000 字节的除外） | 完成（临时钥匙串文件） | `src/secrets.rs::a_key_goes_to_security_through_its_input_unchanged` |
+
 ## v1.4.8：Agent 读图能力（单图/多图与 SSH 远端）与前端缩略图灯箱展示
 
 | 功能 | 状态 | 自动测试 |
@@ -141,13 +151,13 @@
 | `session.open` 剥离无用 `Block.raw`、8K 裁剪 `Live` 工具输出、`since_seq` 零拷贝增量重连、`session.close` 退订与 `remote.rs` `RawValue` 透传 | 完成 | `tests/daemon.rs::session_open_since_seq_and_close_and_raw_stripping` `src/daemon/live.rs::sanitize_strips_block_raw_and_clamps_long_tool_output` `src/daemon/remote.rs::raw_passthrough_skips_unwatched_session_events_and_renames_open_reply` |
 | `usage.jsonl` 增量尾读缓存（兼容外部追加与截断）、`deploy_web` 确定性内容摘要防每次重传、历史/流式块拆分 memo 与流式滚动保位 | 完成 | `src/usage.rs::incremental_cache_tracks_appends_and_resets_on_truncation` `src/daemon/remote.rs::web_bundle_digest_is_deterministic_and_ignores_maps_and_appledouble` `test/transcript.test.mjs::committedBlocks preserves stable block identity while streaming deltas append` `test/ui/tools.ui.mjs::opening a group keeps its line where it is` |
 
-## 待发布改动（本地验证就绪）
+## v1.4.0–v1.4.2：后台任务跨更新保留、会话树重排、Side Chat 与流式抗卡顿
 
 | 功能 | 状态 | 自动测试 |
 |---|---|---|
 | 更新重启 `irisd` 保留非交互后台任务（`setsid` + 磁盘日志直写 + tail 监听 + PID/启动时间防复用认领 + 重启空窗期补报），普通 ⌘Q 仍杀本机命令 | 完成 | `tests/update_resume.rs::background_task_survives_update_restart_and_wakes_session_on_wake_on_and_exit` `tests/update_resume.rs::background_task_finishing_during_restart_window_reports_on_boot_while_normal_quit_kills` |
 | 已有 Session 实时感知模型增删改（不改 System Prompt 100% 保 KV-Cache，一次性 `<available_models_updated>`）+ `spawn_session` 跨 Provider 大小写不敏感匹配与全量模型纠偏提示 | 完成 | `tests/background.rs::existing_session_sees_added_models_without_mutating_system_prompt` `tests/background.rs::spawn_session_matches_models_case_insensitively_across_providers_and_lists_all_on_mismatch` |
-| 树深度限 3 层（根下最多两级 `MAX_DEPTH = 2`）、单树并发上限放宽至 32、根 Session 专属 `reparent_session` 无损重排树、生命周期清理引导与移除 Session `description` 展示/编辑 | 完成 | `tests/session_meta.rs::root_can_reparent_running_worker_and_depth_limit_and_permissions_are_enforced` `tests/session_meta.rs::agent_can_rename_itself_and_descendant_sessions` `src/prompt.rs::the_model_is_told_what_background_tasks_are_and_how_to_use_them` |
+| 树深度上限（现为 5 层）、单树并发上限放宽至 32、根 Session 专属 `reparent_session` 无损重排树、生命周期清理引导与移除 Session `description` 展示/编辑 | 完成 | `tests/session_meta.rs::root_can_reparent_running_worker_and_depth_limit_and_permissions_are_enforced` `tests/session_meta.rs::agent_can_rename_itself_and_descendant_sessions` `src/prompt.rs::the_model_is_told_what_background_tasks_are_and_how_to_use_them` |
 | 流式抗卡顿加固（分层自适应 `first_token_timeout_ms` / `stream_idle_timeout_ms`、SSE `: keepalive` / `event: ping` 免疫 deadline、TCP keepalive 与池清理、重试重建连接、过滤 0/0 中止用量） | 完成 | `src/config.rs::phased_timeouts_adapt_to_thinking_mode_and_retries` `src/transport.rs::sse_comments_never_extend_deadline` `tests/replay.rs::ping_only_stream_times_out_and_retries_without_zero_usage` `tests/replay.rs::mid_stream_ping_stall_times_out_at_stream_idle` |
 | 右侧 `Side Chat`：Per-Session `Ask` 只读旁路问答（复刻主线前缀保 KV-Cache、按用户隔离、不写入不阻塞主线）+ 整机共享 `Team` 人类聊天室（持久化 `~/.iris/team-chat.json`、跨 Session 实时广播与来源跳转、0 token） | 完成 | `tests/side_chat.rs::side_ask_reuses_prefix_isolates_clients_and_never_touches_main_history` |
 | Web Share 原生 HTTP 流式文件上传（50MB 上限、防路径穿越）与流式下载/内联预览；移除 Web 端 `Watch` 开关与修复弹窗搜索框双层边框 | 完成 | `tests/web_share.rs::web_share_http_file_upload_and_streaming_download` `test/ui/stage2.ui.mjs::rename, fork, edit, archive and delete` |

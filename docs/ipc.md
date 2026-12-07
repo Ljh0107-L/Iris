@@ -42,6 +42,20 @@
 | `session.task` | `id`、`task` | 一个后台任务的详情：列表里的字段，加上命令的 `command`、`output`（末尾约 4 KB）、`log`，或子 agent 的 `prompt`、`steps`、`report` |
 | `session.stopTask` | `id`、`task` | 停掉那个任务和它启动的进程 |
 
+| `sessions.spawn` | `parent_id`、`title`、`prompt`、`fork`、`provider`、`model`、`effort`：派生子会话 |
+| `session.updateMeta` | `id`、`title` |
+| `side.ask` | `id`、`question`、`quote`、`history`、`ask_id`：只读旁问，回复走 `side_ask` 事件 |
+
+### 定时任务、协作和分享
+
+| 方法 | 说明 |
+|---|---|
+| `cron.list` / `toggle` / `delete` / `run` | `list` 带 `id`（会话），其余带 `cron_id` |
+| `team.list` / `send` | 整台机器的人类聊天 |
+| `presence.get` / `update` | 谁在线、在看哪个会话 |
+| `share.status` / `start` / `stop` / `config` / `lock` / `rotate` / `revoke` | Web Share；网页访客不能调用 |
+| `update.prepareRestart` / `resumeStatus` | 更新重启前记下正在跑的会话；重启后查询 |
+
 ### 工作区
 
 | 方法 | 说明 |
@@ -72,7 +86,7 @@
 | `daemon.status` | `{working: [会话], commands: 数量}`，只算本机，退出确认框用。有子 agent 在跑的会话算 `working` |
 | `shutdown` | 结束守护进程和它启动的一切 |
 
-只在本机和主机之间用：`remote.configure`（模型服务和密钥，只进内存）、`files.receive`、`net.reachable`。
+只在本机和主机之间用：`remote.configure`（`providers`、`default`、`local_only`：模型服务和密钥，只进内存；`local_only` 是按服务列出、主机不能调用的模型）、`files.receive`、`net.reachable`。同一台主机的 `remote.configure` 一个接一个发。
 
 ## 事件
 
@@ -85,6 +99,10 @@
 | `finished` | 一个会话做完了（通知用） |
 | `attention` | 一个会话在等回答（通知用） |
 | `terminal` / `terminal_exit` | `session`、`term`、`data`（base64） |
+| `crons` | 一个会话的定时任务列表变了 |
+| `share` / `presence` / `team_chat` | 分享状态、在线名单、团队消息 |
+| `side_ask` / `side_ask_done` | 旁问的回复 |
+| `update-resume` | 更新后续跑了哪些会话 |
 
 `session` 事件的 `data.type`：[protocol.md](protocol.md) 里的内核事件，加上 `queue`、`asks`、`goal`。后两个携带完整的当前值。
 

@@ -35,6 +35,8 @@ pub struct TaskNotice {
 struct State {
     /// A model change waiting for the next request.
     target: Option<(Provider, Option<String>)>,
+    /// Why no request may be made of the model, until another is chosen.
+    refused: Option<String>,
     steers: VecDeque<Outgoing>,
     followups: VecDeque<Outgoing>,
     notices: Vec<TaskNotice>,
@@ -129,6 +131,15 @@ impl Control {
 
     pub(crate) fn take_target(&self) -> Option<(Provider, Option<String>)> {
         self.state().target.take()
+    }
+
+    /// Stops further requests to the model in use, saying why; `None` lifts it.
+    pub fn refuse(&self, why: Option<String>) {
+        self.state().refused = why;
+    }
+
+    pub(crate) fn refused(&self) -> Option<String> {
+        self.state().refused.clone()
     }
 
     pub fn goal(&self) -> Option<Goal> {

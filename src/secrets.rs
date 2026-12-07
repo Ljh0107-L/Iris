@@ -52,7 +52,9 @@ mod keychain {
     use std::collections::HashMap;
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
+    use std::io::Write;
     use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
     use std::sync::Mutex;
 
     use security_framework::os::macos::keychain::{CreateOptions, SecKeychain};
@@ -65,6 +67,51 @@ mod keychain {
     /// Apple's stable CLI: used for production keychain access so the ACL
     /// trusts a binary whose signature never changes with Iris releases.
     const SECURITY_CLI: &str = "/usr/bin/security";
+    /// `security -i` reads no longer lines than this.
+    const MAX_STDIN_LINE: usize = 4096;
+
+    /// `args` as one command for `security -i`, or `None` if they cannot be
+    /// given that way.
+    pub(super) fn stdin_line(args: &[&str]) -> Option<String> {
+        if args.iter().any(|arg| arg.contains(['\n', '\r', '\0'])) {
+            return None;
+        }
+        let quoted: Vec<String> = args
+            .iter()
+            .map(|arg| format!("\"{}\"", arg.replace('\\', "\\\\").replace('"', "\\\"")))
+            .collect();
+        let line = format!("{}\n", quoted.join(" "));
+        (line.len() < MAX_STDIN_LINE).then_some(line)
+    }
+
+    /// Runs `security` with arguments that hold a key. They go to its standard
+    /// input, so the key does not show in the list of processes; only one too
+    /// long for that is passed as an argument. What it prints is dropped: it
+    /// may repeat the key.
+    pub(super) fn run_with_secret(args: &[&str]) -> Result<(), String> {
+        let line = stdin_line(args);
+        let mut command = Command::new(SECURITY_CLI);
+        if line.is_some() {
+            command.arg("-i").stdin(Stdio::piped());
+        } else {
+            command.args(args).stdin(Stdio::null());
+        }
+        let failed = |error: std::io::Error| format!("could not run {SECURITY_CLI}: {error}");
+        let mut child = command
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(failed)?;
+        if let (Some(line), Some(mut input)) = (line, child.stdin.take()) {
+            input.write_all(line.as_bytes()).map_err(failed)?;
+        }
+        let status = child.wait().map_err(failed)?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!("{SECURITY_CLI} could not save the key ({status})"))
+        }
+    }
 
     enum CliRead {
         Found(String),
@@ -173,25 +220,16 @@ mod keychain {
         fn write_open_acl(&self, name: &str, value: &str) -> Result<(), String> {
             let account = self.account(name);
             let _ = self.run_security(&["delete-generic-password", "-s", SERVICE, "-a", &account]);
-            let output = std::process::Command::new(SECURITY_CLI)
-                .args([
-                    "add-generic-password",
-                    "-s",
-                    SERVICE,
-                    "-a",
-                    &account,
-                    "-w",
-                    value,
-                    "-A",
-                ])
-                .output()
-                .map_err(|error| format!("could not run {SECURITY_CLI}: {error}"))?;
-            if !output.status.success() {
-                return Err(format!(
-                    "security add-generic-password failed: {}",
-                    String::from_utf8_lossy(&output.stderr).trim()
-                ));
-            }
+            run_with_secret(&[
+                "add-generic-password",
+                "-s",
+                SERVICE,
+                "-a",
+                &account,
+                "-w",
+                value,
+                "-A",
+            ])?;
             self.write_marker(&account);
             Ok(())
         }
@@ -365,7 +403,7 @@ pub fn open(scope: &std::path::Path) -> Arc<dyn Store> {
 
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
-    use super::keychain::Keychain;
+    use super::keychain::{Keychain, run_with_secret, stdin_line};
     use super::*;
 
     #[test]
@@ -380,5 +418,32 @@ mod tests {
         assert_eq!(store.get("svc"), None);
         // Deleting a missing item is a no-op.
         store.delete("svc").unwrap();
+    }
+
+    #[test]
+    fn a_key_goes_to_security_through_its_input_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("test.keychain");
+        let store = Keychain::file(&file, "scope".into()).unwrap();
+        let key = r#"sk a"b\c$d'e;f|g&h#i"#;
+        let args = [
+            "add-generic-password",
+            "-s",
+            "dev.iris.provider-key",
+            "-a",
+            "scope:svc",
+            "-w",
+            key,
+            "-A",
+            file.to_str().unwrap(),
+        ];
+        assert!(stdin_line(&args).is_some());
+        run_with_secret(&args).unwrap();
+        assert_eq!(store.get("svc").as_deref(), Some(key));
+
+        assert_eq!(stdin_line(&["-w", "two\nlines"]), None);
+        assert_eq!(stdin_line(&["-w", &"k".repeat(5000)]), None);
+        let error = run_with_secret(&["add-generic-password", "-w", "sk-not-shown"]).unwrap_err();
+        assert!(!error.contains("sk-not-shown"), "{error}");
     }
 }

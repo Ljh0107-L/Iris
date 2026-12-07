@@ -1,6 +1,6 @@
 // Rainbow-accented command sheets for spawning/forking child sessions and editing session metadata.
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { chosenModel, effectiveLevel, levelName, modelName } from './model-settings.js';
+import { chosenOn, effectiveLevel, levelName, modelName, offeredOn } from './model-settings.js';
 import {
   closeSessionSheet,
   notify,
@@ -11,8 +11,9 @@ import {
 
 function SpawnSheet({ parentId, initialFork }) {
   const sessions = useStore(s => s.sessions);
-  const settings = useStore(s => s.providers);
+  const all = useStore(s => s.providers);
   const parent = sessions.find(s => s.id === parentId);
+  const settings = useMemo(() => offeredOn(all, parent?.host), [all, parent?.host]);
 
   const [fork, setFork] = useState(!!initialFork);
   const [title, setTitle] = useState('');
@@ -20,8 +21,8 @@ function SpawnSheet({ parentId, initialFork }) {
   const [submitting, setSubmitting] = useState(false);
 
   const initial = useMemo(
-    () => chosenModel(settings, parent?.provider, parent?.model),
-    [settings, parent?.provider, parent?.model],
+    () => chosenOn(all, parent?.host, parent?.provider, parent?.model),
+    [all, parent?.host, parent?.provider, parent?.model],
   );
   const [providerName, setProviderName] = useState(initial.service?.name ?? settings.providers[0]?.name ?? '');
   const [modelId, setModelId] = useState(initial.id ?? settings.providers[0]?.model ?? '');

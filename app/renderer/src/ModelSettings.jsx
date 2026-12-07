@@ -41,6 +41,7 @@ function ModelRow({ model, protocol, onChange, onRemove }) {
         {/* The Gemini API has no way to ask for another speed. */}
         {protocol !== 'gemini' && line('Fast', 'fast', SPEED_HINT)}
         {protocol !== 'gemini' && line('Ultrafast', 'ultrafast', SPEED_HINT)}
+        {line('Local only', 'localOnly', 'SSH hosts neither get this model nor use it.')}
         <div className="setting-line effort-line">
           <span className="field-label">Effort levels</span>
           <div className="level-chips" role="group" aria-label="Effort levels">

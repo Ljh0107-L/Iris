@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.5.0
+
+Models that stay on this Mac, and fixes for long thinking, replayed history, settings pushed to SSH hosts and keys:
+
+- **Local only models**: a new switch beside *Images*, *Fast* and *Ultrafast* keeps a model on this Mac. SSH hosts are not given it (nor a service, or its key, when every model of it is local only), do not offer it in menus or to `spawn_session`, and refuse to call it: a host conversation already using it reports an error at its next request until you pick another model. A host that is disconnected learns of the change when it reconnects.
+- **Long silent thinking is no longer cut off**: a model whose thinking blocks carry no words (the service keeps them to itself) is waited for up to `idle_timeout_ms`, also after the app restarts, instead of being retried after 75 s; the same applies to pauses between its words under heavy effort.
+- **Replayed history stays acceptable**: old tool images are now left out six at a time instead of one per new image, which keeps the prompt cache far longer; Anthropic thinking whose past has changed (images left out, or built-in tools added by an upgrade) is no longer sent back, so models that check it do not refuse the conversation.
+- **SSH hosts keep the latest settings**: pushes to a host are sent one at a time, so a slow earlier save can no longer overwrite a later one.
+- **Keys no longer show in the process list**: they are written to the Keychain through the standard input of `security` (keys longer than about 4000 bytes excepted). The documents now say plainly that programs running as you, the model's commands included, can read a saved key.
+- **Documents** brought up to date with the code, with checks for broken heading links and removed features.
+
 ## 1.4.8
 
 Agent image reading (local & SSH), multi-image viewing, and Claude-style visual tool thumbnails:

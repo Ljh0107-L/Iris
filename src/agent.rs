@@ -17,7 +17,8 @@ use crate::event::Event;
 use crate::journal::{FileRestore, Journal};
 use crate::mcp;
 use crate::message::{
-    Assistant, Block, Entry, Image, Metrics, Outgoing, Protocol, StopReason, ToolCall, UserKind,
+    Assistant, Block, BlockBody, Entry, Image, Metrics, Outgoing, Protocol, StopReason, ToolCall,
+    UserKind,
 };
 use crate::provider::{
     self, HttpRequest, Keep, Parser, RequestContext, Update, Usage, has_substance,
@@ -106,7 +107,7 @@ pub struct Agent {
     turn_from_web: bool,
     /// Consecutive failed automatic compactions; the breaker pauses auto-compact.
     compact_failures: u32,
-    /// True once the active model has emitted at least one streamed thinking block.
+    /// True once the active model has streamed some of its thinking in words.
     observed_thinking_stream: bool,
     /// Of the request just made, until its reply is stored.
     metrics: Option<Metrics>,
@@ -653,6 +654,16 @@ impl Agent {
             > window.saturating_sub(reserve)
     }
 
+    /// Moves to a newly chosen model, returning its output limit.
+    fn take_target(&mut self) -> Result<Option<u64>, String> {
+        let Some((provider, api_key)) = self.control.take_target() else {
+            return Ok(None);
+        };
+        let limit = provider.max_output_tokens;
+        self.set_provider(provider, api_key)?;
+        Ok(Some(limit))
+    }
+
     async fn turn_loop(&mut self, stop: &CancellationToken) -> Result<TurnEnd, String> {
         let mut failures = 0u32;
         let mut cut_offs = 0u32;
@@ -666,10 +677,11 @@ impl Agent {
             }
             self.deliver_steers()?;
             self.deliver_news()?;
-            if let Some((provider, api_key)) = self.control.take_target() {
-                let limit = provider.max_output_tokens;
-                self.set_provider(provider, api_key)?;
+            if let Some(limit) = self.take_target()? {
                 max_output = limit;
+            }
+            if let Some(why) = self.control.refused() {
+                return Err(why);
             }
             if !compacted
                 && self.compact_failures < MAX_CONSECUTIVE_COMPACT_FAILURES
@@ -1017,7 +1029,9 @@ impl Agent {
                 self.observed_thinking_stream,
                 attempt,
             ),
-            stream_idle: self.limits.stream_idle_timeout(heavy),
+            stream_idle: self
+                .limits
+                .stream_idle_timeout(heavy, self.observed_thinking_stream),
         };
         let end = stream_reply(
             &self.client,
@@ -1031,7 +1045,7 @@ impl Agent {
                 match update {
                     Update::Text(text) => self.emit(Event::TextDelta { text }),
                     Update::Thinking(text) => {
-                        thought = true;
+                        thought |= !text.trim().is_empty();
                         self.emit(Event::ThinkingDelta { text })
                     }
                     Update::ToolArgs { index, name, delta } => {
@@ -1079,6 +1093,10 @@ impl Agent {
     ) -> Result<(), CompactError> {
         if self.session.history().is_empty() {
             return Err(CompactError::Failed("there is nothing to compact".into()));
+        }
+        self.take_target().map_err(CompactError::Failed)?;
+        if let Some(why) = self.control.refused() {
+            return Err(CompactError::Failed(why));
         }
         self.emit(Event::CompactStart);
         let result = self.summarize(stop).await.and_then(|summary| {
@@ -1155,7 +1173,9 @@ impl Agent {
             let heavy = heavy_thinking(&self.provider);
             let timeouts = StreamTimeouts {
                 first_token: self.limits.idle_timeout(),
-                stream_idle: self.limits.stream_idle_timeout(heavy),
+                stream_idle: self
+                    .limits
+                    .stream_idle_timeout(heavy, self.observed_thinking_stream),
             };
             let end = stream_reply(
                 &self.client,
@@ -1187,7 +1207,7 @@ impl Agent {
                     let text: String = blocks
                         .iter()
                         .filter_map(|block| match &block.body {
-                            crate::message::BlockBody::Text { text } => Some(text.as_str()),
+                            BlockBody::Text { text } => Some(text.as_str()),
                             _ => None,
                         })
                         .collect();
@@ -1261,13 +1281,19 @@ fn heavy_thinking(provider: &Provider) -> bool {
         )
 }
 
+/// Whether the model has lately shown its thinking. A block with no words in it
+/// (thinking the service keeps to itself) does not count: such a model is silent
+/// while it thinks, and must be waited for.
 fn model_streams_thinking(history: &[Entry], model: &str) -> bool {
     history.iter().rev().take(24).any(|entry| {
         matches!(
             entry,
             Entry::Assistant(reply)
                 if reply.model == model
-                    && reply.blocks.iter().any(Block::is_thinking)
+                    && reply.blocks.iter().any(|block| matches!(
+                        &block.body,
+                        BlockBody::Thinking { text } if !text.trim().is_empty()
+                    ))
         )
     })
 }
@@ -1472,5 +1498,28 @@ impl Runner {
             let _ = handle.await;
         }
         results
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_thinking_shown_in_words_counts_as_streamed() {
+        let reply = |thought: &str| {
+            Entry::Assistant(Assistant {
+                protocol: Protocol::Anthropic,
+                model: "m".into(),
+                blocks: vec![Block::thinking(thought, None), Block::text("ok", None)],
+                stop: StopReason::EndTurn,
+                interrupted: false,
+                metrics: None,
+            })
+        };
+        assert!(!model_streams_thinking(&[reply("")], "m"));
+        assert!(!model_streams_thinking(&[reply(" \n")], "m"));
+        assert!(model_streams_thinking(&[reply("hm")], "m"));
+        assert!(!model_streams_thinking(&[reply("hm")], "another"));
     }
 }

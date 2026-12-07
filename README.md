@@ -2,7 +2,7 @@
 
 macOS 上的编码 agent：Rust 写的内核和后台进程 `irisd`，加一个很薄的 Electron 外壳。支持四种模型协议（Anthropic Messages、OpenAI Responses、OpenAI Chat Completions、Gemini `generateContent`），可以在本机和 SSH 主机上干活。
 
-> **还没有接过任何真实的模型接口，也没有连过任何真实的 SSH 主机。** 全部测试跑在本机的假模型服务和临时测试主机上。要验证的内容见[最后一节](#还没有用真实接口或真实主机验证的清单)。
+> **自动测试只跑在本机的假模型服务和临时测试主机上。** 没有系统验证过的内容见[最后一节](#还没有在真实环境里系统验证的)。
 >
 > **没有沙箱，也从不询问权限。** 模型改文件、跑命令都直接执行，能做你能做的任何事。
 
@@ -18,7 +18,7 @@ npm install
 npm run dist
 ```
 
-得到 `release/Iris-1.0.0-arm64-mac.dmg`，打开后把 Iris 拖到“应用程序”。应用只做了临时（ad hoc）签名，没有公证；如果系统拦下它，在“系统设置 → 隐私与安全性”里点“仍要打开”。
+得到 `release/Iris-<版本号>-arm64-mac.dmg`，打开后把 Iris 拖到“应用程序”。应用只做了临时（ad hoc）签名，没有公证；如果系统拦下它，在“系统设置 → 隐私与安全性”里点“仍要打开”。
 
 装好以后它从 GitHub Releases 更新自己（Iris 菜单 → *Check for Updates…*，另外每 6 小时查一次），不用再下载安装包。
 
@@ -69,6 +69,7 @@ max_output_tokens = 32000
 # images = false                  # 默认能接收图片
 # fast = true                     # 服务对这个模型卖更快的处理；默认关
 # ultrafast = true
+# local_only = true             # 只在本机用：SSH 主机拿不到、也不能用这个模型
 # thinking = { low = "", high = "deep" }   # Effort 档位：空值表示去掉；其他值是发给接口的值
 
 [mcp_servers.docs]
@@ -82,7 +83,7 @@ args = ["-y", "some-mcp-server"]
 # retry_max_ms = 32000
 # idle_timeout_ms = 300000
 # first_token_timeout_ms = 0      # 0 = 自动分段首包超时（普通 45s / 流式深度思考 75s / 隐藏思考 300s）
-# stream_idle_timeout_ms = 0      # 0 = 自动流内卡顿超时（普通 45s / 深度思考 90s）
+# stream_idle_timeout_ms = 0      # 0 = 自动流内卡顿超时（普通 45s / 流式深度思考 90s / 隐藏思考 300s）
 # tool_output_chars = 30000
 ```
 
@@ -95,7 +96,7 @@ args = ["-y", "some-mcp-server"]
 ```
 config.toml          设置
 sessions/            会话记录（<id>.jsonl、<id>.info.json）
-sessions/<id>/       命令输出、回退用的旧文件、子 agent 记录、传来的附件
+sessions/<id>/       命令输出、回退用的旧文件、传来的附件
 workspaces/          No Folder 对话的目录
 usage.jsonl          用量账本
 hosts.json           SSH 主机
@@ -169,8 +170,7 @@ npm run test:dmg
 - 设置页只能开关档位；某一档要发别的值时写在 `config.toml` 的 `thinking` 里，保存设置不会丢。
 - `Fast`、`Ultrafast` 打开后，模型菜单里出现 *Speed*。Anthropic 协议发 `speed`，两种 OpenAI 协议发 `service_tier`，值就是 `fast`、`ultrafast`；Gemini 没有这个字段，不提供。有些 Anthropic 预览模型还要 beta 请求头，需要自己写在 `headers` 里。
 - 你在列表里停掉任何模型启动的后台任务，都会立刻告诉模型（包括长期运行的服务，也包括它正在读那条命令时）。例外：按过 Esc 之后，消息随你的下一条消息送到。
-- 前台命令默认等 30 秒、最长 2 分钟；等任务消息的静默上限 10 分钟（`[limits] check_in_ms`），没进展时退避到 20、40 分钟；最多连续自动开 20 轮。
-- 子 agent 的回复次数上限：`general`、`fork` 100 次，`explore` 50 次，自定义类型按 `maxTurns`。
+- 前台命令默认等 30 秒、最长 2 分钟；等任务消息的静默上限 10 分钟（`[limits] check_in_ms`），没进展时退避到 20、40 分钟；60 秒内最多自动开 20 轮。
 - 停止后，没送达的插话排在排队消息前面，接着自动发出。退出时丢弃所有没送达的消息。
 - 压缩时：下一次请求估计超过“窗口减去（输出上限与四分之一窗口中较小者）”就自动压缩；压缩后保留最近约 2 万字符的用户原话。
 - 超限报错提到 `max_tokens` 时先把输出上限减半（不低于 1024）。靠报错文字区分超限、额度用尽和可重试错误。
@@ -183,7 +183,7 @@ npm run test:dmg
 - 工具表在会话创建时固定，中途换模型不换工具。
 - 网络搜索是另发一个请求调用模型服务自带的搜索。
 - 抓网页只跟随同一主机内的跳转。
-- 子 agent 只有一层，没有动态工作流，子 agent 之间不能互发消息。
+- 委派出去的任务是普通会话，组成最多 5 层的树；子会话把结果报给父会话。
 
 **SSH**
 - SSH 全由本机 `irisd` 处理，用系统的 `ssh`，非交互（`BatchMode`）。
@@ -194,14 +194,14 @@ npm run test:dmg
 
 - 没有沙箱，也不询问权限；没有 hooks、插件、代码模式。没有跨对话搜索和 Git 审查界面。只有 arm64 的 macOS 应用，没有正式签名和公证；更新只在 Apple Silicon 上，替换应用时需要它所在的文件夹可写。
 - 从 Dock 打开时，shell 配置里的环境变量（密钥、代理等）读不到。
-- 模型能读到你能读的文件，包括你写进 `config.toml` 的明文密钥（在应用里填的密钥在钥匙串）。
+- 模型能读到你能读的一切，包括密钥：写进 `config.toml` 的是明文；在应用里填的存在钥匙串，但为了更新后不反复弹授权框，设成了任何程序都能免弹窗读取，模型执行一条命令就能拿到。
 - 回退只覆盖 Iris 的改文件工具；超过 50 MB 的文件不留旧版本；分叉出的对话不带分叉前的旧版本。
 - Chat Completions 没有网络搜索。中转服务可能不支持服务端搜索。
 - MCP 只用工具，不支持资源、提示词、采样和 OAuth 登录。
-- 重启 Iris 后任务列表和子 agent 标签页清空，旧的子 agent 不能再看过程或续发任务（记录文件还在）。子 agent 页面里不能直接给它发消息。
-- 子 agent 共用工作目录，没有 worktree；`explore` 的“只读”靠去掉改文件工具和提示词，命令仍能改东西。
-- 什么时候开子 agent、开得是否太多太少，只写在工具说明里，**没有用真实模型验证过**。fork 能否命中缓存也没有验证。
-- 后台命令和终端不跨 `irisd` 重启保留。命令里的 `cd` 不带到下一条。非 UTF-8 文件不能读写。
+- 重启 Iris 后后台任务列表清空（子会话和对话都还在）。
+- 子会话共用工作目录，没有 worktree。
+- 什么时候开子会话、开得是否太多太少，只写在工具说明里；fork 能否命中缓存没有测过。
+- 终端不跨 `irisd` 重启保留；后台命令只在更新重启时保留。命令里的 `cd` 不带到下一条。非 UTF-8 文件不能读写。
 - 图片每张最大约 5 MB，一次最多 20 张。文件面板不渲染 HTML。
 - SSH：不支持密码登录；主机上的 `irisd` 空闲后不会自己退出；主机重启过 `irisd` 后，要等 Iris 重新连上才有模型密钥；重连后终端只补回最近约 200 KB 输出。
 - `iris`（命令行）被 `kill -9` 时来不及清理，命令会留下。

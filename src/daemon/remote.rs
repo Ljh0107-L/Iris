@@ -141,6 +141,8 @@ struct Remote {
     link: Mutex<Option<Link>>,
     /// Ends the task that keeps the connection.
     stop: Mutex<Option<CancellationToken>>,
+    /// Held while the host is given its settings, so they arrive in order.
+    configuring: tokio::sync::Mutex<()>,
 }
 
 #[derive(Default)]
@@ -584,6 +586,7 @@ fn new_remote(config: HostConfig) -> Arc<Remote> {
         }),
         link: Mutex::new(None),
         stop: Mutex::new(None),
+        configuring: tokio::sync::Mutex::new(()),
     })
 }
 
@@ -1461,15 +1464,42 @@ fn is_loopback(address: &str) -> bool {
         })
 }
 
+/// `provider` as a host may have it, without the models kept for this computer
+/// (`None` if that leaves none), and the names of those.
+fn for_a_host(provider: &Provider) -> (Option<Provider>, Vec<String>) {
+    let kept: Vec<String> = provider
+        .models
+        .iter()
+        .filter(|model| model.local_only)
+        .map(|model| model.id.clone())
+        .collect();
+    if kept.is_empty() {
+        return (Some(provider.clone()), kept);
+    }
+    let mut shared = provider.clone();
+    shared.models.retain(|model| !model.local_only);
+    let Some(first) = shared.models.first().map(|model| model.id.clone()) else {
+        return (None, kept);
+    };
+    if kept.contains(&shared.model) {
+        shared.model = first;
+    }
+    (Some(shared), kept)
+}
+
 /// Gives the host the model services. Keys go into its memory only; for the
 /// services reached through this computer they do not go at all.
 async fn configure(hub: &Arc<Hub>, remote: &Arc<Remote>, link: &Link) -> Result<(), String> {
+    // One at a time, and read only once it is this one's turn: an earlier save
+    // that is slow to send must not overwrite a later one.
+    let _turn = remote.configuring.lock().await;
     let route = lock(&remote.config).route;
     let config = hub.config()?;
     let unreachable: Vec<String> = if route == Route::Auto && link.tunnel.is_some() {
         let urls: Vec<&str> = config
             .providers
             .values()
+            .filter(|provider| for_a_host(provider).0.is_some())
             .map(|provider| provider.base_url.as_str())
             .filter(|url| !is_loopback(url))
             .collect();
@@ -1485,7 +1515,13 @@ async fn configure(hub: &Arc<Hub>, remote: &Arc<Remote>, link: &Link) -> Result<
     let forwarder = hub.remotes.forwarder(hub).await?;
     let mut providers = Map::new();
     let mut forwarded = Vec::new();
+    let mut local_only = Map::new();
     for (name, provider) in &config.providers {
+        let (shared, kept) = for_a_host(provider);
+        if !kept.is_empty() {
+            local_only.insert(name.clone(), json!(kept));
+        }
+        let Some(mut sent) = shared else { continue };
         let key = hub.key(name, provider).ok().flatten();
         let through = match route {
             Route::Forward => true,
@@ -1494,7 +1530,6 @@ async fn configure(hub: &Arc<Hub>, remote: &Arc<Remote>, link: &Link) -> Result<
                 is_loopback(&provider.base_url) || unreachable.contains(&provider.base_url)
             }
         };
-        let mut sent: Provider = provider.clone();
         sent.api_key_env = None;
         sent.api_key = key;
         if through && let Some(port) = link.tunnel {
@@ -1508,11 +1543,17 @@ async fn configure(hub: &Arc<Hub>, remote: &Arc<Remote>, link: &Link) -> Result<
             serde_json::to_value(sent).map_err(|error| error.to_string())?,
         );
     }
+    // A default that stays here gives way to the first service the host has.
+    let default = config
+        .default
+        .filter(|name| providers.contains_key(name))
+        .or_else(|| providers.keys().next().cloned());
     link.call(
         "remote.configure",
         json!({
             "providers": providers,
-            "default": config.default,
+            "default": default,
+            "local_only": local_only,
         }),
     )
     .await?;
@@ -1564,6 +1605,38 @@ mod tests {
             build_for(local_platform()).unwrap(),
             std::env::current_exe().unwrap()
         );
+    }
+
+    #[test]
+    fn a_host_gets_no_model_kept_for_this_computer() {
+        let config = crate::config::Config::parse(
+            r#"
+[providers.mixed]
+protocol = "openai-chat"
+base_url = "https://x.test/v1"
+model = "home"
+[[providers.mixed.models]]
+id = "home"
+local_only = true
+[[providers.mixed.models]]
+id = "away"
+[providers.private]
+protocol = "openai-chat"
+base_url = "https://y.test/v1"
+[[providers.private.models]]
+id = "secret"
+local_only = true
+"#,
+        )
+        .unwrap();
+        let (shared, kept) = for_a_host(&config.providers["mixed"]);
+        let shared = shared.unwrap();
+        assert_eq!(kept, ["home"]);
+        assert_eq!(shared.model, "away");
+        assert_eq!(shared.models.len(), 1);
+        let (shared, kept) = for_a_host(&config.providers["private"]);
+        assert!(shared.is_none());
+        assert_eq!(kept, ["secret"]);
     }
 
     #[test]
