@@ -213,6 +213,24 @@ impl Hub {
         );
     }
 
+    pub fn is_web_client(client: u64) -> bool {
+        client >= super::web::WEB_CLIENT_BASE
+    }
+
+    pub fn is_connected(&self, client: u64) -> bool {
+        lock(&self.clients).contains_key(&client)
+    }
+
+    /// Returns `None` if `client` is disconnected (or a web client without visitor metadata),
+    /// `Some(None)` for a connected host owner, and `Some(Some(visitor))` for a connected web visitor.
+    pub fn client_role(&self, client: u64) -> Option<Option<WebVisitor>> {
+        let visitor = lock(&self.clients).get(&client)?.visitor.clone();
+        if Self::is_web_client(client) && visitor.is_none() {
+            return None;
+        }
+        Some(visitor)
+    }
+
     pub fn web_visitor(&self, client: u64) -> Option<WebVisitor> {
         lock(&self.clients)
             .get(&client)

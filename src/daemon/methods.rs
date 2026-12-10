@@ -81,7 +81,6 @@ fn is_concurrent(method: &str) -> bool {
             | "cron.list"
             | "share.status"
             | "presence.get"
-            | "presence.update"
             | "team.list"
             | "side.ask"
             | "session.task"
@@ -135,10 +134,13 @@ pub async fn serve_request(hub: &Arc<Hub>, client: u64, request: Value) {
 /// Replies to one request. `session.open` replies itself, so its snapshot and
 /// the events after it stay in order.
 pub async fn handle(hub: &Arc<Hub>, client: u64, request: Value) {
+    if !hub.is_connected(client) {
+        return;
+    }
     let id = request["id"].clone();
     let method = request["method"].as_str().unwrap_or_default();
     let params = &request["params"];
-    if hub.web_visitor(client).is_some()
+    if (Hub::is_web_client(client) || hub.web_visitor(client).is_some())
         && (WEB_FORBIDDEN.contains(&method) || method == "update.prepareRestart")
     {
         return hub.send_to(
@@ -563,16 +565,17 @@ async fn dispatch(
         "share.revoke" => hub.share.revoke_visitor(hub, text(params, "visitor_id")?)?,
         "presence.get" => hub.share.presence_json(),
         "presence.update" => {
-            let visitor = hub.web_visitor(client);
-            let session_id = params["session_id"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
-            let view = params["view"].as_str().unwrap_or("").to_string();
-            let typing = params["typing"].as_bool();
-            hub.share
-                .update_presence(hub, client, visitor, session_id, view, typing);
+            if let Some(visitor) = hub.client_role(client) {
+                let session_id = params["session_id"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let view = params["view"].as_str().unwrap_or("").to_string();
+                let typing = params["typing"].as_bool();
+                hub.share
+                    .update_presence(hub, client, visitor, session_id, view, typing);
+            }
             Value::Null
         }
         "session.stop" => {

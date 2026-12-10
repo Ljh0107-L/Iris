@@ -74,7 +74,7 @@ pub async fn route(
     let Some(host) = host else {
         return Ok(false);
     };
-    if hub.web_visitor(client).is_some() {
+    if Hub::is_web_client(client) || hub.web_visitor(client).is_some() {
         return Err("web visitors may only access this host".into());
     }
     if let Some(object) = params.as_object_mut() {

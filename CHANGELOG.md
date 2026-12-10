@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.5.1
+
+Web Share presence race fix and JS-safe web client ids:
+
+- **Fixed duplicate "Owner" entries in Web Share online presence**: moved `presence.update` out of `is_concurrent` so it executes strictly before WebSocket disconnect cleanup, added `Hub::is_connected` and `Hub::client_role` guards (also enforced in `methods::handle` and `workspace::route`) so a late RPC from a disconnected Web visitor can never be misclassified as a permanent zombie `"Owner"` entry.
+- **Fixed Web visitor `client_id` precision collision in JavaScript**: lowered `WEB_CLIENT_BASE` from `1 << 62` (above JS `Number.MAX_SAFE_INTEGER`) to `1 << 32` so every WebSocket visitor keeps a distinct, exact integer `client_id` in frontend JSON and React keys.
+
 ## 1.5.0
 
 Models that stay on this Mac, and fixes for long thinking, replayed history, settings pushed to SSH hosts and keys:

@@ -109,6 +109,12 @@
 | 手动停掉的后台任务一律告诉模型 | 完成 | `tests/background.rs::watched_output_wakes_and_a_server_is_left_alone` `tests/background.rs::a_stop_is_told_even_when_the_model_was_reading_the_command` |
 | 右侧栏：上下文占用（重开应用后仍在）和输出速度 | 完成 | `test/ui/stage2.ui.mjs::model services, the Keychain, switching models, context and compaction` `tests/daemon_sessions.rs::a_conversation_opened_again_still_says_how_full_it_is` |
 
+## v1.5.1：修复 Web Share 僵尸 Owner 竞态与 Web `client_id` 精度碰撞
+
+| 功能 | 状态 | 自动测试 |
+|---|---|---|
+| `presence.update` 改为内联顺序执行并校验连接态与角色，杜绝断连访客误写僵尸 Owner；Web 访客 `client_id` 起点改为 `1 << 32` 落入 JS 安全整数范围 | 完成 | `src/daemon/share.rs::disconnected_visitor_presence_update_never_creates_zombie_owner` `tests/web_share.rs::web_share_auth_isolation_presence_and_revocation` |
+
 ## v1.5.0：本机专用模型、长思考与历史回传修复
 
 | 功能 | 状态 | 自动测试 |

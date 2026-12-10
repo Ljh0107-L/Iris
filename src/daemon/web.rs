@@ -25,8 +25,11 @@ const MAX_WEB_UPLOAD_BYTES: usize = 50 * 1024 * 1024;
 const MAX_WS_FRAME: usize = 16 * 1024 * 1024;
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
-/// High-bit client ids so web connections never collide with Unix-socket client ids.
-static NEXT_WEB_CLIENT: AtomicU64 = AtomicU64::new(1 << 62);
+/// Client id base for WebSocket visitors: disjoint from Unix-socket client ids (1, 2, …)
+/// while staying well below JavaScript's `Number.MAX_SAFE_INTEGER` (2^53 - 1) so
+/// frontend JSON parsing preserves distinct `client_id` keys.
+pub(crate) const WEB_CLIENT_BASE: u64 = 1 << 32;
+static NEXT_WEB_CLIENT: AtomicU64 = AtomicU64::new(WEB_CLIENT_BASE);
 
 /// Spawns the accept loop until `stop` is cancelled.
 pub fn spawn_server(

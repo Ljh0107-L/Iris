@@ -1468,4 +1468,53 @@ mod tests {
             hub.share.shut_down();
         }
     }
+
+    #[tokio::test]
+    async fn disconnected_visitor_presence_update_never_creates_zombie_owner() {
+        let temp = tempfile::tempdir().unwrap();
+        let hub = Hub::new(Home::new(temp.path().to_path_buf()));
+
+        // Web client ids must stay within JavaScript Number.MAX_SAFE_INTEGER (2^53 - 1).
+        const JS_MAX_SAFE_INT: u64 = (1u64 << 53) - 1;
+        const {
+            assert!(super::super::web::WEB_CLIENT_BASE < JS_MAX_SAFE_INT);
+            assert!(super::super::web::WEB_CLIENT_BASE + 1_000_000 < JS_MAX_SAFE_INT);
+        }
+
+        let web_client = super::super::web::WEB_CLIENT_BASE + 7;
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let visitor = WebVisitor {
+            id: "v-test".into(),
+            name: "Alice".into(),
+        };
+        hub.connect_visitor(web_client, tx, visitor.clone(), CancellationToken::new());
+        hub.share
+            .register_visitor_presence(&hub, web_client, &visitor);
+        assert_eq!(
+            hub.share.presence_json()["online"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Simulate disconnect + remove_presence followed by a late presence.update.
+        hub.disconnect(web_client);
+        hub.share.remove_presence(&hub, web_client);
+        super::super::methods::serve_request(
+            &hub,
+            web_client,
+            json!({"id": 99, "method": "presence.update", "params": {"session_id": "s1", "view": "session"}}),
+        )
+        .await;
+
+        let online = hub.share.presence_json()["online"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert!(
+            online.is_empty(),
+            "disconnected visitor must not re-enter presence as a zombie Owner: {online:?}"
+        );
+    }
 }
