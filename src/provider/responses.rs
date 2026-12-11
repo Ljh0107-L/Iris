@@ -5,7 +5,6 @@ use std::collections::HashMap;
 use serde_json::{Value, json};
 
 use super::*;
-use crate::config::Auth;
 use crate::message::Assistant;
 
 pub fn request(
@@ -30,27 +29,20 @@ pub fn request(
             })
         })
         .collect();
-    let mut body = json!({
-        "model": provider.model,
-        "instructions": context.system,
-        "input": input(context.history, provider.supports_images()),
-        "tools": tools,
-        "stream": true,
-        "store": false,
-        "include": ["reasoning.encrypted_content"],
-        "prompt_cache_key": context.session_id,
-        "max_output_tokens": context.max_output_tokens,
-    });
-    // Requests paid for by the ChatGPT plan may not set a limit of their own.
-    if provider.auth == Auth::Chatgpt
-        && let Some(body) = body.as_object_mut()
-    {
-        body.remove("max_output_tokens");
-    }
     HttpRequest {
         url: url_of(provider, "responses"),
         headers,
-        body,
+        body: json!({
+            "model": provider.model,
+            "instructions": context.system,
+            "input": input(context.history, provider.supports_images()),
+            "tools": tools,
+            "stream": true,
+            "store": false,
+            "include": ["reasoning.encrypted_content"],
+            "prompt_cache_key": context.session_id,
+            "max_output_tokens": context.max_output_tokens,
+        }),
     }
 }
 

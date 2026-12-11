@@ -81,11 +81,6 @@ test('helpers', () => {
   assert.deepEqual(partialArguments('{"pa'), {});
   assert.equal(providerFailure('HTTP 429: rate_limit_error').kind, 'rate');
   assert.equal(providerFailure('HTTP 400: prompt is too long').fix, 'compact');
-  // The ChatGPT plan: its limit and a sign-in that is over each name the one thing that helps.
-  const limit = providerFailure('HTTP 429: {"error":{"code":"subscription_sharing_usage_limit_exceeded","message":"limit"}}');
-  assert.deepEqual([limit.kind, limit.fix], ['planLimit', 'usage']);
-  assert.equal(providerFailure('subscription_sharing_usage_limit_exceeded: limit').kind, 'planLimit');
-  assert.equal(providerFailure('You are signed out of ChatGPT. Sign in again in Settings → Models.').fix, 'settings');
   assert.equal(toolSummary([{ name: 'bash', arguments: {} }, { name: 'bash', arguments: {} }, { name: 'read', arguments: { path: 'a/b.rs' } }]), 'Ran 2 commands, read b.rs');
   const t = run([entry(1, user('find the needle'))]);
   assert.deepEqual(findBlocks(displayBlocks(t), {}, 'NEEDLE'), ['u1']);

@@ -87,8 +87,6 @@ args = ["-y", "some-mcp-server"]
 # tool_output_chars = 30000
 ```
 
-用 ChatGPT 订阅登录后，应用会自己写一个带 `auth = "chatgpt"` 的服务（`openai-responses`，地址 `https://api.openai.com/v1`）：它没有密钥，请求用登录换来的令牌，模型全部只在本机用。不用手写它。
-
 `api_key_env` 从 `irisd` 的环境里读。**从 Dock 打开的应用拿不到你在 shell 配置里 `export` 的变量**（Iris 只从登录 shell 取 `PATH` 和 `LANG`），所以日常使用请在应用里填密钥（进钥匙串）；`api_key_env` 适合从终端启动的情况。
 
 ## 数据在哪
@@ -97,7 +95,6 @@ args = ["-y", "some-mcp-server"]
 
 ```
 config.toml          设置
-chatgpt.json         ChatGPT 订阅的登录（只有你能读；只在本机）
 sessions/            会话记录（<id>.jsonl、<id>.info.json）
 sessions/<id>/       命令输出、回退用的旧文件、传来的附件
 workspaces/          No Folder 对话的目录
@@ -223,7 +220,6 @@ npm run test:dmg
 7. Gemini：工具结果和插话同在一条内容里；`parametersJsonSchema`、签名回传、占位签名。
 8. Effort 和 Fast、Ultrafast 在各协议上的字段，服务认不认。
 9. 图片输入。
-10. ChatGPT 订阅登录（Sign in with ChatGPT）：按 OpenAI 的文档实现，只用假的登录服务测过。真实的登录页、换令牌、续期、模型列表的字段、哪些请求字段被订阅通道拒绝，都没有验证。
 10. 网络搜索：Anthropic、Responses、Gemini 三种服务端搜索的请求和回复格式。假服务只模拟了 Anthropic 的。
 11. 真实的 GPT 模型用 `apply_patch`、`write_stdin` 是否顺手。
 12. 系统提示词和各工具说明的实际效果（目标、子 agent、技能，以及命令说明 `description` 是否会填）。

@@ -43,7 +43,7 @@ let updater = null;
 const send = (channel, payload) => { if (window && !window.isDestroyed()) window.webContents.send('iris:event', { channel, payload }); };
 
 // What tests can see in place of native notifications and dialogs.
-const seenByTests = { notifications: [], opened: [], quitQuestions: [], quitAnswer: process.env.IRIS_TEST_QUIT ?? 'quit' };
+const seenByTests = { notifications: [], quitQuestions: [], quitAnswer: process.env.IRIS_TEST_QUIT ?? 'quit' };
 if (testing) globalThis.irisTest = seenByTests;
 
 function notify(sessionId, title, body) {
@@ -95,8 +95,6 @@ const shellMethods = {
     return result.canceled ? [] : result.filePaths;
   },
   'shell.openExternal': ({ url }) => {
-    // A test never opens the browser: it reads where the app wanted to go.
-    if (testing) { seenByTests.opened.push(url); return null; }
     if (/^(https?|mailto):/i.test(url)) return shell.openExternal(url);
     return null;
   },

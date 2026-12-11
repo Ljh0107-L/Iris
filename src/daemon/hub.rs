@@ -10,8 +10,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
 
-use crate::chatgpt::{Account, Key};
-use crate::config::{Auth, Config, Limits, Model, Provider};
+use crate::config::{Config, Limits, Model, Provider};
 use crate::control::TaskNotice;
 use crate::home::Home;
 use crate::mcp;
@@ -62,7 +61,7 @@ fn sessions_dir_mtime(home: &Home) -> Option<SystemTime> {
 pub struct Target {
     pub name: String,
     pub provider: Provider,
-    pub api_key: Key,
+    pub api_key: Option<String>,
     pub limits: Limits,
     pub hidden_env: Vec<String>,
 }
@@ -115,9 +114,6 @@ pub struct Hub {
     pub terminals: terminal::Terminals,
     /// API keys saved from the app.
     pub secrets: Arc<dyn secrets::Store>,
-    /// The ChatGPT sign-in, which stays on this computer.
-    pub chatgpt: Arc<Account>,
-    pub sign_in: Mutex<super::chatgpt::SignIn>,
     clients: Mutex<HashMap<u64, Client>>,
     pub hosts: Mutex<HashMap<String, Arc<Host>>>,
     /// In-memory cache of local session `.info.json` files keyed by directory mtime.
@@ -152,8 +148,6 @@ impl Hub {
         let (configured, _) = tokio::sync::watch::channel(false);
         Arc::new(Hub {
             secrets: secrets::open(home.root()),
-            chatgpt: Arc::new(Account::open(&home)),
-            sign_in: Mutex::default(),
             terminals: terminal::Terminals::default(),
             home,
             clients: Mutex::default(),
@@ -1385,24 +1379,10 @@ impl Hub {
     /// The providers an interface can offer. Keys never leave the daemon.
     pub fn settings(&self) -> Result<Value, String> {
         let config = self.config()?;
-        let signed_in = self.chatgpt.status().signed_in;
         let providers: Vec<Value> = config
             .providers
             .iter()
             .map(|(name, p)| {
-                if p.auth == Auth::Chatgpt {
-                    return json!({
-                        "name": name,
-                        "protocol": p.protocol,
-                        "base_url": p.base_url,
-                        "model": p.model,
-                        "models": model_list(p),
-                        "auth": "chatgpt",
-                        "has_key": signed_in,
-                        "key_source": "chatgpt",
-                        "key_env": null,
-                    });
-                }
                 let given = lock(&self.pushed)
                     .as_ref()
                     .is_some_and(|pushed| pushed.providers.contains_key(name));
@@ -1438,7 +1418,6 @@ impl Hub {
         Ok(json!({
             "providers": providers,
             "default": default,
-            "chatgpt": super::chatgpt::state(self, &config),
         }))
     }
 
@@ -1455,15 +1434,10 @@ impl Hub {
     }
 
     pub fn settings_changed(self: &Arc<Self>) {
-        self.announce_settings();
-        self.remotes.settings_changed(self);
-    }
-
-    /// Shows a change that hosts have no part in, such as a sign-in under way.
-    pub fn announce_settings(&self) {
         if let Ok(settings) = self.settings() {
             self.broadcast(&json!({"event": "settings", "data": settings}));
         }
+        self.remotes.settings_changed(self);
     }
 
     /// Why `model` of the service `provider` may not be used here, if the app
@@ -1505,10 +1479,7 @@ impl Hub {
         }
         crate::thinking::apply(&mut found, thinking);
         crate::thinking::apply_speed(&mut found, speed);
-        let api_key = match found.auth {
-            Auth::Key => Key::Fixed(self.key(&name, &found)?),
-            Auth::Chatgpt => Key::Chatgpt(self.chatgpt.clone()),
-        };
+        let api_key = self.key(&name, &found)?;
         Ok(Target {
             name,
             api_key,

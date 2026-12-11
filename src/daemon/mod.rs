@@ -1,7 +1,6 @@
 //! `irisd`: sessions that outlive the interface, spoken to over a Unix socket
 //! in JSON lines. See docs/ipc.md.
 
-mod chatgpt;
 mod commands;
 mod cron;
 mod discover;
@@ -126,6 +125,7 @@ pub async fn serve(home: Home) -> io::Result<()> {
     let listener = UnixListener::bind(&path)?;
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
     let hub = Hub::new(home);
+    providers::forget_chatgpt_plan(&hub);
     remote::Remotes::restore(&hub);
     cron::start_scheduler(hub.clone(), hub.shutdown.clone());
     update_resume::spawn_resume(hub.clone());

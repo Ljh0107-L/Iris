@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.5.4
+
+- **Signing in with ChatGPT is removed.** On that route OpenAI's newest models are served almost without prompt caching, so every step of a conversation was charged for its whole context, and there is no way to read what is left of the plan. Everything 1.5.2 and 1.5.3 added for it is gone; the rest of the app is as it was in 1.5.1.
+- When Iris starts it takes the ChatGPT service out of `config.toml` and deletes `~/.iris/chatgpt.json`. This does not tell OpenAI: sign out in 1.5.3 before updating, or remove Iris under ChatGPT Settings → Usage.
+
 ## 1.5.3
 
 - **Signing in with ChatGPT now completes.** OpenAI registers the app on the first sign-in but refuses the code that comes with that registration (`invalid_grant`). Iris now does what OpenAI's own client does: it keeps the client it was issued and sends the browser straight back to ask as that client, so the first sign-in takes one more account choice in the browser instead of failing. A later attempt no longer registers Iris again.

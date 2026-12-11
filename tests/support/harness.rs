@@ -28,7 +28,6 @@ pub fn provider(protocol: Protocol, base_url: &str) -> Provider {
     Provider {
         toolset: None,
         exact_url: false,
-        auth: Default::default(),
         models: Vec::new(),
         protocol,
         base_url: versioned,
@@ -102,7 +101,7 @@ impl Harness {
             session,
             AgentOptions {
                 provider,
-                api_key: Some("test-key".to_string()).into(),
+                api_key: Some("test-key".into()),
                 limits,
                 hidden_env: vec!["IRIS_TEST_SECRET".into()],
             },
@@ -140,7 +139,7 @@ impl Harness {
             session,
             AgentOptions {
                 provider,
-                api_key: Some("test-key".to_string()).into(),
+                api_key: Some("test-key".into()),
                 limits: limits(),
                 hidden_env: vec![],
             },

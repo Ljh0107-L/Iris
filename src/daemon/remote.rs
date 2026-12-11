@@ -1640,27 +1640,6 @@ local_only = true
     }
 
     #[test]
-    fn a_host_gets_nothing_of_the_chatgpt_plan() {
-        let config = crate::config::Config::parse(
-            r#"
-[providers.ChatGPT]
-protocol = "openai-responses"
-base_url = "https://api.openai.com/v1"
-auth = "chatgpt"
-[[providers.ChatGPT.models]]
-id = "one"
-[[providers.ChatGPT.models]]
-id = "two"
-local_only = false
-"#,
-        )
-        .unwrap();
-        let (shared, kept) = for_a_host(&config.providers["ChatGPT"]);
-        assert!(shared.is_none());
-        assert_eq!(kept, ["one", "two"]);
-    }
-
-    #[test]
     fn ssh_says_which_port_it_got() {
         assert_eq!(
             allocated_port("Allocated port 62447 for remote forward to 127.0.0.1:9"),

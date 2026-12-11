@@ -18,7 +18,7 @@ use crate::tools::{self, Toolset};
 use super::hub::Hub;
 use super::info::{self, Info};
 use super::{PROTOCOL, VERSION};
-use super::{chatgpt, commands, files, git, providers, workspace};
+use super::{commands, files, git, providers, workspace};
 
 pub(crate) fn text<'a>(params: &'a Value, key: &str) -> Result<&'a str, String> {
     params[key]
@@ -26,10 +26,7 @@ pub(crate) fn text<'a>(params: &'a Value, key: &str) -> Result<&'a str, String> 
         .ok_or_else(|| format!("missing parameter `{key}`"))
 }
 
-const WEB_FORBIDDEN: [&str; 21] = [
-    "chatgpt.signIn",
-    "chatgpt.signOut",
-    "chatgpt.cancel",
+const WEB_FORBIDDEN: [&str; 18] = [
     "providers.save",
     "providers.delete",
     "providers.default",
@@ -51,9 +48,6 @@ const WEB_FORBIDDEN: [&str; 21] = [
 ];
 
 fn sanitize_settings_for_web(mut settings: Value) -> Value {
-    if let Some(all) = settings.as_object_mut() {
-        all.remove("chatgpt");
-    }
     if let Some(list) = settings["providers"].as_array_mut() {
         for p in list {
             if let Some(obj) = p.as_object_mut() {
@@ -226,12 +220,6 @@ async fn dispatch(
             hub.settings()?
         }
         "providers.discover" => providers::discover(hub, params).await?,
-        "chatgpt.signIn" => chatgpt::sign_in(hub).await?,
-        "chatgpt.signOut" => chatgpt::sign_out(hub).await?,
-        "chatgpt.cancel" => {
-            chatgpt::cancel(hub);
-            json!({})
-        }
         "session.rename" => {
             let title = text(params, "title")?.trim().to_string();
             if title.is_empty() {
@@ -561,8 +549,7 @@ async fn dispatch(
                 question,
                 quote,
                 side_history,
-            )
-            .await?
+            )?
         }
         "share.status" => hub.share.status(),
         "share.start" => {
