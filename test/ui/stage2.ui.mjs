@@ -174,12 +174,14 @@ test('model services, the Keychain, switching models, context and compaction', a
   assert.equal(await effort.getByRole('switch').count(), 0);
   assert.deepEqual(await effort.locator('.menu-item .menu-label').allTextContents(), ['Medium', 'High', 'Extra', 'Max']);
   // It opens to the right of the menu, its foot level with the row it came from.
+  // Both menus animate on entry. Compare their final coordinates, not a
+  // transformed parent row against an already settled submenu.
+  await effort.evaluate(el => Promise.all([...el.ownerDocument.querySelectorAll('.popover')]
+    .flatMap(menu => menu.getAnimations().map(animation => animation.finished))));
   const menuBox = await page.locator('.popover', { has: page.locator('.model-menu') }).boundingBox();
-  const subBox = await page.locator('.popover.effort-menu').boundingBox();
-  const rowBox = await page.locator('.model-menu').getByRole('button', { name: /^Effort/ }).boundingBox();
-  assert.ok(subBox.x >= menuBox.x + menuBox.width - 6, `the list opened over or left of the menu: ${subBox.x} and ${menuBox.x + menuBox.width}`);
-  await page.waitForTimeout(400);
   const settledBox = await page.locator('.popover.effort-menu').boundingBox();
+  const rowBox = await page.locator('.model-menu').getByRole('button', { name: /^Effort/ }).boundingBox();
+  assert.ok(settledBox.x >= menuBox.x + menuBox.width - 6, `the list opened over or left of the menu: ${settledBox.x} and ${menuBox.x + menuBox.width}`);
   assert.ok(Math.abs(settledBox.y + settledBox.height - (rowBox.y + rowBox.height + 6)) <= 2, `the list is not level with its row: ${JSON.stringify({ settledBox, rowBox, menuBox, window: await page.evaluate(() => [innerWidth, innerHeight]) })}`);
   await shots(page, 'stage2-model-menu');
   await effort.getByText('Extra', { exact: true }).click();

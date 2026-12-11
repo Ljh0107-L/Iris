@@ -117,6 +117,8 @@ pub struct Toolbox {
     pub model: Mutex<(Provider, Option<String>)>,
     /// Token use of those requests, not yet recorded.
     pub spending: Mutex<Vec<(Protocol, String, Usage)>>,
+    /// Shared by searches running in parallel in this turn.
+    search_failures: std::sync::atomic::AtomicUsize,
 }
 
 impl Toolbox {
@@ -150,6 +152,7 @@ impl Toolbox {
             sent: Mutex::default(),
             model: Mutex::new((provider, None)),
             spending: Mutex::default(),
+            search_failures: Default::default(),
         }
     }
 
@@ -200,6 +203,11 @@ impl Toolbox {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
+    }
+
+    pub(crate) fn reset_search_failures(&self) {
+        self.search_failures
+            .store(0, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn set_model(&self, provider: Provider, api_key: Option<String>) {

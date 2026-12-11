@@ -25,3 +25,14 @@ test('nothing used yet', () => {
 test('a chart ends on a round number', () => {
   assert.deepEqual([0, 1, 7, 1800, 2400, 2_600_000].map(niceCeiling), [1, 1, 10, 2000, 2500, 5_000_000]);
 });
+
+import { share } from '../app/renderer/src/metrics.js';
+
+test('cache percentages distinguish near-complete and complete hits', () => {
+  assert.equal(share(643903, 646689), '99.57%');
+  assert.equal(share(999999, 1000000), '>99.99%');
+  assert.equal(share(2560, 5306), '48.25%');
+  assert.equal(share(100, 100), '100%');
+  assert.equal(share(0, 100), '0%');
+  assert.equal(share(0, 0), '—');
+});

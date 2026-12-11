@@ -413,6 +413,7 @@ impl Agent {
     /// How the turn ended; `None` if it failed.
     async fn run_turn(&mut self, message: Option<Outgoing>) -> Option<TurnEnd> {
         self.turn_calls = 0;
+        self.toolbox.reset_search_failures();
         let stop = self.control.begin_turn();
         // The interface hears about a stop at once, not when cleanup is done.
         let stopped = StopReport::new(stop.clone(), self.events.clone());

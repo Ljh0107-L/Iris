@@ -39,4 +39,11 @@ export function speedSummary(requests) {
 /** A wait as it is read: milliseconds, or seconds. */
 export const waitLabel = ms => ms < 1000 ? `${Math.round(ms)}ms` : `${(ms / 1000).toFixed(ms < 10000 ? 2 : 1)}s`;
 
-export const share = (part, whole) => whole ? `${Math.round(part * 100 / whole)}%` : '—';
+export function share(part, whole) {
+  if (!whole || !Number.isFinite(part) || part < 0 || part > whole) return '—';
+  if (part === 0 || part === whole) return part ? '100%' : '0%';
+  const percent = (100 * part / whole).toFixed(2);
+  if (percent === '100.00') return '>99.99%';
+  if (percent === '0.00') return '<0.01%';
+  return `${Number(percent)}%`;
+}

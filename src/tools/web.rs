@@ -1,5 +1,6 @@
 //! `web_fetch` reads a page; `web_search` asks the model service's own search.
 
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use futures_util::StreamExt;
@@ -13,6 +14,9 @@ use super::{CallContext, NOT_RUN, ToolOutput};
 
 const MAX_PAGE_BYTES: usize = 5 * 1024 * 1024;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_SEARCH_FAILURES: usize = 2;
+const SEARCH_PAUSED: &str = "Web search failed twice in a row. No more searches this turn. Use web_fetch with a known URL or explain what could not be verified.";
+const GEMINI_SEARCH_TIMEOUT: Duration = Duration::from_secs(60);
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(180);
 const MAX_REDIRECTS: usize = 10;
 
@@ -184,6 +188,20 @@ fn search_request(
     request.body["tools"] = json!([tool]);
     match provider.protocol {
         Protocol::Gemini => {
+            // Search is a separate retrieval call. Do not spend its entire
+            // output budget on the conversation's high-effort reasoning.
+            let listed = provider.listed(&provider.model);
+            let thinking = &mut request.body["generationConfig"]["thinkingConfig"];
+            if (thinking.is_object() || thinking.is_null())
+                && thinking.get("thinkingBudget").is_none()
+                && crate::thinking::offered(listed).contains(&"low")
+            {
+                let low = listed
+                    .and_then(|m| m.thinking.get("low"))
+                    .map_or("low", String::as_str);
+                thinking["thinkingLevel"] = json!(low);
+                thinking["includeThoughts"] = json!(false);
+            }
             request.url = request
                 .url
                 .replace(":streamGenerateContent", ":generateContent")
@@ -233,6 +251,7 @@ fn search_result(protocol: Protocol, reply: &Value) -> (String, Vec<(String, Str
                 input: count(&usage["input_tokens"])
                     + count(&usage["cache_read_input_tokens"])
                     + count(&usage["cache_creation_input_tokens"]),
+                cached: count(&usage["cache_read_input_tokens"]),
                 output: count(&usage["output_tokens"]),
                 ..Usage::default()
             }
@@ -250,8 +269,9 @@ fn search_result(protocol: Protocol, reply: &Value) -> (String, Vec<(String, Str
             }
             Usage {
                 input: count(&reply["usage"]["input_tokens"]),
+                cached: count(&reply["usage"]["input_tokens_details"]["cached_tokens"]),
                 output: count(&reply["usage"]["output_tokens"]),
-                ..Usage::default()
+                reasoning: count(&reply["usage"]["output_tokens_details"]["reasoning_tokens"]),
             }
         }
         Protocol::Gemini => {
@@ -269,19 +289,24 @@ fn search_result(protocol: Protocol, reply: &Value) -> (String, Vec<(String, Str
             let usage = &reply["usageMetadata"];
             Usage {
                 input: count(&usage["promptTokenCount"]),
+                cached: count(&usage["cachedContentTokenCount"]),
                 output: count(&usage["candidatesTokenCount"]) + count(&usage["thoughtsTokenCount"]),
-                ..Usage::default()
+                reasoning: count(&usage["thoughtsTokenCount"]),
             }
         }
     };
     (text, sources, usage)
 }
 
-async fn run_search(query: &str, context: &CallContext) -> Result<String, String> {
+async fn run_search(
+    query: &str,
+    context: &CallContext,
+    provider: crate::config::Provider,
+    key: Option<String>,
+) -> Result<String, String> {
     if let Some(why) = context.control.refused() {
         return Err(why);
     }
-    let (provider, key) = context.toolbox.model();
     let request = search_request(&provider, key.as_deref(), query)?;
     let client = crate::transport::client(&provider.base_url)?;
     let mut builder = client
@@ -312,6 +337,16 @@ async fn run_search(query: &str, context: &CallContext) -> Result<String, String
         .toolbox
         .spent(provider.protocol, &provider.model, usage);
     if text.trim().is_empty() && sources.is_empty() {
+        if provider.protocol == Protocol::Gemini {
+            let reason = reply["candidates"][0]["finishReason"]
+                .as_str()
+                .or_else(|| reply["promptFeedback"]["blockReason"].as_str())
+                .unwrap_or("unknown");
+            return Err(format!(
+                "Gemini returned no usable search text or sources (finish: {reason}, reasoning tokens: {}). Do not repeat this search. Try web_fetch with a known URL.",
+                usage.reasoning
+            ));
+        }
         return Err("the search returned nothing".into());
     }
     if !sources.is_empty() {
@@ -327,12 +362,108 @@ pub async fn search(arguments: &Value, context: &CallContext) -> ToolOutput {
     let Some(query) = arguments["query"].as_str().filter(|q| !q.trim().is_empty()) else {
         return ToolOutput::error("missing required string argument `query`");
     };
-    let work = tokio::time::timeout(SEARCH_TIMEOUT, run_search(query, context));
-    tokio::select! {
-        _ = context.stop.cancelled() => ToolOutput::error(NOT_RUN),
-        result = work => match result {
-            Ok(result) => result.map(|text| limit(text, context)).into(),
-            Err(_) => ToolOutput::error("the search took too long"),
-        },
+    if context.toolbox.search_failures.load(Ordering::Relaxed) >= MAX_SEARCH_FAILURES {
+        return ToolOutput::error(SEARCH_PAUSED);
+    }
+    let (provider, key) = context.toolbox.model();
+    let deadline = if provider.protocol == Protocol::Gemini {
+        GEMINI_SEARCH_TIMEOUT
+    } else {
+        SEARCH_TIMEOUT
+    };
+    let work = tokio::time::timeout(deadline, run_search(query, context, provider, key));
+    let result = tokio::select! {
+        biased;
+        _ = context.stop.cancelled() => return ToolOutput::error(NOT_RUN),
+        result = work => result.unwrap_or_else(|_| Err(format!(
+            "Web search timed out after {}s. Try web_fetch with a known URL.", deadline.as_secs()
+        ))),
+    };
+    match result {
+        Ok(text) => {
+            context.toolbox.reset_search_failures();
+            ToolOutput::ok(limit(text, context))
+        }
+        Err(error) => {
+            let failures = context
+                .toolbox
+                .search_failures
+                .fetch_add(1, Ordering::Relaxed)
+                + 1;
+            let mut message = limit(error, context);
+            if failures >= MAX_SEARCH_FAILURES {
+                message.push('\n');
+                message.push_str(SEARCH_PAUSED);
+            }
+            ToolOutput::error(message)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn gemini_search_is_independent_of_main_turn_effort() {
+        let mut provider = crate::config::Config::parse(
+            r#"
+[providers.p]
+protocol="gemini"
+base_url="https://example.test/v1"
+[[providers.p.models]]
+id="neon"
+thinking={low="LOW"}
+"#,
+        )
+        .unwrap()
+        .providers
+        .remove("p")
+        .unwrap();
+        let initial = search_request(&provider, None, "example").unwrap();
+        assert_eq!(
+            initial.body["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+            "LOW"
+        );
+        crate::thinking::apply(&mut provider, "xhigh");
+        let req = search_request(&provider, None, "example").unwrap();
+        assert_eq!(
+            req.body["generationConfig"]["thinkingConfig"],
+            json!({"thinkingLevel":"LOW","includeThoughts":false})
+        );
+        assert_eq!(
+            provider.extra_body["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+            "xhigh"
+        );
+        assert_eq!(
+            req.url,
+            "https://example.test/v1/models/neon:generateContent"
+        );
+        assert_eq!(req.body["tools"], json!([{"google_search":{}}]));
+        provider.models[0]
+            .thinking
+            .insert("low".into(), String::new());
+        let req = search_request(&provider, None, "example").unwrap();
+        assert_ne!(
+            req.body["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+            "low"
+        );
+    }
+    #[test]
+    fn search_keeps_sources_and_counts_cache_and_thoughts() {
+        let (text, sources, usage) = search_result(
+            Protocol::Gemini,
+            &json!({
+                "candidates":[{"content":{"parts":[{"thought":true,"text":"private"}]},"groundingMetadata":{"groundingChunks":[{"web":{"uri":"https://example.org"}}]}}],
+                "usageMetadata":{"promptTokenCount":23,"cachedContentTokenCount":12,"thoughtsTokenCount":17}
+            }),
+        );
+        assert!(text.is_empty());
+        assert_eq!(sources.len(), 1);
+        assert_eq!((usage.input, usage.cached, usage.reasoning), (23, 12, 17));
+        let (_, _, usage) = search_result(
+            Protocol::OpenaiResponses,
+            &json!({"usage":{"input_tokens":3300,"input_tokens_details":{"cached_tokens":2560}}}),
+        );
+        assert_eq!(usage.cached, 2560);
     }
 }

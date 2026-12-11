@@ -659,3 +659,48 @@ async fn a_goal_pauses_on_no_progress_stop_and_restart() {
     let snapshot = client.call("session.open", json!({"id": id})).await;
     assert_eq!(goal(&snapshot), Value::Null);
 }
+
+#[tokio::test]
+async fn parallel_search_failures_pause_retries_until_the_next_turn() {
+    let world = World::new(Protocol::Gemini).await;
+    let mut client = world.client().await;
+    let id = start(&mut client, &world).await;
+    let search = |q: &str| call("web_search", json!({"query": q}));
+    let answer = |value: Value| Step::Status {
+        code: 200,
+        headers: vec![("content-type".into(), "application/json".into())],
+        body: value.to_string(),
+    };
+    world
+        .server
+        .push(reply(vec![search("first"), search("second")]));
+    for _ in 0..2 {
+        world.server.push(answer(json!({
+             "candidates":[{"finishReason":"MAX_TOKENS","content":{"parts":[{"thought":true,"text":"hidden"}]}}],
+             "usageMetadata":{"promptTokenCount":100,"cachedContentTokenCount":50,"thoughtsTokenCount":8000}
+        })));
+    }
+    world.server.push(reply(vec![search("third")]));
+    world.server.push(reply(vec![text("No reliable results.")]));
+    send(&mut client, &id, "search").await;
+    client.idle().await;
+    let first = results(&mut client, &id).await;
+    assert_eq!(first.len(), 3);
+    assert!(first[..2].iter().all(|(msg, bad)| *bad
+        && msg.contains("MAX_TOKENS")
+        && msg.contains("8000")
+        && !msg.contains("hidden")));
+    assert!(first[2].1 && first[2].0.contains("No more searches this turn"));
+    assert_eq!(world.server.bodies().len(), 5);
+    world.server.push(reply(vec![search("next turn")]));
+    world.server.push(answer(
+        json!({"candidates":[{"content":{"parts":[{"text":"Recovered"}]}}]}),
+    ));
+    world.server.push(reply(vec![text("Done.")]));
+    send(&mut client, &id, "try again").await;
+    client.idle().await;
+    assert_eq!(
+        results(&mut client, &id).await.last(),
+        Some(&("Recovered".into(), false))
+    );
+}

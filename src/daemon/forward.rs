@@ -153,6 +153,40 @@ async fn read_request(socket: &mut TcpStream) -> Option<Request> {
     })
 }
 
+// A host may still have an old route while configuration is being pushed.
+// Re-check the current Mac policy before resolving the real credential.
+fn allowed_on_host(provider: &Provider, path: &str, body: &[u8]) -> bool {
+    if !provider.models.iter().any(|m| m.local_only) {
+        return true;
+    }
+    if provider.models.iter().all(|m| m.local_only) {
+        return false;
+    }
+    let allowed = |id: &str| {
+        provider.models.iter().any(|m| !m.local_only && m.id == id)
+            && !provider.models.iter().any(|m| m.local_only && m.id == id)
+    };
+    if provider.protocol == crate::message::Protocol::Gemini {
+        let path = path.split('?').next().unwrap_or_default();
+        let Some((_, tail)) = path.rsplit_once("models/") else {
+            return false;
+        };
+        let Some((id, action)) = tail.split_once(':') else {
+            return false;
+        };
+        return matches!(action, "generateContent" | "streamGenerateContent")
+            && (allowed(id) || allowed(&format!("models/{id}")))
+            && !provider
+                .models
+                .iter()
+                .any(|m| m.local_only && m.id.trim_start_matches("models/") == id);
+    }
+    serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| v.get("model")?.as_str().map(allowed))
+        .unwrap_or(false)
+}
+
 async fn serve(mut socket: TcpStream, hub: Arc<Hub>, token: Arc<str>) {
     let Some(request) = tokio::time::timeout(Duration::from_secs(60), read_request(&mut socket))
         .await
@@ -170,12 +204,15 @@ async fn serve(mut socket: TcpStream, hub: Arc<Hub>, token: Arc<str>) {
     let found = name.and_then(|name| {
         let config = hub.config().ok()?;
         let provider = config.providers.get(&name)?.clone();
-        let key = hub.key(&name, &provider).ok().flatten();
-        Some((provider, key))
+        Some((provider, name))
     });
-    let Some((provider, key)) = found else {
+    let Some((provider, name)) = found else {
         return refuse(&mut socket, 404, "that model service is not set up").await;
     };
+    if !allowed_on_host(&provider, rest, &request.body) {
+        return refuse(&mut socket, 403, "model not shared with this host").await;
+    }
+    let key = hub.key(&name, &provider).ok().flatten();
     let base = provider.base_url.trim_end_matches('/');
     let rest = version(base)
         .and_then(|version| rest.strip_prefix(version))
@@ -258,6 +295,54 @@ async fn serve(mut socket: TcpStream, hub: Arc<Hub>, token: Arc<str>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recheck_models_before_forwarding() {
+        let mut p = crate::config::Config::parse(
+            r#"
+[providers.p]
+protocol="openai-responses"
+base_url="https://example.test/v1"
+[[providers.p.models]]
+id="private"
+local_only=true
+[[providers.p.models]]
+id="shared"
+"#,
+        )
+        .unwrap()
+        .providers
+        .remove("p")
+        .unwrap();
+        assert!(allowed_on_host(
+            &p,
+            "v1/responses",
+            br#"{"model":"shared"}"#
+        ));
+        assert!(!allowed_on_host(
+            &p,
+            "v1/responses",
+            br#"{"model":"private"}"#
+        ));
+        assert!(!allowed_on_host(&p, "v1/responses", b"{}"));
+        p.protocol = crate::message::Protocol::Gemini;
+        assert!(allowed_on_host(
+            &p,
+            "v1/models/shared:streamGenerateContent?alt=sse",
+            b"{}"
+        ));
+        assert!(!allowed_on_host(
+            &p,
+            "v1/models/private:generateContent",
+            b"{}"
+        ));
+        p.models[1].local_only = true;
+        assert!(!allowed_on_host(
+            &p,
+            "v1/models/shared:generateContent",
+            b"{}"
+        ));
+    }
 
     #[test]
     fn names_survive_the_address() {

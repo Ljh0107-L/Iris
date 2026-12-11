@@ -116,3 +116,31 @@ test('Esc leaves the command running, and nothing starts until you say something
   assert.match(sent, /news of background tasks/);
   w.check();
 });
+
+test('web search counts time while waiting and cache details show exact reads', async t => {
+  const w = await world();
+  t.after(() => w.close());
+  const page = await w.launch();
+  const { provider } = w;
+  provider.push([call('web_search', { query: 'iris flowers' })]);
+  provider.push([], {
+    status: 200, pauseAt: 'start', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ content: [{ type: 'text', text: 'Garden iris' }], usage: { input_tokens: 10 } }),
+  });
+  provider.push([text('Garden iris found.')], { inputTokens: 43, cachedTokens: 9957 });
+  await send(page, 'search');
+  await provider.waitForPause(1);
+  const elapsed = page.locator('.working-meta', { hasText: 'Web search' });
+  await elapsed.waitFor({ timeout: 5000 });
+  const first = await elapsed.innerText();
+  await page.waitForFunction(before => [...document.querySelectorAll('.working-meta')]
+    .some(el => el.innerText.startsWith('Web search') && el.innerText !== before), first, { timeout: 5000 });
+  provider.release();
+  await seen(page, 'Garden iris found.');
+  await settled(page);
+  assert.equal(await elapsed.count(), 0);
+  await page.getByLabel('Conversation details').click();
+  const row = page.locator('.tps-stats > div', { hasText: 'Cache hit' });
+  await row.getByText('99.57%', { exact: true }).waitFor({ timeout: 5000 });
+  assert.match((await row.getAttribute('title')).replace(/[^0-9]/g, ''), /^995710000/);
+});

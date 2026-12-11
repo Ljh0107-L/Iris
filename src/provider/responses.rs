@@ -29,21 +29,49 @@ pub fn request(
             })
         })
         .collect();
+    let mut items = input(context.history, provider.supports_images());
+    // GPT-6.2+ renders top-level instructions after the conversation, outside
+    // the reusable prefix. Keep the session's stable guidance at the front.
+    // Explicit wire overrides must still replace, not duplicate, that guidance.
+    let prefix = uses_developer_prefix(&provider.model)
+        && !provider.extra_body.contains_key("input")
+        && !provider.extra_body.contains_key("instructions");
+    if prefix && !context.system.is_empty() {
+        items.insert(
+            0,
+            json!({
+                "type":"message", "role":"developer",
+                "content":[{"type":"input_text","text":context.system}]
+            }),
+        );
+    }
+    let mut body = json!({
+        "model": provider.model,
+        "input": items,
+        "tools": tools,
+        "stream": true,
+        "store": false,
+        "include": ["reasoning.encrypted_content"],
+        "prompt_cache_key": context.session_id,
+        "max_output_tokens": context.max_output_tokens,
+    });
+    if !prefix {
+        body["instructions"] = json!(context.system);
+    }
     HttpRequest {
         url: url_of(provider, "responses"),
         headers,
-        body: json!({
-            "model": provider.model,
-            "instructions": context.system,
-            "input": input(context.history, provider.supports_images()),
-            "tools": tools,
-            "stream": true,
-            "store": false,
-            "include": ["reasoning.encrypted_content"],
-            "prompt_cache_key": context.session_id,
-            "max_output_tokens": context.max_output_tokens,
-        }),
+        body,
     }
+}
+
+fn uses_developer_prefix(model: &str) -> bool {
+    let slug = model.rsplit('/').next().unwrap_or(model);
+    let Some(version) = slug.strip_prefix("gpt-6.") else {
+        return false;
+    };
+    let minor = version.split('-').next().unwrap_or_default();
+    minor.parse::<u32>().is_ok_and(|v| v >= 2)
 }
 
 fn input(history: &[Entry], allow_images: bool) -> Vec<Value> {

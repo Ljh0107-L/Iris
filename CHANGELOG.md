@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.5.5
+
+- Iris now sends stable instructions at the start of the conversation for GPT-6.2 and later GPT-6.x Responses models so more of the prompt can be cached.
+- Cache hit percentages show up to two decimal places. Hover over the last request to see exact token counts. Usage totals include cache reads from web searches.
+- Gemini web searches use Low effort when available, independently of the conversation, and time out after 60 seconds. Search failures report the finish reason and reasoning tokens when available.
+- Running searches show elapsed time. After two consecutive failures, further searches pause until the next turn. The agent can still fetch a known URL.
+- The Mac rechecks Local Only settings before forwarding a model request from an SSH host.
+
 ## 1.5.4
 
 - **Signing in with ChatGPT is removed.** On that route OpenAI's newest models are served almost without prompt caching, so every step of a conversation was charged for its whole context, and there is no way to read what is left of the plan. Everything 1.5.2 and 1.5.3 added for it is gone; the rest of the app is as it was in 1.5.1.

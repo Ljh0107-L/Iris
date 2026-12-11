@@ -35,7 +35,7 @@ export function Speed({ entries, spent }) {
   const stats = [
     ...(last ? [
       ['TTFT', waited == null ? '—' : waitLabel(waited), 'The wait from sending the last request to its first token.'],
-      ['Cache hit', share(last.cached, last.input), `Of the last request’s prompt, how much was read from the cache.${spent ? ` Whole conversation: ${share(spent.cached, spent.input)}.` : ''}`],
+      ['Cache hit', share(last.cached, last.input), `Last request: ${last.cached?.toLocaleString() ?? '—'} of ${last.input.toLocaleString()} input tokens read from cache.${spent ? ` Whole conversation: ${share(spent.cached, spent.input)}.` : ''}`],
     ] : []),
     ...(total ? [['Total tokens', formatTokens(total), `Every request of this conversation and its subagents: ${formatTokens(spent.input)} in (${formatTokens(spent.cached)} from the cache), ${formatTokens(spent.output)} out.`]] : []),
   ];

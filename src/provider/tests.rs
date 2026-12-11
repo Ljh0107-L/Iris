@@ -848,3 +848,76 @@ fn tool_result_images_serialize_across_all_four_protocols() {
     let fresh_str = fresh_req.body.to_string();
     assert!(fresh_str.contains("FRESH_A0") && fresh_str.contains("FRESH_B7"));
 }
+
+#[test]
+fn responses_reuse_session_instructions_before_history() {
+    use crate::message::UserKind;
+    let mut provider = crate::config::Config::parse(
+        r#"
+[providers.p]
+protocol = "openai-responses"
+base_url = "https://example.test/v1"
+model = "gpt-6.3-astra"
+"#,
+    )
+    .unwrap()
+    .providers
+    .remove("p")
+    .unwrap();
+    let user = |s: &str| Entry::User {
+        text: s.into(),
+        kind: UserKind::Input,
+        batch: 0,
+        images: vec![],
+        sender: None,
+    };
+    let history = [user("one"), user("two")];
+    let render = |p: &Provider, n: usize, system: &str| {
+        build_request(
+            p,
+            None,
+            &RequestContext {
+                system,
+                tools: &[],
+                history: &history[..n],
+                session_id: "test-session",
+                max_output_tokens: 100,
+            },
+        )
+        .body
+    };
+    for id in [
+        "gpt-6.3-astra",
+        "gpt-6.2-sol",
+        "openai/gpt-6.2-astra-2026-11-17",
+    ] {
+        provider.select(id);
+        let a = render(&provider, 1, "fixed");
+        let b = render(&provider, 2, "fixed");
+        assert!(a.get("instructions").is_none());
+        assert_eq!(
+            a["input"][0],
+            json!({"type":"message","role":"developer","content":[{"type":"input_text","text":"fixed"}]})
+        );
+        assert_eq!(
+            a["input"].as_array().unwrap(),
+            &b["input"].as_array().unwrap()[..2]
+        );
+        assert_eq!(a["prompt_cache_key"], "test-session");
+        assert_eq!(b["input"][2]["role"], "user");
+        assert_eq!(render(&provider, 1, "")["input"][0]["role"], "user");
+    }
+    for id in ["gpt-6.1-sol", "gpt-6-astra", "other"] {
+        provider.select(id);
+        let a = render(&provider, 1, "fixed");
+        assert_eq!(a["instructions"], "fixed");
+        assert_eq!(a["input"][0]["role"], "user");
+    }
+    provider.select("gpt-6.3-astra");
+    provider
+        .extra_body
+        .insert("instructions".into(), json!("override"));
+    let a = render(&provider, 1, "fixed");
+    assert_eq!(a["instructions"], "override");
+    assert_eq!(a["input"][0]["role"], "user");
+}

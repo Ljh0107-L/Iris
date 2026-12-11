@@ -269,6 +269,7 @@ function ToolCall({ call, tool, bare = false }) {
           {detail && <span className="step-dir">{detail}</span>}
         </FadeText>
         {stats && <span className="step-stats">{stats.added > 0 && <span className="plus">+{stats.added}</span>}{stats.removed > 0 && <span className="minus">−{stats.removed}</span>}</span>}
+        {call.name === 'web_search' && status === 'running' && tool.startedAt > 0 && <Elapsed since={tool.startedAt} />}
         {failed && <span className="step-failed">{status === 'cancelled' ? 'Cancelled' : 'Failed'}</span>}
         {!failed && partialErrors > 0 && <span className="step-failed">{partialErrors} failed</span>}
         <Caret open={open} />
@@ -286,7 +287,7 @@ function ToolCall({ call, tool, bare = false }) {
                 {a.url && <button type="button" className="cc-web-link" onClick={() => api('shell.openExternal', { url: a.url })} title={a.url}><Icon name="globe" size={13} /><span>{a.url}</span><Icon name="externalLink" size={12} /></button>}
                 {a.query && <div className="cc-meta-line"><span className="agent-task-key">Query</span><span>{a.query}</span></div>}
                 {output && (status === 'error' ? <pre className="tool-output boxed error">{shownOutput}</pre> : <div className="step-markdown"><Markdown text={shownOutput} sessionId={sessionId} documentPath="" /></div>)}
-                {!output && status === 'running' && <div className="tool-running">Fetching…</div>}
+                {!output && status === 'running' && <div className="tool-running">{call.name === 'web_search' ? 'Searching the web…' : 'Fetching…'}</div>}
               </div>
             : call.name === 'apply_patch'
             ? <><pre className="tool-command">{a.input ?? a.patch}</pre>{output && <pre className={`tool-output boxed ${status === 'error' ? 'error' : ''}`}>{shownOutput}</pre>}</>
@@ -876,6 +877,7 @@ function WorkingRow({ session, transcript, tools, sending = false, step = null, 
   const startedAt = transcript.turn_started_at;
   const last = transcript.reply?.blocks.at(-1);
   const running = Object.entries(transcript.tools).at(-1);
+  const search = Object.values(transcript.tools).findLast(tool => tool.name === 'web_search');
   const stepLabel = running ? runningLabel({ name: running[1].name, arguments: {}, summary: running[1].summary }) : null;
   const state = transcript.compacting ? 'Compacting conversation'
     : transcript.retry ? `Retrying · attempt ${transcript.retry.attempt} of ${transcript.retry.max}`
@@ -894,7 +896,9 @@ function WorkingRow({ session, transcript, tools, sending = false, step = null, 
     <div className="working" title={transcript.retry?.reason}>
       <Spinner size={14} spectrum kind={state === 'Writing' ? 'orbit' : step === 'step' || (stepLabel && state === stepLabel) ? 'swap' : 'tumble'} />
       {(state !== 'Writing' || quiet >= QUIET_MS) && <span className="shimmer">{quiet >= QUIET_MS && !running ? waiting : state}</span>}
-      {elapsed >= 1000 && <span className="working-meta">{seconds(elapsed)}</span>}
+      {search?.started_at > 0
+        ? <span className="working-meta">Web search · {seconds(Math.max(0, Date.now() - search.started_at))}</span>
+        : elapsed >= 1000 && <span className="working-meta">{seconds(elapsed)}</span>}
       {tokens > 0 && <span className="working-meta">{formatTokens(tokens)} tokens</span>}
     </div>
   );

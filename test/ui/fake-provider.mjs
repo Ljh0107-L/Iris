@@ -111,6 +111,7 @@ export class FakeProvider {
       return;
     }
     if (reply.status) {
+      if (reply.pauseAt === 'start') await this.pause(response);
       response.writeHead(reply.status, reply.headers).end(reply.body);
       return;
     }
@@ -122,7 +123,7 @@ export class FakeProvider {
       await sleep(reply.delay ?? 4);
     };
     const pauseAt = async point => { if (reply.pauseAt === point && !reply.hasPaused) { reply.hasPaused = true; await this.pause(response); } };
-    await send({ type: 'message_start', message: { usage: { input_tokens: reply.inputTokens ?? 1200, output_tokens: 1 } } });
+    await send({ type: 'message_start', message: { usage: { input_tokens: reply.inputTokens ?? 1200, cache_read_input_tokens: reply.cachedTokens ?? 0, output_tokens: 1 } } });
     await pauseAt('start');
     for (const [index, part] of reply.parts.entries()) {
       const delta = value => send({ type: 'content_block_delta', index, delta: value });

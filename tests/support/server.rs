@@ -266,7 +266,10 @@ async fn serve(mut socket: TcpStream, shared: Arc<Shared>) {
             headers: headers.clone(),
             body: body.clone(),
         });
-        let checked = if path != expected_path(protocol) {
+        let gemini_search = protocol == Protocol::Gemini
+            && path == "/v1beta/models/fake-model:generateContent"
+            && body["tools"][0]["google_search"].is_object();
+        let checked = if path != expected_path(protocol) && !gemini_search {
             Err(format!("unexpected path {path}"))
         } else {
             rules::check_after(protocol, &headers, &body, &state.ledger, state.paused_turn)
