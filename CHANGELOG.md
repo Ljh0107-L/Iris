@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.5.3
+
+- **Signing in with ChatGPT now completes.** OpenAI registers the app on the first sign-in but refuses the code that comes with that registration (`invalid_grant`). Iris now does what OpenAI's own client does: it keeps the client it was issued and sends the browser straight back to ask as that client, so the first sign-in takes one more account choice in the browser instead of failing. A later attempt no longer registers Iris again.
+- Something else that reaches the sign-in port no longer ends the attempt, and a refused sign-in is noted in `irisd.log` without any secret.
+
 ## 1.5.2
 
 Use your ChatGPT plan:

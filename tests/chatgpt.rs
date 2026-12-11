@@ -50,6 +50,9 @@ struct Seen {
     /// What the sign-in under way must match.
     challenge: String,
     nonce: String,
+    /// The request under way registers Iris. As at OpenAI, the code that
+    /// comes with a registration is not taken.
+    registering: bool,
     /// Forms sent to the token address.
     forms: Vec<HashMap<String, String>>,
     revoked: Vec<String>,
@@ -128,8 +131,8 @@ impl Issuer {
         match field("grant_type") {
             "authorization_code" => {
                 let proved = base64url(digest(&SHA256, field("code_verifier").as_bytes()).as_ref());
-                if field("code") != "the-code" || proved != seen.challenge {
-                    return refused("invalid_grant");
+                if seen.registering || field("code") != "the-code" || proved != seen.challenge {
+                    return (400, json!({"error": "invalid_grant"}));
                 }
                 // About to end, so that the first use renews it.
                 (
@@ -231,35 +234,96 @@ fn asked(url: &str, name: &str) -> Option<String> {
         .map(|(_, value)| value.into_owned())
 }
 
+/// Tells the stand-in what the request for `url` must be answered with.
+fn note(issuer: &Issuer, url: &str) {
+    assert!(
+        url.starts_with(&format!("{}/api/accounts/authorize?", issuer.url)),
+        "{url}"
+    );
+    let mut seen = issuer.seen();
+    seen.challenge = asked(url, "code_challenge").unwrap();
+    seen.nonce = asked(url, "nonce").unwrap();
+    seen.registering = asked(url, "client_id").as_deref() == Some("dynamic_agent_client");
+}
+
 /// Starts a sign-in and returns the page the browser would open.
 async fn start(client: &mut Client, issuer: &Issuer) -> String {
     let url = client.call("chatgpt.signIn", json!({})).await["url"]
         .as_str()
         .unwrap()
         .to_string();
-    assert!(
-        url.starts_with(&format!("{}/api/accounts/authorize?", issuer.url)),
-        "{url}"
-    );
-    let mut seen = issuer.seen();
-    seen.challenge = asked(&url, "code_challenge").unwrap();
-    seen.nonce = asked(&url, "nonce").unwrap();
+    note(issuer, &url);
     url
 }
 
 /// What the browser does once the user has answered: it goes back to Iris.
+/// The answer is the status, and the page or the address it is sent on to.
 async fn come_back(url: &str, answer: &[(&str, &str)]) -> (u16, String) {
     let mut back = reqwest::Url::parse(&asked(url, "redirect_uri").unwrap()).unwrap();
     assert_eq!(back.host_str(), Some("127.0.0.1"));
     assert_eq!(back.path(), "/auth/callback");
-    back.query_pairs_mut().extend_pairs(answer);
-    let response = iris::transport::client(back.as_str())
+    back.query_pairs_mut()
+        .append_pair("state", &asked(url, "state").unwrap())
+        .extend_pairs(answer);
+    let response = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
         .unwrap()
         .get(back)
         .send()
         .await
         .unwrap();
-    (response.status().as_u16(), response.text().await.unwrap())
+    let status = response.status().as_u16();
+    match response.headers().get("location") {
+        Some(onward) => (status, onward.to_str().unwrap().to_string()),
+        None => (status, response.text().await.unwrap()),
+    }
+}
+
+/// A first sign-in as it goes at OpenAI: Iris is registered, the code that
+/// comes with the registration is refused, and Iris sends the browser back to
+/// ask as the client it was issued. Returns both pages and the last answer.
+async fn register(client: &mut Client, issuer: &Issuer) -> (String, String, (u16, String)) {
+    let first = start(client, issuer).await;
+    assert_eq!(
+        asked(&first, "client_id").as_deref(),
+        Some("dynamic_agent_client")
+    );
+    assert_eq!(asked(&first, "agent_name_hint").as_deref(), Some("Iris"));
+    let (status, second) = come_back(
+        &first,
+        &[
+            ("code", "registration-code"),
+            ("scope", GRANTED),
+            ("client_id", CLIENT),
+        ],
+    )
+    .await;
+    assert_eq!(status, 302, "{second}");
+    assert_eq!(asked(&second, "client_id").as_deref(), Some(CLIENT));
+    assert_eq!(asked(&second, "agent_name_hint"), None);
+    assert_eq!(
+        asked(&second, "redirect_uri"),
+        asked(&first, "redirect_uri")
+    );
+    assert_eq!(
+        asked(&second, "ext_agent_host_id"),
+        asked(&first, "ext_agent_host_id")
+    );
+    assert_ne!(asked(&second, "state"), asked(&first, "state"));
+    (first, second.clone(), (0, second))
+}
+
+/// The whole of a first sign-in, to the page that says it worked.
+async fn sign_in(client: &mut Client, issuer: &Issuer) -> (String, String) {
+    let (first, second, _) = register(client, issuer).await;
+    note(issuer, &second);
+    // Asked as the issued client, OpenAI need not name it again.
+    let (status, page) = come_back(&second, &[("code", "the-code"), ("scope", GRANTED)]).await;
+    assert_eq!(status, 200, "{page}");
+    assert!(page.contains("signed in"), "{page}");
+    (first, second)
 }
 
 async fn plan(client: &mut Client) -> Value {
@@ -274,6 +338,11 @@ async fn settled(client: &mut Client) -> Value {
         .clone()
 }
 
+fn saved(world: &World) -> Value {
+    serde_json::from_str(&std::fs::read_to_string(world.path("data/chatgpt.json")).unwrap())
+        .unwrap()
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn signing_in_adds_the_plan_and_its_requests_carry_the_renewed_sign_in() {
     let issuer = Issuer::start().await;
@@ -281,25 +350,14 @@ async fn signing_in_adds_the_plan_and_its_requests_carry_the_renewed_sign_in() {
     let mut client = world.client().await;
     assert_eq!(plan(&mut client).await["signed_in"], false);
 
-    // The first sign-in asks OpenAI for a client of its own.
-    let url = start(&mut client, &issuer).await;
-    assert_eq!(
-        asked(&url, "client_id").as_deref(),
-        Some("dynamic_agent_client")
-    );
-    assert_eq!(asked(&url, "agent_name_hint").as_deref(), Some("Iris"));
+    // The first sign-in asks OpenAI for a client of its own, keeps the one it
+    // is issued although the code is refused, and asks again as that client.
+    let (first, second, _) = register(&mut client, &issuer).await;
     assert_eq!(plan(&mut client).await["signing_in"], true);
-    let state = asked(&url, "state").unwrap();
-    let (code, page) = come_back(
-        &url,
-        &[
-            ("code", "the-code"),
-            ("scope", GRANTED),
-            ("state", &state),
-            ("client_id", CLIENT),
-        ],
-    )
-    .await;
+    assert_eq!(saved(&world)["client_id"], CLIENT);
+    assert_eq!(saved(&world)["tokens"], Value::Null);
+    note(&issuer, &second);
+    let (code, page) = come_back(&second, &[("code", "the-code"), ("scope", GRANTED)]).await;
     assert_eq!(code, 200, "{page}");
     assert!(page.contains("signed in"), "{page}");
 
@@ -331,16 +389,30 @@ async fn signing_in_adds_the_plan_and_its_requests_carry_the_renewed_sign_in() {
     // Every model of the plan stays on this computer.
     assert_eq!(models, [("fake-large", true), ("fake-model", true)]);
 
-    // The exchange proved the attempt, and the token that was about to end was
-    // renewed before the models were asked for.
+    // Both exchanges named the issued client and proved their own attempt, and
+    // the token that was about to end was renewed before the models were asked for.
     {
         let seen = issuer.seen();
-        assert_eq!(seen.forms[0]["grant_type"], "authorization_code");
+        let grants: Vec<&str> = seen
+            .forms
+            .iter()
+            .map(|f| f["grant_type"].as_str())
+            .collect();
         assert_eq!(
-            seen.forms[0]["redirect_uri"],
-            asked(&url, "redirect_uri").unwrap()
+            grants,
+            ["authorization_code", "authorization_code", "refresh_token"]
         );
-        assert_eq!(seen.forms[1]["grant_type"], "refresh_token");
+        assert_eq!(seen.forms[0]["code"], "registration-code");
+        assert_eq!(seen.forms[0]["client_id"], CLIENT);
+        assert_eq!(seen.forms[1]["code"], "the-code");
+        assert_eq!(
+            seen.forms[1]["redirect_uri"],
+            asked(&first, "redirect_uri").unwrap()
+        );
+        assert_ne!(
+            seen.forms[0]["code_verifier"],
+            seen.forms[1]["code_verifier"]
+        );
         assert_eq!(seen.renewals, 1);
     }
     let listed = world.server.model_list_headers();
@@ -421,8 +493,7 @@ async fn signing_in_adds_the_plan_and_its_requests_carry_the_renewed_sign_in() {
         !settings["providers"].to_string().contains("ChatGPT"),
         "{settings}"
     );
-    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
-    assert_eq!(saved["tokens"], Value::Null);
+    assert_eq!(saved(&world)["tokens"], Value::Null);
 
     // Signing in again names the client OpenAI issued, and can be given up.
     let again = start(&mut client, &issuer).await;
@@ -434,7 +505,7 @@ async fn signing_in_adds_the_plan_and_its_requests_carry_the_renewed_sign_in() {
     assert_eq!(asked(&again, "agent_name_hint"), None);
     assert_eq!(
         asked(&again, "ext_agent_host_id"),
-        asked(&url, "ext_agent_host_id")
+        asked(&first, "ext_agent_host_id")
     );
     client.call("chatgpt.cancel", json!({})).await;
     assert_eq!(plan(&mut client).await["signing_in"], false);
@@ -461,35 +532,31 @@ async fn a_refused_or_forged_answer_signs_nobody_in() {
         "{settings}"
     );
 
-    // An answer that was not made for this attempt.
+    // Something else that finds the port is turned away, and the wait goes on.
     let url = start(&mut client, &issuer).await;
     assert_eq!(plan(&mut client).await["error"], Value::Null);
-    let (code, _) = come_back(
-        &url,
-        &[
-            ("code", "the-code"),
-            ("state", "someone-elses"),
-            ("client_id", CLIENT),
-        ],
-    )
-    .await;
-    assert_eq!(code, 400);
-    assert_eq!(settled(&mut client).await["chatgpt"]["signed_in"], false);
+    let mut forged = reqwest::Url::parse(&asked(&url, "redirect_uri").unwrap()).unwrap();
+    forged.query_pairs_mut().extend_pairs([
+        ("code", "the-code"),
+        ("state", "someone-elses"),
+        ("client_id", CLIENT),
+    ]);
+    let turned_away = iris::transport::client(forged.as_str())
+        .unwrap()
+        .get(forged)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(turned_away.status().as_u16(), 400);
+    assert_eq!(plan(&mut client).await["signing_in"], true);
+    assert_eq!(saved(&world)["client_id"], Value::Null);
+    client.call("chatgpt.cancel", json!({})).await;
 
     // A sign-in whose ID token was made for another attempt.
-    let url = start(&mut client, &issuer).await;
+    let (_, second, _) = register(&mut client, &issuer).await;
+    note(&issuer, &second);
     issuer.seen().nonce = "another".into();
-    let state = asked(&url, "state").unwrap();
-    let (code, page) = come_back(
-        &url,
-        &[
-            ("code", "the-code"),
-            ("scope", GRANTED),
-            ("state", &state),
-            ("client_id", CLIENT),
-        ],
-    )
-    .await;
+    let (code, page) = come_back(&second, &[("code", "the-code"), ("scope", GRANTED)]).await;
     assert_eq!(code, 400, "{page}");
     let settings = settled(&mut client).await;
     assert_eq!(settings["chatgpt"]["signed_in"], false);
@@ -498,6 +565,16 @@ async fn a_refused_or_forged_answer_signs_nobody_in() {
         "{settings}"
     );
     assert!(world.server.model_list_headers().is_empty());
+
+    // A code that is refused again after the second request ends the attempt,
+    // and the client OpenAI issued is kept for the next one.
+    let url = start(&mut client, &issuer).await;
+    assert_eq!(asked(&url, "client_id").as_deref(), Some(CLIENT));
+    let (code, page) = come_back(&url, &[("code", "a-stale-code")]).await;
+    assert_eq!(code, 400, "{page}");
+    assert!(page.contains("invalid_grant"), "{page}");
+    assert_eq!(settled(&mut client).await["chatgpt"]["signed_in"], false);
+    assert_eq!(saved(&world)["client_id"], CLIENT);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -505,25 +582,14 @@ async fn a_sign_in_that_is_over_says_so_and_asks_nothing() {
     let issuer = Issuer::start().await;
     let world = world(&issuer).await;
     let mut client = world.client().await;
-    let url = start(&mut client, &issuer).await;
-    let state = asked(&url, "state").unwrap();
-    come_back(
-        &url,
-        &[
-            ("code", "the-code"),
-            ("scope", GRANTED),
-            ("state", &state),
-            ("client_id", CLIENT),
-        ],
-    )
-    .await;
+    sign_in(&mut client, &issuer).await;
     assert_eq!(settled(&mut client).await["chatgpt"]["signed_in"], true);
 
     // The token ends and OpenAI no longer renews it.
     let file = world.path("data/chatgpt.json");
-    let mut saved: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
-    saved["tokens"]["expires_at"] = json!(1);
-    std::fs::write(&file, saved.to_string()).unwrap();
+    let mut record = saved(&world);
+    record["tokens"]["expires_at"] = json!(1);
+    std::fs::write(&file, record.to_string()).unwrap();
     issuer.seen().ended = true;
 
     let id = client

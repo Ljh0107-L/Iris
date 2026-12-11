@@ -10,7 +10,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_util::sync::CancellationToken;
 
-use crate::chatgpt::{self, Attempt, CALLBACK_PATH, CALLBACK_PORT};
+use crate::chatgpt::{self, Answer, Attempt, CALLBACK_PATH, CALLBACK_PORT};
 use crate::config::{Auth, Config};
 use crate::message::Protocol;
 
@@ -91,7 +91,7 @@ pub async fn sign_in(hub: &Arc<Hub>) -> Result<Value, String> {
             _ = tokio::time::sleep(PATIENCE) => {
                 Err("The sign-in was not finished in the browser. Try again.".to_string())
             }
-            outcome = answer(&hub, &listener, &attempt) => outcome,
+            outcome = answer(&hub, &listener, port, attempt) => outcome,
         };
         // Stopped or replaced meanwhile: that one has the last word.
         if waiting.is_cancelled() {
@@ -135,7 +135,13 @@ pub async fn sign_out(hub: &Arc<Hub>) -> Result<Value, String> {
 
 /// Waits for the browser to come back, finishes the sign-in and tells the
 /// browser how it went.
-async fn answer(hub: &Arc<Hub>, listener: &TcpListener, attempt: &Attempt) -> Result<(), String> {
+async fn answer(
+    hub: &Arc<Hub>,
+    listener: &TcpListener,
+    port: u16,
+    mut attempt: Attempt,
+) -> Result<(), String> {
+    let mut asked_again = false;
     loop {
         let (mut socket, _) = listener
             .accept()
@@ -154,8 +160,28 @@ async fn answer(hub: &Arc<Hub>, listener: &TcpListener, attempt: &Attempt) -> Re
             reply(&mut socket, 404, "Not found", "Nothing is here.").await;
             continue;
         };
-        let outcome = match hub.chatgpt.finish(attempt, query).await {
-            Ok(()) => set_up(hub).await,
+        let outcome = match hub.chatgpt.finish(&attempt, query).await {
+            Ok(Answer::SignedIn) => set_up(hub).await,
+            Ok(Answer::NotOurs) => {
+                let said = "Go back to the browser tab Iris opened.";
+                reply(
+                    &mut socket,
+                    400,
+                    "This is not the sign-in Iris is waiting for",
+                    said,
+                )
+                .await;
+                continue;
+            }
+            // Once: the browser goes straight back to OpenAI, this time as the
+            // client it has just issued, and returns here with a code that is taken.
+            Ok(Answer::AskAgain) if !asked_again => {
+                asked_again = true;
+                attempt = hub.chatgpt.begin(port)?;
+                send_on(&mut socket, &attempt.url).await;
+                continue;
+            }
+            Ok(Answer::AskAgain) => Err("ChatGPT did not accept the sign-in. Try again.".into()),
             Err(error) => Err(error),
         };
         match &outcome {
@@ -167,6 +193,15 @@ async fn answer(hub: &Arc<Hub>, listener: &TcpListener, attempt: &Attempt) -> Re
         }
         return outcome;
     }
+}
+
+/// Sends the browser on to `url`.
+async fn send_on(socket: &mut TcpStream, url: &str) {
+    let response = format!(
+        "HTTP/1.1 302 Iris\r\nlocation: {url}\r\ncontent-length: 0\r\ncache-control: no-store\r\nconnection: close\r\n\r\n"
+    );
+    let _ = socket.write_all(response.as_bytes()).await;
+    let _ = socket.shutdown().await;
 }
 
 /// The path and query of a request, read from its first line.

@@ -8,7 +8,7 @@
 2. 在 Settings → **Models** 里点 *Add model service*，填名字、协议、Base URL 和 API key。点 *Fetch available models* 勾选要用的模型，也可以点 *Add model* 手填 ID。密钥存进 macOS 钥匙串，不写进配置文件（本机的任何程序都能读到它，包括模型执行的命令）。
    - 每个模型点开右边的箭头，可以设上下文窗口、最大输出；*Images*（能否接收图片，默认开）；*Fast*、*Ultrafast*（默认关，只有服务对这个模型提供时才开）；*Local only*（默认关；打开后 SSH 主机拿不到、也不能用这个模型）；*Effort levels* 里点掉不要的档位（带删除线的就是去掉了）。
    - 地址可以直接粘贴整条请求地址（保存时只剥离具体端点路径和 query，保留你填写的完整前缀，不会强制拼接 `/v1` 或 `/v1beta`；标准服务请把 `/v1` 或 `/v1beta` 写进 Base URL）。
-   - 有 ChatGPT 订阅的话，可以不填密钥：点最上面一栏的 **Continue with ChatGPT**，在浏览器里登录并同意，回到 Iris 时订阅里的模型已经在模型菜单里了，请求用订阅自带的额度。卡片上的 *Manage usage* 打开 ChatGPT 的用量页，可以给 Iris 单独设每周上限；*Edit* 选要显示哪些模型；*Sign out* 退出并拿走这些模型。登录信息只存在本机的 `~/.iris/chatgpt.json`（只有你能读），这些模型固定只在本机用，SSH 主机拿不到，也不经本机转发。额度用完时对话里会写 *ChatGPT plan usage limit reached*。
+   - 有 ChatGPT 订阅的话，可以不填密钥：点最上面一栏的 **Continue with ChatGPT**，在浏览器里登录并同意（第一次登录时浏览器会再让你选一次账号，这是 OpenAI 注册应用后的正常一步），回到 Iris 时订阅里的模型已经在模型菜单里了，请求用订阅自带的额度。卡片上的 *Manage usage* 打开 ChatGPT 的用量页，可以给 Iris 单独设每周上限；*Edit* 选要显示哪些模型；*Sign out* 退出并拿走这些模型。登录信息只存在本机的 `~/.iris/chatgpt.json`（只有你能读），这些模型固定只在本机用，SSH 主机拿不到，也不经本机转发。额度用完时对话里会写 *ChatGPT plan usage limit reached*。
 3. 回到首页。输入框上方选文件夹（*Open folder…*），或用 *No folder*：这时 Iris 在 `~/.iris/workspaces/` 下给这次对话建一个单独的目录。
 4. 写下要做的事，按回车。
 

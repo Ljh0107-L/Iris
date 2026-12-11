@@ -125,6 +125,18 @@ pub struct Attempt {
     client_id: Option<String>,
 }
 
+/// What became of an answer the browser brought back.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Answer {
+    /// The user is signed in, and the sign-in is saved.
+    SignedIn,
+    /// It was not the answer to this attempt: the wait goes on.
+    NotOurs,
+    /// OpenAI registered Iris but did not take the code that came with the
+    /// registration. The way on is to ask again, as the client it issued.
+    AskAgain,
+}
+
 /// Why a renewal failed.
 enum Renewal {
     /// The sign-in is over: only signing in again helps.
@@ -330,7 +342,7 @@ impl Account {
 
     /// Takes the answer the browser brought back (the query of the callback
     /// address) and, if the user agreed, saves the sign-in.
-    pub async fn finish(&self, attempt: &Attempt, query: &str) -> Result<(), String> {
+    pub async fn finish(&self, attempt: &Attempt, query: &str) -> Result<Answer, String> {
         let answer = |name: &str| {
             reqwest::Url::parse(&format!("http://127.0.0.1/?{query}"))
                 .ok()?
@@ -339,6 +351,10 @@ impl Account {
                 .map(|(_, value)| value.into_owned())
                 .filter(|value| !value.is_empty())
         };
+        // Something else that found the port must not end the user's attempt.
+        if answer("state").as_deref() != Some(attempt.state.as_str()) {
+            return Ok(Answer::NotOurs);
+        }
         if let Some(error) = answer("error") {
             if error == "access_denied" {
                 return Err("You did not allow Iris to use your ChatGPT plan.".into());
@@ -350,13 +366,38 @@ impl Account {
                 .trim()
                 .to_string());
         }
-        if answer("state").as_deref() != Some(attempt.state.as_str()) {
-            return Err("That answer does not belong to this sign-in. Try again.".into());
-        }
+        let registering = attempt.client_id.is_none();
+        // Names only, never what they hold: enough to tell later what came back.
+        let names: Vec<String> = reqwest::Url::parse(&format!("http://127.0.0.1/?{query}"))
+            .map(|url| url.query_pairs().map(|(key, _)| key.into_owned()).collect())
+            .unwrap_or_default();
+        eprintln!(
+            "irisd: ChatGPT answered a {} sign-in with: {}",
+            if registering { "first" } else { "returning" },
+            names.join(", ")
+        );
         let code = answer("code").ok_or("ChatGPT sent no sign-in code. Try again.")?;
-        let client_id = answer("client_id")
-            .or_else(|| attempt.client_id.clone())
-            .ok_or("ChatGPT did not issue Iris a client. Try again.")?;
+        let client_id = match (answer("client_id"), &attempt.client_id) {
+            (Some(issued), None) if issued != NEW_CLIENT => issued,
+            (None, None) | (Some(_), None) => {
+                return Err("ChatGPT did not finish registering Iris. Try again.".into());
+            }
+            // An answer for another client does not replace the one in use.
+            (Some(other), Some(ours)) if &other != ours => {
+                return Err("ChatGPT answered for another app than Iris. Try again.".into());
+            }
+            (_, Some(ours)) => ours.clone(),
+        };
+        if registering {
+            // Kept before the code is used: the code may be refused although the
+            // registration stands, and asking again must not register Iris twice.
+            let mut saved = self.load();
+            saved.client_id = Some(client_id.clone());
+            saved.email = None;
+            saved.subject = None;
+            saved.tokens = None;
+            self.store(&saved)?;
+        }
         let (status, body) = self
             .post(
                 "/api/accounts/oauth/token",
@@ -372,8 +413,18 @@ impl Account {
             .await?;
         if !(200..300).contains(&status) {
             let (code, message) = refusal(&body);
+            // No secrets: what was refused and why, for whoever reads the log.
+            eprintln!(
+                "irisd: ChatGPT refused the code of a {} sign-in: HTTP {status} {code} {message}",
+                if registering { "first" } else { "returning" }
+            );
             if code == "invalid_client" {
                 self.forget_client();
+            }
+            // OpenAI's own client does the same: after a registration the code
+            // is not taken, and a second request as the issued client is.
+            if code == "invalid_grant" && registering {
+                return Ok(Answer::AskAgain);
             }
             return Err(format!(
                 "ChatGPT refused the sign-in (HTTP {status}): {message}"
@@ -397,7 +448,8 @@ impl Account {
         saved.subject = claims["sub"].as_str().map(str::to_string);
         saved.email = claims["email"].as_str().map(str::to_string);
         saved.tokens = Some(tokens);
-        self.store(&saved)
+        self.store(&saved)?;
+        Ok(Answer::SignedIn)
     }
 
     fn forget_client(&self) {
@@ -703,11 +755,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let account = account(dir.path());
         let attempt = account.begin(1455).unwrap();
-        let denied = account.finish(&attempt, "error=access_denied").await;
-        assert!(denied.unwrap_err().contains("did not allow"));
+        // Something else on the port is passed over: the attempt goes on.
         let other = account.finish(&attempt, "code=abc&state=not-ours").await;
-        assert!(other.unwrap_err().contains("does not belong"));
+        assert_eq!(other, Ok(Answer::NotOurs));
+        let ours = |rest: &str| format!("state={}&{rest}", attempt.state);
+        let denied = account.finish(&attempt, &ours("error=access_denied")).await;
+        assert!(denied.unwrap_err().contains("did not allow"));
+        // A registration must come back with the client OpenAI issued.
+        for unfinished in ["code=abc", "code=abc&client_id=dynamic_agent_client"] {
+            let refused = account.finish(&attempt, &ours(unfinished)).await;
+            assert!(refused.unwrap_err().contains("did not finish registering"));
+        }
         assert!(!account.status().signed_in);
+        assert!(account.load().client_id.is_none());
     }
 
     #[test]

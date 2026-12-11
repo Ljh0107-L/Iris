@@ -109,6 +109,13 @@
 | 手动停掉的后台任务一律告诉模型 | 完成 | `tests/background.rs::watched_output_wakes_and_a_server_is_left_alone` `tests/background.rs::a_stop_is_told_even_when_the_model_was_reading_the_command` |
 | 右侧栏：上下文占用（重开应用后仍在）和输出速度 | 完成 | `test/ui/stage2.ui.mjs::model services, the Keychain, switching models, context and compaction` `tests/daemon_sessions.rs::a_conversation_opened_again_still_says_how_full_it_is` |
 
+## v1.5.3：ChatGPT 登录能走完
+
+| 功能 | 状态 | 自动测试 |
+|---|---|---|
+| 首次登录时 OpenAI 注册了应用却拒绝随注册发回的 code（`invalid_grant`）：先存下签发的 client ID，把浏览器直接送回去用它再授权一次；之后的登录不再重复注册 | 完成（假服务照真实服务的表现拒绝第一个 code；修复后还没有真实登录过） | `tests/chatgpt.rs::signing_in_adds_the_plan_and_its_requests_carry_the_renewed_sign_in` `test/ui/chatgpt.ui.mjs::the ChatGPT plan: sign in, a conversation, its limit, sign out` |
+| 碰到登录端口的无关请求不会结束这次登录；第二次仍被拒绝时结束并保留 client ID | 完成（假服务） | `tests/chatgpt.rs::a_refused_or_forged_answer_signs_nobody_in` `src/chatgpt.rs::an_answer_for_another_attempt_or_a_refusal_saves_nothing` |
+
 ## v1.5.2：用 ChatGPT 订阅
 
 按 OpenAI 的 [Sign in with ChatGPT 文档](https://developers.openai.com/siwc/token-sharing-open-source)实现。测试里的登录服务和浏览器都是假的，**没有连过真实的 OpenAI**。

@@ -21,7 +21,8 @@ class FakeOpenAI {
     this.script = [];
     this.requests = [];
     this.revoked = [];
-    this.sign_in = { challenge: '', nonce: '' };
+    this.exchanges = [];
+    this.sign_in = { challenge: '', nonce: '', registering: false };
   }
 
   async start() {
@@ -52,7 +53,9 @@ class FakeOpenAI {
     if (path === '/api/accounts/oauth/token') {
       const form = new URLSearchParams(raw);
       const proved = createHash('sha256').update(form.get('code_verifier') ?? '').digest('base64url');
-      if (form.get('grant_type') !== 'authorization_code' || form.get('client_id') !== CLIENT || proved !== this.sign_in.challenge) return json(400, { error: 'invalid_grant' });
+      this.exchanges.push(form.get('code'));
+      // As at OpenAI: the code that comes with a registration is not taken.
+      if (this.sign_in.registering || form.get('grant_type') !== 'authorization_code' || form.get('client_id') !== CLIENT || proved !== this.sign_in.challenge) return json(400, { error: 'invalid_grant' });
       return json(200, { access_token: 'plan-token', refresh_token: 'plan-refresh', id_token: this.idToken(), token_type: 'Bearer', expires_in: 3600, scope: GRANTED });
     }
     if (path === '/api/accounts/oauth/revoke') {
@@ -105,19 +108,31 @@ test('the ChatGPT plan: sign in, a conversation, its limit, sign out', async t =
   assert.ok(opened.startsWith(`${openai.url}/api/accounts/authorize?`), opened);
   assert.equal(asked.get('client_id'), 'dynamic_agent_client');
   assert.equal(asked.get('agent_name_hint'), 'Iris');
-  openai.sign_in = { challenge: asked.get('code_challenge'), nonce: asked.get('nonce') };
 
   // Giving up, then trying again.
   await card.getByRole('button', { name: 'Cancel' }).click();
   await card.getByRole('button', { name: 'Continue with ChatGPT' }).click();
   await card.getByText('Waiting for your browser').waitFor();
-  const again = new URL((await main(w, () => globalThis.irisTest.opened)).at(-1)).searchParams;
-  openai.sign_in = { challenge: again.get('code_challenge'), nonce: again.get('nonce') };
-  const back = new URL(again.get('redirect_uri'));
-  for (const [name, value] of [['code', 'the-code'], ['scope', GRANTED], ['state', again.get('state')], ['client_id', CLIENT]]) back.searchParams.set(name, value);
-  const answer = await fetch(back);
+  // What the browser does: it comes back with the user's answer, and goes where it is sent on to.
+  const comeBack = async (page, answer) => {
+    const asked = new URL(page).searchParams;
+    openai.sign_in = { challenge: asked.get('code_challenge'), nonce: asked.get('nonce'), registering: asked.get('client_id') === 'dynamic_agent_client' };
+    const back = new URL(asked.get('redirect_uri'));
+    for (const [name, value] of Object.entries({ scope: GRANTED, state: asked.get('state'), ...answer })) back.searchParams.set(name, value);
+    return fetch(back, { redirect: 'manual' });
+  };
+  // OpenAI registers Iris but refuses the code that comes with the registration. Iris keeps the client it was
+  // issued and sends the browser straight back to ask as that client; the card goes on waiting meanwhile.
+  const registered = await comeBack((await main(w, () => globalThis.irisTest.opened)).at(-1), { code: 'registration-code', client_id: CLIENT });
+  assert.equal(registered.status, 302);
+  const onward = registered.headers.get('location');
+  assert.equal(new URL(onward).searchParams.get('client_id'), CLIENT);
+  assert.equal(new URL(onward).searchParams.get('agent_name_hint'), null);
+  await card.getByText('Waiting for your browser').waitFor();
+  const answer = await comeBack(onward, { code: 'the-code' });
   assert.equal(answer.status, 200);
   assert.match(await answer.text(), /signed in/);
+  assert.deepEqual(openai.exchanges, ['registration-code', 'the-code']);
 
   // Said once, the first time.
   const welcome = page.getByRole('dialog', { name: "You're using your ChatGPT plan" });
