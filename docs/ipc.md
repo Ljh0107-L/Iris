@@ -71,10 +71,13 @@
 
 | 方法 | 说明 |
 |---|---|
-| `settings.get` | 模型服务（每个模型和可选的思考级别，不含密钥）、默认服务 |
+| `settings.get` | 模型服务（每个模型和可选的思考级别，不含密钥；订阅的服务带 `auth: "chatgpt"`）、默认服务、`chatgpt`（`signed_in`、`email`、`signing_in`、`error`、`service`、`usage_page`） |
 | `providers.discover` | `protocol`、`base_url`、`api_key`、`name`：向服务要模型列表，不保存 |
 | `providers.save` | `name`、`previous_name`、`protocol`、`base_url`、`models`、`api_key`：判断地址后保存，密钥进钥匙串 |
 | `providers.delete` / `default` | `default` 可带 `model`：新对话用哪个 |
+| `chatgpt.signIn` | 开始用 ChatGPT 订阅登录：`{url}` 是要在浏览器里打开的页面，回答回到本机 `127.0.0.1` 的端口；已经登录、只缺服务时 `url` 为空 |
+| `chatgpt.cancel` | 不再等浏览器 |
+| `chatgpt.signOut` | 退出并删掉订阅的服务；`{revoked}` 为假表示没能通知 OpenAI |
 | `usage.get` | `{hours: [{at, protocol, model, input, cached, output, requests, host?}], missing_hosts}` |
 
 ### 主机和守护进程

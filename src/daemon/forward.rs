@@ -176,6 +176,15 @@ async fn serve(mut socket: TcpStream, hub: Arc<Hub>, token: Arc<str>) {
     let Some((provider, key)) = found else {
         return refuse(&mut socket, 404, "that model service is not set up").await;
     };
+    // The ChatGPT plan is used from this computer only.
+    if provider.auth == crate::config::Auth::Chatgpt {
+        return refuse(
+            &mut socket,
+            403,
+            "that model service stays on your own computer",
+        )
+        .await;
+    }
     let base = provider.base_url.trim_end_matches('/');
     let rest = version(base)
         .and_then(|version| rest.strip_prefix(version))

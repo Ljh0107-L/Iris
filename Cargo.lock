@@ -712,8 +712,9 @@ checksum = "007d6e6b91097094791302ccc6cd0588e0700ddac5c6829035bcd71eff4dc433"
 
 [[package]]
 name = "iris"
-version = "1.5.1"
+version = "1.5.2"
 dependencies = [
+ "aws-lc-rs",
  "crossterm",
  "futures-util",
  "htmd",

@@ -2,7 +2,7 @@ import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Icon } from './Icons.jsx';
 import { MenuItem, MenuSection, Popover, Trigger, baseName, shortPath } from './ui.jsx';
 import { api, notify, openSettings, reportTyping, setAttachments, setDraft, setDraftText, stopSession, takeBack, useDraftText, useStore, getState } from './store.js';
-import { SPEED_NAMES, chosenModel, chosenOn, effectiveLevel, levelName, modelName, offeredOn } from './model-settings.js';
+import { SPEED_NAMES, chosenModel, chosenOn, effectiveLevel, levelName, modelName, offeredOn, onPlan, openUsage } from './model-settings.js';
 import { autoIndent, continueList, nestItem } from './composer-lists.js';
 import { attachment } from './composer-attach.js';
 import { RemoteFolderDialog } from './Hosts.jsx';
@@ -343,6 +343,12 @@ export function ModelMenu({ providers, value, onPick, close, effort, speed }) {
         <div className="menu-rule" />
         {effort.levels.length > 0 && <EffortItem {...effort} />}
         {speed.speeds.length > 0 && <SpeedItem {...speed} />}
+      </>}
+      {!webMode && onPlan(providers.find(p => p.name === value.provider)) && <>
+        <div className="menu-rule" />
+        <MenuSection title="Using ChatGPT plan">
+          <MenuItem label="Manage usage…" onClick={() => { close(); openUsage(); }} />
+        </MenuSection>
       </>}
       {!webMode && <>
         <div className="menu-rule" />

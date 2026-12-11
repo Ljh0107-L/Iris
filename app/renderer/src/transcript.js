@@ -21,6 +21,10 @@ const firstText = (...values) => values.find(v => typeof v === 'string' && v.tri
 export function providerFailure(raw) {
   const text = String(raw ?? '').trim();
   if (!text || isAbortText(text) || isStreamInterruption(text)) return null;
+  // The ChatGPT plan says in its own codes what is wrong, and each has one thing that helps.
+  if (/subscription_sharing_usage_limit_exceeded/.test(text)) return { kind: 'planLimit', status: null, detail: '', fix: 'usage' };
+  if (/subscription_sharing_user_not_eligible/.test(text)) return { kind: 'planAccount', status: null, detail: '', fix: 'usage' };
+  if (/signed out of ChatGPT|subscription_sharing_invalid_user/.test(text)) return { kind: 'planSignedOut', status: null, detail: '', fix: 'settings' };
   const head = /^(?:[A-Za-z]*Error:\s*)?(\d{3})(?:\s+status code)?(?:\s*[:\-–]\s*|\s+|$)([\s\S]*)$/.exec(text)
     ?? /\b(?:status(?: code)?|HTTP(?:\/[\d.]+)?)\s*:?\s*(\d{3})\b(?:\s+[A-Z][A-Za-z ]*?)?\s*[:\-–]?\s*([\s\S]*)$/i.exec(text)
     ?? /\berror \((\d{3})\)\s*[:\-–]?\s*([\s\S]*)$/i.exec(text);
@@ -65,6 +69,9 @@ export function failureTitle(failure) {
     server: 'The provider had an internal error',
     network: 'Couldn’t reach the provider',
     other: 'The provider returned an error',
+    planLimit: 'ChatGPT plan usage limit reached',
+    planAccount: 'This ChatGPT account can’t use its plan in Iris',
+    planSignedOut: 'You are signed out of ChatGPT',
   }[failure.kind];
   return failure.status ? `${title} (${failure.status})` : title;
 }

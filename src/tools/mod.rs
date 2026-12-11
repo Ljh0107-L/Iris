@@ -20,6 +20,7 @@ use tokio::sync::Semaphore;
 use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
 
+use crate::chatgpt::Key;
 use crate::config::Provider;
 use crate::control::Control;
 use crate::event::Event;
@@ -114,7 +115,7 @@ pub struct Toolbox {
     /// starts from.
     sent: Mutex<(Vec<Entry>, String)>,
     /// The model in use, for requests tools make themselves.
-    pub model: Mutex<(Provider, Option<String>)>,
+    pub model: Mutex<(Provider, Key)>,
     /// Token use of those requests, not yet recorded.
     pub spending: Mutex<Vec<(Protocol, String, Usage)>>,
 }
@@ -148,7 +149,7 @@ impl Toolbox {
             share: Mutex::default(),
             tasks: Arc::default(),
             sent: Mutex::default(),
-            model: Mutex::new((provider, None)),
+            model: Mutex::new((provider, Key::Fixed(None))),
             spending: Mutex::default(),
         }
     }
@@ -195,14 +196,14 @@ impl Toolbox {
             .clone()
     }
 
-    pub fn model(&self) -> (Provider, Option<String>) {
+    pub fn model(&self) -> (Provider, Key) {
         self.model
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
     }
 
-    pub fn set_model(&self, provider: Provider, api_key: Option<String>) {
+    pub fn set_model(&self, provider: Provider, api_key: Key) {
         *self
             .model
             .lock()

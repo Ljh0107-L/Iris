@@ -3,6 +3,7 @@ import { Icon } from './Icons.jsx';
 import { FileContextMenu, Markdown, Spinner, fileBadgeKind, looksLikePath, pointAnchor } from './ui.jsx';
 import { changesOf, commandNews, committedBlocks, estimateTokens, failureTitle, finishDisplayBlocks, formatTokens, listsAtTurnEnd, newsLabel, reportOf, retainWorkKeys, toolStates, toolSummary } from './transcript.js';
 import { sessionStateOf } from './session-tree.js';
+import { openUsage } from './model-settings.js';
 import { api, compactSession, editMessage, lastActivityAt, notify, onFollowRequest, openChanges, openSession, openSettings, stopSession, useStore } from './store.js';
 import { VirtualHistory } from './VirtualHistory.jsx';
 import { ImagePreview, ImageStrip } from './ImagePreview.jsx';
@@ -911,6 +912,7 @@ function ErrorBlock({ block, sessionId }) {
   const failure = block.failure;
   if (!failure) return <div className="block-error"><Icon name="alert" size={15} /> {block.text}</div>;
   const fix = failure.fix === 'settings' ? { label: 'Open Settings', run: () => openSettings(true, 'providers') }
+    : failure.fix === 'usage' ? { label: 'Manage usage', run: openUsage }
     : failure.fix === 'compact' && sessionId ? { label: 'Compact', run: () => compactSession(sessionId) } : null;
   return (
     <div className="block-error described" title={block.text}>

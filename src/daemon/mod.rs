@@ -1,6 +1,7 @@
 //! `irisd`: sessions that outlive the interface, spoken to over a Unix socket
 //! in JSON lines. See docs/ipc.md.
 
+mod chatgpt;
 mod commands;
 mod cron;
 mod discover;

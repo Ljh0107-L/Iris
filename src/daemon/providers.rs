@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use serde_json::{Value, json};
 use toml_edit::{ArrayOfTables, DocumentMut, InlineTable, Item, Table, value};
 
-use crate::config::{Config, Model};
+use crate::config::{Auth, Config, Model};
 use crate::message::Protocol;
 
 use super::discover::{self, Access};
@@ -102,6 +102,17 @@ fn address(params: &Value) -> Result<(Protocol, String), String> {
 /// spends nothing.
 pub async fn discover(hub: &Hub, params: &Value) -> Result<Value, String> {
     let (protocol, base_url) = address(params)?;
+    // The plan's models are asked for with the sign-in, not with a key.
+    let plan = params["previous_name"].as_str().is_some_and(|name| {
+        hub.config()
+            .ok()
+            .and_then(|config| config.providers.get(name).map(|p| p.auth))
+            == Some(Auth::Chatgpt)
+    });
+    if plan {
+        let models = super::chatgpt::models(hub, &base_url).await?;
+        return Ok(json!({"models": models}));
+    }
     let (key, headers) = key_for(hub, params);
     let access = Access {
         protocol,
@@ -235,6 +246,45 @@ pub fn save(hub: &Hub, params: &Value) -> Result<(), String> {
     }
     if document.get("default").and_then(Item::as_str).is_none() {
         document["default"] = value(name.as_str());
+    }
+    write(hub, &document)
+}
+
+/// Adds the service whose requests the ChatGPT plan pays for, with `models`
+/// as the service listed them.
+pub fn add_plan(hub: &Hub, base_url: &str, models: &[Value]) -> Result<(), String> {
+    let mut document = read(hub)?;
+    let table = providers(&mut document)?;
+    let name = [
+        "ChatGPT",
+        "ChatGPT plan",
+        "ChatGPT plan 2",
+        "ChatGPT plan 3",
+    ]
+    .into_iter()
+    .find(|name| !table.contains_key(name))
+    .ok_or("rename the service called ChatGPT first")?;
+    let mut entry = Table::new();
+    entry["protocol"] = value(Protocol::OpenaiResponses.name());
+    entry["base_url"] = value(base_url);
+    entry["auth"] = value("chatgpt");
+    let mut list = ArrayOfTables::new();
+    for model in models {
+        let number = |key: &str| model[key].as_u64().filter(|number| *number > 0);
+        list.push(model_table(&Model {
+            id: model["id"].as_str().unwrap_or_default().to_string(),
+            name: model["name"].as_str().map(str::to_string),
+            context_window: number("context_window"),
+            max_output_tokens: number("max_output_tokens"),
+            images: true,
+            ..Model::default()
+        }));
+    }
+    entry["model"] = value(models[0]["id"].as_str().unwrap_or_default());
+    entry.insert("models", Item::ArrayOfTables(list));
+    table.insert(name, Item::Table(entry));
+    if document.get("default").and_then(Item::as_str).is_none() {
+        document["default"] = value(name);
     }
     write(hub, &document)
 }

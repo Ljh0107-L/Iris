@@ -109,6 +109,17 @@
 | 手动停掉的后台任务一律告诉模型 | 完成 | `tests/background.rs::watched_output_wakes_and_a_server_is_left_alone` `tests/background.rs::a_stop_is_told_even_when_the_model_was_reading_the_command` |
 | 右侧栏：上下文占用（重开应用后仍在）和输出速度 | 完成 | `test/ui/stage2.ui.mjs::model services, the Keychain, switching models, context and compaction` `tests/daemon_sessions.rs::a_conversation_opened_again_still_says_how_full_it_is` |
 
+## v1.5.2：用 ChatGPT 订阅
+
+按 OpenAI 的 [Sign in with ChatGPT 文档](https://developers.openai.com/siwc/token-sharing-open-source)实现。测试里的登录服务和浏览器都是假的，**没有连过真实的 OpenAI**。
+
+| 功能 | 状态 | 自动测试 |
+|---|---|---|
+| Settings → Models 里 *Continue with ChatGPT*：浏览器登录后订阅的模型进模型菜单，请求带登录令牌、不带 `max_output_tokens`；令牌快到期时先续期 | 完成（假服务） | `tests/chatgpt.rs::signing_in_adds_the_plan_and_its_requests_carry_the_renewed_sign_in` `src/chatgpt.rs::the_first_sign_in_registers_and_later_ones_name_the_issued_client` `test/ui/chatgpt.ui.mjs::the ChatGPT plan: sign in, a conversation, its limit, sign out` |
+| 登录只在本机：存在只有用户能读的文件里，订阅的模型固定本机专用，SSH 主机拿不到、也不经本机转发 | 完成 | `src/config.rs::models_of_the_chatgpt_plan_stay_on_this_computer` `src/daemon/remote.rs::a_host_gets_nothing_of_the_chatgpt_plan` `src/chatgpt.rs::the_file_is_for_the_user_alone` `test/model-settings.test.mjs::the models of the ChatGPT plan are not offered on a host` |
+| 被拒绝的、不属于这次登录的、ID 令牌验不过的回答都不会登录 | 完成（假服务） | `tests/chatgpt.rs::a_refused_or_forged_answer_signs_nobody_in` `src/chatgpt.rs::an_answer_for_another_attempt_or_a_refusal_saves_nothing` |
+| 登录失效时说明并不再发请求；订阅额度用完只报一次，给出 *Manage usage* | 完成（假服务） | `tests/chatgpt.rs::a_sign_in_that_is_over_says_so_and_asks_nothing` `src/retry.rs::classification` `test/transcript.test.mjs::helpers` |
+
 ## v1.5.1：修复 Web Share 僵尸 Owner 竞态与 Web `client_id` 精度碰撞
 
 | 功能 | 状态 | 自动测试 |

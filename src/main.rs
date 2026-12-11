@@ -19,7 +19,8 @@ use tokio::sync::mpsc::{self, UnboundedSender};
 
 use iris::agent::{Agent, AgentOptions, CompactError};
 use iris::ask::{AskKind, Reply};
-use iris::config::Config;
+use iris::chatgpt::{Account, Key};
+use iris::config::{Auth, Config};
 use iris::control::Control;
 use iris::event::Event;
 use iris::home::Home;
@@ -321,7 +322,10 @@ async fn run(args: Args) -> Result<(), String> {
     if let Some(model) = args.model {
         provider.select(&model);
     }
-    let api_key = provider.key()?;
+    let api_key = match provider.auth {
+        Auth::Key => Key::Fixed(provider.key()?),
+        Auth::Chatgpt => Key::Chatgpt(Arc::new(Account::open(&home))),
+    };
 
     let session = match args.resume.as_deref() {
         Some(id) => {

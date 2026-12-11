@@ -5,6 +5,7 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 
+use crate::config::Auth;
 use crate::message::{Entry, Protocol, UserKind};
 use crate::provider::{self, HttpRequest, RequestContext, Usage};
 use crate::util;
@@ -190,6 +191,8 @@ fn search_request(
                 .replace("alt=sse", "");
             request.url = request.url.trim_end_matches(['?', '&']).to_string();
         }
+        // The ChatGPT plan only answers in a stream.
+        _ if provider.auth == Auth::Chatgpt => {}
         _ => request.body["stream"] = json!(false),
     }
     if let Some(body) = request.body.as_object_mut() {
@@ -198,6 +201,35 @@ fn search_request(
         body.remove("stream_options");
     }
     Ok(request)
+}
+
+/// A streamed Responses reply, put together as the whole one would be.
+fn gathered(stream: &str) -> Result<Value, String> {
+    let mut output = Vec::new();
+    let mut usage = None;
+    for line in stream.lines() {
+        let Some(data) = line.strip_prefix("data:") else {
+            continue;
+        };
+        let Ok(event) = serde_json::from_str::<Value>(data.trim()) else {
+            continue;
+        };
+        match event["type"].as_str() {
+            Some("response.output_item.done") => output.push(event["item"].clone()),
+            Some("response.completed") => usage = Some(event["response"]["usage"].clone()),
+            Some("response.failed") => {
+                let error = &event["response"]["error"];
+                return Err(format!(
+                    "the search failed: {} {}",
+                    error["code"].as_str().unwrap_or_default(),
+                    error["message"].as_str().unwrap_or_default()
+                ));
+            }
+            _ => {}
+        }
+    }
+    let usage = usage.ok_or("the search reply was cut off")?;
+    Ok(json!({"output": output, "usage": usage}))
 }
 
 /// The text, sources and token use of a search reply.
@@ -282,6 +314,7 @@ async fn run_search(query: &str, context: &CallContext) -> Result<String, String
         return Err(why);
     }
     let (provider, key) = context.toolbox.model();
+    let key = key.get().await.map_err(|error| error.message)?;
     let request = search_request(&provider, key.as_deref(), query)?;
     let client = crate::transport::client(&provider.base_url)?;
     let mut builder = client
@@ -305,8 +338,12 @@ async fn run_search(query: &str, context: &CallContext) -> Result<String, String
             "the model service refused the search ({status}). It may not offer web search.\n{body}"
         ));
     }
-    let reply: Value = serde_json::from_str(&body)
-        .map_err(|error| format!("the search reply could not be read: {error}"))?;
+    let reply: Value = if provider.auth == Auth::Chatgpt {
+        gathered(&body)?
+    } else {
+        serde_json::from_str(&body)
+            .map_err(|error| format!("the search reply could not be read: {error}"))?
+    };
     let (mut text, sources, usage) = search_result(provider.protocol, &reply);
     context
         .toolbox
@@ -334,5 +371,38 @@ pub async fn search(arguments: &Value, context: &CallContext) -> ToolOutput {
             Ok(result) => result.map(|text| limit(text, context)).into(),
             Err(_) => ToolOutput::error("the search took too long"),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_streamed_search_reply_reads_like_a_whole_one() {
+        let item = json!({"type": "message", "content": [{"type": "output_text", "text": "Found it.",
+            "annotations": [{"title": "Source", "url": "https://example.com/a"}]}]});
+        let stream = format!(
+            "event: response.output_item.done\ndata: {}\n\nevent: response.completed\ndata: {}\n\n",
+            json!({"type": "response.output_item.done", "output_index": 0, "item": item}),
+            json!({"type": "response.completed", "response": {"usage": {"input_tokens": 9, "output_tokens": 3}}}),
+        );
+        let reply = gathered(&stream).unwrap();
+        let (text, sources, usage) = search_result(Protocol::OpenaiResponses, &reply);
+        assert_eq!(text, "Found it.");
+        assert_eq!(
+            sources,
+            [("Source".to_string(), "https://example.com/a".to_string())]
+        );
+        assert_eq!((usage.input, usage.output), (9, 3));
+
+        // A stream that stops early, or says it failed, is not a result.
+        let cut = stream.split("event: response.completed").next().unwrap();
+        assert!(gathered(cut).unwrap_err().contains("cut off"));
+        let failed = format!(
+            "data: {}\n\n",
+            json!({"type": "response.failed", "response": {"error": {"code": "subscription_sharing_usage_limit_exceeded", "message": "limit"}}})
+        );
+        assert!(gathered(&failed).unwrap_err().contains("usage_limit"));
     }
 }

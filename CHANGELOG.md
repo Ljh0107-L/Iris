@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.5.2
+
+Use your ChatGPT plan:
+
+- **Continue with ChatGPT** in Settings → Models signs you in through the browser, following OpenAI's [Sign in with ChatGPT](https://developers.openai.com/siwc/token-sharing-open-source) guide for open-source apps. The plan's models then appear in the model menu and their requests use what the plan includes; no API key is needed. *Manage usage* opens ChatGPT's usage page, where you can cap what Iris may use, *Edit* chooses which models to show, and *Sign out* tells OpenAI and takes the models away.
+- **It stays on this Mac**: the sign-in is kept in `~/.iris/chatgpt.json`, readable by you alone, and the plan's models are always local only. SSH hosts are not given them, cannot use them and do not reach them through this Mac.
+- **Limits and expiry say what to do**: a plan limit is reported once (not retried) with a *Manage usage* button, and a sign-in that has ended asks you to sign in again instead of sending requests that would fail.
+- Tested against a stand-in for OpenAI's sign-in service only; it has not been run against the real one.
+
 ## 1.5.1
 
 Web Share presence race fix and JS-safe web client ids:

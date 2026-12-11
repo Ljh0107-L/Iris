@@ -179,7 +179,11 @@ fn described(entry: &Value) -> Option<Value> {
     };
     let id = match entry {
         Value::String(id) => id.as_str(),
-        _ => entry["id"].as_str().or_else(|| entry["name"].as_str())?,
+        // ChatGPT names the models of a plan by `slug`.
+        _ => entry["id"]
+            .as_str()
+            .or_else(|| entry["slug"].as_str())
+            .or_else(|| entry["name"].as_str())?,
     };
     let id = id.trim_start_matches("models/");
     if id.is_empty() {
@@ -242,9 +246,18 @@ pub async fn models(access: &Access<'_>, typed: &str) -> Result<Vec<Value>, Stri
                                 })
                             })
                     })
+                    // ChatGPT lists models that are not for choosing among them.
+                    .filter(|entry| {
+                        entry["visibility"]
+                            .as_str()
+                            .is_none_or(|visibility| visibility == "list")
+                    })
                     .filter_map(described)
                     .collect();
-                models.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+                // ChatGPT lists the models of a plan in its own order, best first.
+                if !entries.iter().any(|entry| entry["slug"].is_string()) {
+                    models.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
+                }
                 return Ok(models);
             }
             Err(error) => {
@@ -293,6 +306,16 @@ mod tests {
             other_form("https://x.test/api", "v1"),
             "https://x.test/api/v1"
         );
+    }
+
+    #[test]
+    fn a_chatgpt_model_is_named_by_its_slug() {
+        let entry =
+            json!({"slug": "gpt-plan", "display_name": "GPT Plan", "context_window": 400000});
+        let model = described(&entry).unwrap();
+        assert_eq!(model["id"], "gpt-plan");
+        assert_eq!(model["name"], "GPT Plan");
+        assert_eq!(model["context_window"], 400000);
     }
 
     #[test]

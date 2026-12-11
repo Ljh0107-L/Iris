@@ -75,6 +75,27 @@ pub struct Provider {
     pub extra_body: serde_json::Map<String, serde_json::Value>,
     /// "codex" or "standard"; by default chosen from the model's name.
     pub toolset: Option<String>,
+    /// What requests are signed with.
+    #[serde(default, skip_serializing_if = "Auth::is_key")]
+    pub auth: Auth,
+}
+
+/// What a service's requests are signed with.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Auth {
+    /// An API key, or nothing.
+    #[default]
+    Key,
+    /// The ChatGPT sign-in, which pays with the user's plan. It stays on this
+    /// computer, and so do the models reached with it.
+    Chatgpt,
+}
+
+impl Auth {
+    fn is_key(&self) -> bool {
+        *self == Auth::Key
+    }
 }
 
 /// One model of a service. What is unset is as the service has it.
@@ -134,6 +155,22 @@ impl Provider {
             let (window, output) = (model.context_window, model.max_output_tokens);
             self.context_window = window.unwrap_or(self.context_window);
             self.max_output_tokens = output.unwrap_or(self.max_output_tokens);
+        }
+    }
+
+    /// Keeps every model for this computer, at the speed the plan gives.
+    fn keep_here(&mut self) {
+        if self.models.is_empty() {
+            self.models.push(Model {
+                id: self.model.clone(),
+                images: true,
+                ..Model::default()
+            });
+        }
+        for model in &mut self.models {
+            model.local_only = true;
+            model.fast = false;
+            model.ultrafast = false;
         }
     }
 
@@ -244,6 +281,9 @@ impl Config {
                     .map(|model| model.id.clone())
                     .ok_or_else(|| format!("provider `{name}` names no model"))?;
             }
+            if provider.auth == Auth::Chatgpt {
+                provider.keep_here();
+            }
         }
         Ok(config)
     }
@@ -287,6 +327,41 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn models_of_the_chatgpt_plan_stay_on_this_computer() {
+        let config = Config::parse(
+            r#"
+[providers.ChatGPT]
+protocol = "openai-responses"
+base_url = "https://api.openai.com/v1"
+auth = "chatgpt"
+[[providers.ChatGPT.models]]
+id = "one"
+fast = true
+[[providers.ChatGPT.models]]
+id = "two"
+local_only = false
+
+[providers.other]
+protocol = "openai-responses"
+base_url = "https://example.com/v1"
+model = "three"
+"#,
+        )
+        .unwrap();
+        let plan = &config.providers["ChatGPT"];
+        assert_eq!(plan.auth, Auth::Chatgpt);
+        assert!(
+            plan.models
+                .iter()
+                .all(|model| model.local_only && !model.fast)
+        );
+        let other = &config.providers["other"];
+        assert_eq!(other.auth, Auth::Key);
+        // A service signed with a key is sent to hosts as before.
+        assert!(!serde_json::to_string(other).unwrap().contains("auth"));
+    }
 
     #[test]
     fn phased_timeouts_adapt_to_thinking_mode_and_retries() {

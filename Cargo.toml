@@ -1,9 +1,10 @@
 [package]
 name = "iris"
-version = "1.5.1"
+version = "1.5.2"
 edition = "2024"
 
 [dependencies]
+aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys"] }
 crossterm = "0.29.0"
 futures-util = "0.3.34"
 htmd = "0.7.0"

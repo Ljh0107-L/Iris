@@ -10,6 +10,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 
+use crate::chatgpt::Key;
 use crate::compact::{self, StillInEffect};
 use crate::config::{Limits, McpServer, Provider};
 use crate::control::Control;
@@ -77,7 +78,7 @@ pub enum CompactError {
 
 pub struct AgentOptions {
     pub provider: Provider,
-    pub api_key: Option<String>,
+    pub api_key: Key,
     pub limits: Limits,
     /// Environment variables commands must not see.
     pub hidden_env: Vec<String>,
@@ -86,7 +87,7 @@ pub struct AgentOptions {
 pub struct Agent {
     session: Session,
     provider: Provider,
-    api_key: Option<String>,
+    api_key: Key,
     limits: Limits,
     client: reqwest::Client,
     control: Control,
@@ -314,11 +315,7 @@ impl Agent {
     }
 
     /// Takes effect from the next request.
-    pub fn set_provider(
-        &mut self,
-        provider: Provider,
-        api_key: Option<String>,
-    ) -> Result<(), String> {
+    pub fn set_provider(&mut self, provider: Provider, api_key: Key) -> Result<(), String> {
         self.client = transport::client(&provider.base_url)?;
         self.toolbox.set_model(provider.clone(), api_key.clone());
         self.observed_thinking_stream =
@@ -985,10 +982,10 @@ impl Agent {
         }
     }
 
-    fn request(&self, history: &[Entry], max_output: u64) -> HttpRequest {
+    fn request(&self, key: Option<&str>, history: &[Entry], max_output: u64) -> HttpRequest {
         provider::build_request(
             &self.provider,
-            self.api_key.as_deref(),
+            key,
             &RequestContext {
                 system: &self.session.meta.system,
                 tools: &self.session.meta.tools,
@@ -1007,7 +1004,18 @@ impl Agent {
         attempt: u32,
         runner: &mut Runner,
     ) -> Sample {
-        let request = self.request(self.session.history(), max_output);
+        // A sign-in that has run out is renewed here, or says it is over.
+        let key = match self.api_key.get().await {
+            Ok(key) => key,
+            Err(error) => {
+                return Sample {
+                    end: SampleEnd::Failed(error),
+                    parser: provider::parser(self.provider.protocol),
+                    metrics: None,
+                };
+            }
+        };
+        let request = self.request(key.as_deref(), self.session.history(), max_output);
         let number = self.session.mark_sent();
         self.emit(Event::Request { number });
         let control = self.control.clone();
@@ -1162,7 +1170,11 @@ impl Agent {
                     compact::transcript(self.session.history(), budget)
                 ))],
             };
-            let request = self.request(&history, self.provider.max_output_tokens);
+            let key = match self.api_key.get().await {
+                Ok(key) => key,
+                Err(error) => return Err(CompactError::Failed(error.message)),
+            };
+            let request = self.request(key.as_deref(), &history, self.provider.max_output_tokens);
             self.session.mark_sent();
             let mut parser = provider::parser(self.provider.protocol);
             let cancelled = async {

@@ -123,6 +123,9 @@ fn is_quota(lower: &str) -> bool {
         "spend_limit",
         "usage limit reached",
         "credit balance is too low",
+        // The ChatGPT plan's own limit, or one the user set for this app.
+        "subscription_sharing_usage_limit_exceeded",
+        "subscription_sharing_user_not_eligible",
     ]
     .iter()
     .any(|needle| lower.contains(needle))
@@ -168,6 +171,10 @@ mod tests {
         assert_eq!(kind(529, "overloaded_error"), ErrorKind::Transient);
         assert_eq!(kind(429, "rate_limit_error"), ErrorKind::Transient);
         assert_eq!(kind(429, "insufficient_quota"), ErrorKind::Fatal);
+        let plan = r#"{"error":{"code":"subscription_sharing_usage_limit_exceeded"}}"#;
+        assert_eq!(kind(429, plan), ErrorKind::Fatal);
+        let busy = r#"{"error":{"code":"subscription_sharing_usage_unavailable"}}"#;
+        assert_eq!(kind(503, busy), ErrorKind::Transient);
         assert_eq!(kind(400, "bad field"), ErrorKind::Fatal);
         assert_eq!(kind(401, "no"), ErrorKind::Fatal);
         assert_eq!(kind(400, "prompt is too long: 9 > 8"), ErrorKind::Overflow);

@@ -2,6 +2,7 @@
 
 pub mod agent;
 pub mod ask;
+pub mod chatgpt;
 pub mod compact;
 pub mod config;
 pub mod control;

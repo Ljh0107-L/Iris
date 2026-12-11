@@ -152,7 +152,7 @@ fn clean_prefix(entries: Vec<Entry>) -> Vec<Entry> {
 
 /// Starts a read-only streaming `Ask` side query for `client`.
 /// Never writes to the main session record and never locks or interrupts `Host::agent`.
-pub fn start_ask(
+pub async fn start_ask(
     hub: &Arc<Hub>,
     client: u64,
     session_id: &str,
@@ -225,9 +225,10 @@ pub fn start_ask(
     });
 
     let max_output = target.provider.max_output_tokens.min(4096);
+    let key = target.api_key.get().await.map_err(|error| error.message)?;
     let request = provider::build_request(
         &target.provider,
-        target.api_key.as_deref(),
+        key.as_deref(),
         &RequestContext {
             system: &meta.system,
             tools: &meta.tools,

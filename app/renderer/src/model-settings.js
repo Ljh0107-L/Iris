@@ -56,6 +56,12 @@ export function pickedRows(models, available, picked) {
   return [...keep, ...added].sort((a, b) => (order.get(a.id) ?? 1e9) - (order.get(b.id) ?? 1e9));
 }
 
+/** Whether a service is the one the ChatGPT plan pays for. */
+export const onPlan = service => service?.auth === 'chatgpt';
+/** Where the user sets how much of the plan Iris may use. */
+export const USAGE_PAGE = 'https://chatgpt.com/settings/usage';
+export const openUsage = () => window.iris.invoke('shell.openExternal', { url: USAGE_PAGE });
+
 /** The service and model a conversation, or the next one, talks to. */
 export function chosenModel(settings, provider, model) {
   const service = settings.providers.find(p => p.name === (provider || settings.default));

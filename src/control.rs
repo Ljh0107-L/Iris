@@ -8,6 +8,7 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use crate::ask::Gate;
+use crate::chatgpt::Key;
 use crate::config::Provider;
 use crate::goal::{self, Goal};
 use crate::message::Outgoing;
@@ -34,7 +35,7 @@ pub struct TaskNotice {
 #[derive(Default)]
 struct State {
     /// A model change waiting for the next request.
-    target: Option<(Provider, Option<String>)>,
+    target: Option<(Provider, Key)>,
     /// Why no request may be made of the model, until another is chosen.
     refused: Option<String>,
     steers: VecDeque<Outgoing>,
@@ -125,11 +126,11 @@ impl Control {
 
     /// Switches the model or its settings from the next request on, even in
     /// the middle of a turn.
-    pub fn set_target(&self, provider: Provider, api_key: Option<String>) {
+    pub fn set_target(&self, provider: Provider, api_key: Key) {
         self.state().target = Some((provider, api_key));
     }
 
-    pub(crate) fn take_target(&self) -> Option<(Provider, Option<String>)> {
+    pub(crate) fn take_target(&self) -> Option<(Provider, Key)> {
         self.state().target.take()
     }
 
