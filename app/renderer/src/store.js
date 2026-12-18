@@ -6,6 +6,7 @@ import { relativeSessionPath } from './file-paths.js';
 import { chosenModel, chosenOn } from './model-settings.js';
 import { buildTreeIndex } from './session-tree.js';
 import { isWebMode } from './web-bridge.js';
+import { prunePanes, switchPanes } from './panes.js';
 
 const listeners = new Set();
 let state = {
@@ -25,6 +26,7 @@ let state = {
   view: 'new',                  // 'new' | 'session' | 'map'
   mapScope: 'all',              // 'current' | 'all'
   mapFocus: null,               // { rootId, nonce } to centre a tree on demand
+  panes: {},                    // conversation id ('' for the views without one) -> the panels it had open (panes.js)
   sideChatOpen: false,          // mutually exclusive with filePaneOpen and rightPanel
   sideChatTab: 'ask',           // 'ask' | 'team'
   sideQuote: null,              // { sessionId, sender, text }
@@ -271,7 +273,7 @@ export async function loadSession(id, { forceFull = false } = {}) {
 
 // ---------------------------------------------------------------- navigation
 function go(entry) {
-  set({ view: entry.view, activeId: entry.activeId, settingsOpen: false, sidebarPeek: false });
+  set(s => ({ ...switchPanes(s, entry), view: entry.view, activeId: entry.activeId, settingsOpen: false, sidebarPeek: false }));
 }
 export function openSession(id) {
   unsubscribeInactive(id);
@@ -289,7 +291,7 @@ export function openMap({ scope, focusId } = {}) {
   unsubscribeInactive(null);
   const nextScope = scope ?? state.mapScope;
   const focus = focusId ? { rootId: focusId, nonce: Date.now() } : { rootId: null, nonce: Date.now() };
-  set({ view: 'map', mapScope: nextScope, mapFocus: focus, settingsOpen: false, sidebarPeek: false });
+  set(s => ({ ...switchPanes(s, { view: 'map' }), view: 'map', mapScope: nextScope, mapFocus: focus, settingsOpen: false, sidebarPeek: false }));
 }
 export function toggleMap() {
   if (state.view === 'map') {
@@ -871,6 +873,7 @@ function receive({ channel, payload }) {
         if (state.view === 'map') set({ activeId: null });
         else newSession();
       }
+      set(s => ({ panes: prunePanes(s.panes, payload.data) }));
     } else if (payload.event === 'crons') {
       set(s => ({ crons: { ...s.crons, [payload.session]: payload.data } }));
     } else if (payload.event === 'share' && payload.data) {

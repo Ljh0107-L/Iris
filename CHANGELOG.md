@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.5.6
+
+- **Panels belong to their conversation.** The file pane (and whether it is maximized), the conversation details, Side Chat and the terminal now open and close per conversation: opening one in a conversation no longer opens it in the others, and it is there again when you come back. A new conversation starts with all of them closed. The list of conversations and the terminal's height stay as they are for the whole window.
+
 ## 1.5.5
 
 - Iris now sends stable instructions at the start of the conversation for GPT-6.2 and later GPT-6.x Responses models so more of the prompt can be cached.

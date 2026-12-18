@@ -109,6 +109,12 @@
 | 手动停掉的后台任务一律告诉模型 | 完成 | `tests/background.rs::watched_output_wakes_and_a_server_is_left_alone` `tests/background.rs::a_stop_is_told_even_when_the_model_was_reading_the_command` |
 | 右侧栏：上下文占用（重开应用后仍在）和输出速度 | 完成 | `test/ui/stage2.ui.mjs::model services, the Keychain, switching models, context and compaction` `tests/daemon_sessions.rs::a_conversation_opened_again_still_says_how_full_it_is` |
 
+## v1.5.6：面板跟着会话走
+
+| 功能 | 状态 | 自动测试 |
+|---|---|---|
+| 文件面板（含最大化）、对话详情、Side Chat、终端的开关按会话记住：在一个会话里打开不会带到别的会话，回来时还在；新会话全部关闭；Map 和新对话页不显示也不带走任何面板 | 完成 | `test/panes.test.mjs::panels opened in one conversation stay closed in the others and come back with it` `test/panes.test.mjs::the views without a conversation have panels of their own` `test/ui/panes.ui.mjs::panels are remembered per conversation` |
+
 ## v1.5.4：去掉 ChatGPT 订阅登录
 
 1.5.2 和 1.5.3 加的 ChatGPT 订阅登录整体删除（订阅通道上最新的模型几乎不命中缓存，也读不到剩余额度），其余和 1.5.1 相同。
