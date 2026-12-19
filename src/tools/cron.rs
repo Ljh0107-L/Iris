@@ -5,17 +5,15 @@
 //! In standalone kernel use without a daemon, no service is installed and the
 //! tools report that schedules need the running Iris daemon.
 
-use std::future::Future;
-use std::pin::Pin;
+use std::fmt::Write;
 
+pub use futures_util::future::BoxFuture;
 use serde::Serialize;
 use serde_json::Value;
 
 use crate::cron::Schedule;
 
 use super::{CallContext, Toolbox};
-
-pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Parameters for creating a schedule, resolved by the tool layer.
 #[derive(Debug, Clone)]
@@ -39,6 +37,7 @@ pub struct CronJobInfo {
     pub next_local: String,
     pub run_count: u64,
     pub last_status: Option<String>,
+    pub last_error: Option<String>,
 }
 
 /// Daemon-backed schedule operations.
@@ -59,22 +58,20 @@ fn needed<'a>(arguments: &'a Value, key: &str) -> Result<&'a str, String> {
     text(arguments, key).ok_or_else(|| format!("missing required string argument `{key}`"))
 }
 
-fn own_session(toolbox: &Toolbox) -> Result<String, String> {
-    toolbox
-        .parent
-        .as_ref()
-        .map(|parent| parent.session_id.clone())
-        .ok_or_else(|| "this session cannot create scheduled tasks".into())
+fn own_session(toolbox: &Toolbox) -> Result<&str, String> {
+    if toolbox.session_id.is_empty() {
+        return Err("this session cannot create scheduled tasks".into());
+    }
+    Ok(&toolbox.session_id)
 }
 
-/// `cron_create`: schedule a recurring or interval wake-up of this session.
+/// `cron_create`: schedule recurring wake-ups of this session.
 pub async fn create(arguments: &Value, context: &CallContext) -> Result<String, String> {
-    let name = text(arguments, "name")
-        .or_else(|| text(arguments, "title"))
-        .ok_or("missing required string argument `name` (a short label for the schedule)")?;
+    let name = needed(arguments, "name")?;
     let schedule = needed(arguments, "schedule")?;
     // Validate before persisting so the model gets an immediate, actionable error.
-    Schedule::parse(schedule)?;
+    Schedule::parse(schedule)
+        .map_err(|error| format!("cron_create only supports recurring schedules: {error}"))?;
     let prompt = needed(arguments, "prompt")?;
 
     let toolbox = &context.toolbox;
@@ -84,52 +81,55 @@ pub async fn create(arguments: &Value, context: &CallContext) -> Result<String, 
         .ok_or("scheduled tasks are available in the running Iris app, not in standalone mode")?;
     let info = service
         .create(CronCreateRequest {
-            session_id,
+            session_id: session_id.to_string(),
             name: name.to_string(),
             schedule: schedule.to_string(),
             prompt: prompt.to_string(),
         })
         .await?;
     Ok(format!(
-        "Scheduled \"{}\" ({}, `{}`). The next wake-up is at {} (local time). When it fires, this session receives the task prompt and runs it; the schedule repeats until you call cron_delete or the user removes it in the right panel. Use cron_list to check schedules.",
-        info.name, info.schedule_human, info.schedule, info.next_local
+        "Scheduled recurring task \"{}\" ({}, `{}`). Next run (local time): {}. Use id `{}` with cron_list for details or cron_delete to cancel.",
+        info.name, info.schedule_human, info.schedule, info.next_local, info.id
     ))
 }
 
-/// `cron_list`: the schedules owned by this session.
-pub fn list(context: &CallContext) -> String {
+/// `cron_list`: summaries, or one complete schedule belonging to this session.
+pub fn list(arguments: &Value, context: &CallContext) -> Result<String, String> {
+    let id = arguments
+        .get("id")
+        .map(|_| text(arguments, "id").ok_or("`id` must be a non-empty string"))
+        .transpose()?;
     let toolbox = &context.toolbox;
-    let Ok(session_id) = own_session(toolbox) else {
-        return "This session has no scheduled tasks.".into();
-    };
-    let Some(service) = toolbox.cron_service() else {
-        return "Scheduled tasks are available in the running Iris app.".into();
-    };
-    let jobs = service.list(&session_id);
+    let session_id = own_session(toolbox)?;
+    let service = toolbox
+        .cron_service()
+        .ok_or("scheduled tasks are available in the running Iris app")?;
+    let jobs = service.list(session_id);
+    if let Some(id) = id {
+        let job = jobs
+            .iter()
+            .find(|job| job.id == id)
+            .ok_or_else(|| format!("this session has no schedule with id `{id}`"))?;
+        return serde_json::to_string_pretty(job).map_err(|error| error.to_string());
+    }
     if jobs.is_empty() {
-        return "This session has no scheduled tasks. Use cron_create to add one (a 5-field cron expression or an interval like `4h`).".into();
+        return Ok("This session has no scheduled tasks. Use cron_create for a recurring schedule (a 5-field cron expression or an interval like `4h`).".into());
     }
     let mut out = format!("{} scheduled task(s) for this session:\n", jobs.len());
     for job in jobs {
-        let state = if !job.enabled { "paused" } else { "on" };
-        let last = job
-            .last_status
-            .as_deref()
-            .map(|s| format!(", last run: {s}"))
-            .unwrap_or_default();
-        out.push_str(&format!(
-            "- {} [{}] \"{}\" schedule `{}` ({}) next: {} runs: {}{}\n",
-            job.id,
-            state,
-            job.name,
-            job.schedule,
-            job.schedule_human,
-            job.next_local,
-            job.run_count,
-            last
-        ));
+        let state = if job.enabled { "on" } else { "paused" };
+        let _ = write!(
+            out,
+            "- {} [{state}] \"{}\" schedule `{}` ({}) next: {} runs: {}",
+            job.id, job.name, job.schedule, job.schedule_human, job.next_local, job.run_count,
+        );
+        if let Some(last) = job.last_status {
+            out.push_str(", last run: ");
+            out.push_str(&last);
+        }
+        out.push('\n');
     }
-    out
+    Ok(out)
 }
 
 /// `cron_delete`: remove one of this session's schedules.
@@ -140,6 +140,6 @@ pub async fn delete(arguments: &Value, context: &CallContext) -> Result<String, 
     let service = toolbox
         .cron_service()
         .ok_or("scheduled tasks are available in the running Iris app")?;
-    service.delete(&session_id, id)?;
+    service.delete(session_id, id)?;
     Ok(format!("Deleted scheduled task `{id}`."))
 }

@@ -3,6 +3,7 @@
 //! capped, deterministic, path-relative results.
 
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use regex::RegexBuilder;
@@ -28,33 +29,6 @@ const SKIP_DIRS: [&str; 6] = [
     ".venv",
     "venv",
 ];
-
-fn missing(name: &str) -> ToolOutput {
-    ToolOutput::error(format!("missing required string `{name}`"))
-}
-
-fn resolve_root(cwd: &Path, arguments: &Value) -> PathBuf {
-    match arguments["path"].as_str().filter(|p| !p.is_empty()) {
-        Some(p) => {
-            let path = Path::new(p);
-            if path.is_absolute() {
-                path.to_path_buf()
-            } else {
-                cwd.join(path)
-            }
-        }
-        None => cwd.to_path_buf(),
-    }
-}
-
-/// Paths reported to the model are relative to the session cwd when possible,
-/// so they can be handed straight to read_file/edit_file.
-fn display_path(path: &Path, cwd: &Path) -> String {
-    match path.strip_prefix(cwd) {
-        Ok(rel) => rel.display().to_string(),
-        Err(_) => path.display().to_string(),
-    }
-}
 
 /// Recursively collect files. Directory order does not matter: callers sort.
 fn walk_files(root: &Path, hidden: bool) -> Vec<PathBuf> {
@@ -90,7 +64,7 @@ fn walk_files(root: &Path, hidden: bool) -> Vec<PathBuf> {
 }
 
 /// Translate the small glob dialect (`*`, `?`, `**`) into an anchored regex.
-fn glob_regex(pattern: &str) -> regex::Regex {
+fn glob_regex(pattern: &str) -> Result<regex::Regex, String> {
     let mut re = String::from("^");
     let mut chars = pattern.chars().peekable();
     while let Some(c) = chars.next() {
@@ -119,66 +93,125 @@ fn glob_regex(pattern: &str) -> regex::Regex {
         }
     }
     re.push('$');
-    regex::Regex::new(&re).expect("the translation only escapes glob literals")
+    regex::Regex::new(&re).map_err(|error| format!("invalid glob `{pattern}`: {error}"))
 }
 
-fn glob_matches(re: &regex::Regex, rel: &str, file_name: &str) -> bool {
-    re.is_match(rel) || re.is_match(file_name)
+/// Match both session-relative paths and bare filenames. Filter before
+/// opening files and before applying either tool's result limit.
+fn matching_files<'a>(
+    root: &Path,
+    cwd: &'a Path,
+    hidden: bool,
+    glob: Option<regex::Regex>,
+) -> impl Iterator<Item = (PathBuf, String)> + 'a {
+    walk_files(root, hidden)
+        .into_iter()
+        .filter_map(move |file| {
+            let rel = file
+                .strip_prefix(cwd)
+                .unwrap_or(&file)
+                .display()
+                .to_string();
+            if let Some(re) = &glob
+                && !re.is_match(&rel)
+                && !re.is_match(&file.file_name().unwrap_or_default().to_string_lossy())
+            {
+                return None;
+            }
+            Some((file, rel))
+        })
+}
+
+fn finish(lines: &[String], limit: usize, unit: &str, max_chars: usize) -> String {
+    let mut out = lines.join("\n");
+    if lines.len() >= limit {
+        out.push_str(&format!(
+            "\n[limit: {limit} {unit} reached; narrow the pattern or set max_results higher]"
+        ));
+    }
+    crate::util::truncate_middle(&out, max_chars).unwrap_or(out)
 }
 
 /// `grep_files`: search file contents with a regular expression.
 pub fn grep_files(arguments: &Value, cwd: &Path, max_output_chars: usize) -> ToolOutput {
-    let Some(pattern) = arguments["pattern"].as_str() else {
-        return missing("pattern");
-    };
-    if pattern.is_empty() {
-        return ToolOutput::error("`pattern` must not be empty");
-    }
-    let ignore_case = arguments["ignore_case"].as_bool().unwrap_or(false);
-    let glob = arguments["glob"].as_str().filter(|s| !s.is_empty());
-    let hidden = arguments["hidden"].as_bool().unwrap_or(false);
-    let max_matches = arguments["max_results"]
-        .as_u64()
-        .map(|n| (n as usize).clamp(1, MAX_MAX_MATCHES))
-        .unwrap_or(DEFAULT_MAX_MATCHES);
+    search(arguments, cwd, max_output_chars, true).into()
+}
 
-    let regex = match RegexBuilder::new(pattern)
-        .case_insensitive(ignore_case)
-        .multi_line(true)
-        .build()
-    {
-        Ok(regex) => regex,
-        Err(error) => return ToolOutput::error(format!("invalid regex `{pattern}`: {error}")),
+/// `glob_files`: find paths matching a glob (`**/*.rs`, `*.toml`, `src/**`).
+pub fn glob_files(arguments: &Value, cwd: &Path, max_output_chars: usize) -> ToolOutput {
+    search(arguments, cwd, max_output_chars, false).into()
+}
+
+fn search(
+    arguments: &Value,
+    cwd: &Path,
+    max_chars: usize,
+    contents: bool,
+) -> Result<String, String> {
+    let pattern = arguments["pattern"]
+        .as_str()
+        .ok_or("missing required string `pattern`")?;
+    if pattern.is_empty() {
+        return Err("`pattern` must not be empty".into());
+    }
+    let (regex, glob, default, cap) = if contents {
+        let regex = RegexBuilder::new(pattern)
+            .case_insensitive(arguments["ignore_case"].as_bool().unwrap_or(false))
+            .multi_line(true)
+            .build()
+            .map_err(|error| format!("invalid regex `{pattern}`: {error}"))?;
+        let glob = arguments["glob"].as_str().filter(|s| !s.is_empty());
+        (Some(regex), glob, DEFAULT_MAX_MATCHES, MAX_MAX_MATCHES)
+    } else {
+        (None, Some(pattern), DEFAULT_MAX_FILES, MAX_MAX_FILES)
     };
-    let glob_re = glob.map(glob_regex);
-    let root = resolve_root(cwd, arguments);
+    let hidden = arguments["hidden"].as_bool().unwrap_or(false);
+    let limit = arguments["max_results"]
+        .as_u64()
+        .map_or(default, |n| (n as usize).clamp(1, cap));
+    let matcher = glob.map(glob_regex).transpose()?;
+    let root = match arguments["path"].as_str().filter(|p| !p.is_empty()) {
+        Some(p) => cwd.join(p),
+        None => cwd.to_path_buf(),
+    };
     if !root.is_dir() {
-        return ToolOutput::error(format!(
+        return Err(format!(
             "search path is not a directory: {}",
             root.display()
         ));
     }
+    let files = matching_files(&root, cwd, hidden, matcher);
+    let Some(regex) = regex else {
+        let mut found: Vec<_> = files.take(limit).map(|(_, rel)| rel).collect();
+        if found.is_empty() {
+            return Ok(format!(
+                "No files match `{pattern}` under {}.",
+                root.display()
+            ));
+        }
+        found.sort();
+        return Ok(finish(&found, limit, "files", max_chars));
+    };
 
     // (relative path, line number, trimmed line)
     let mut hits: Vec<(String, usize, String)> = Vec::new();
     let mut files_searched = 0usize;
-    'walk: for file in walk_files(&root, hidden) {
-        let rel = display_path(&file, cwd);
-        let file_name = file
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        if let Some(glob_re) = &glob_re
-            && !glob_matches(glob_re, &rel, &file_name)
+    let mut bytes = Vec::new();
+    'walk: for (file, rel) in files {
+        let Ok(file) = fs::File::open(file) else {
+            continue;
+        };
+        bytes.clear();
+        if file
+            .take(MAX_FILE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .is_err()
+            || bytes.len() as u64 > MAX_FILE_BYTES
         {
             continue;
         }
-        let Ok(bytes) = fs::read(&file) else { continue };
-        if bytes.len() as u64 > MAX_FILE_BYTES {
-            continue;
-        }
         // A NUL in the first block means binary; skip it.
-        if bytes.iter().take(8192).any(|byte| *byte == 0) {
+        if bytes[..bytes.len().min(8192)].contains(&0) {
             continue;
         }
         files_searched += 1;
@@ -188,99 +221,29 @@ pub fn grep_files(arguments: &Value, cwd: &Path, max_output_chars: usize) -> Too
                 continue;
             }
             let line = line.trim_end_matches('\r');
-            let shown = if line.chars().count() > MAX_LINE_CHARS {
-                let head: String = line.chars().take(MAX_LINE_CHARS).collect();
-                format!("{head}…")
-            } else {
-                line.to_string()
-            };
+            let mut shown: String = line.chars().take(MAX_LINE_CHARS).collect();
+            if shown.len() < line.len() {
+                shown.push('…');
+            }
             hits.push((rel.clone(), index + 1, shown));
-            if hits.len() >= max_matches {
+            if hits.len() >= limit {
                 break 'walk;
             }
         }
     }
 
     if hits.is_empty() {
-        return ToolOutput::ok(format!(
+        return Ok(format!(
             "No matches for `{pattern}` in {files_searched} text files under {}.",
             root.display()
         ));
     }
     hits.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
-    let capped_hits = hits.len() >= max_matches;
-    let mut out = hits
-        .iter()
+    let lines = hits
+        .into_iter()
         .map(|(path, line, text)| format!("{path}:{line}:{text}"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    if capped_hits {
-        out.push_str(&format!(
-            "\n[limit: {max_matches} matches reached; narrow the pattern or set max_results higher]"
-        ));
-    }
-    if let Some(cut) = crate::util::truncate_middle(&out, max_output_chars) {
-        out = cut;
-    }
-    ToolOutput::ok(out)
-}
-
-/// `glob_files`: find paths matching a glob (`**/*.rs`, `*.toml`, `src/**`).
-pub fn glob_files(arguments: &Value, cwd: &Path, max_output_chars: usize) -> ToolOutput {
-    let Some(pattern) = arguments["pattern"].as_str() else {
-        return missing("pattern");
-    };
-    if pattern.is_empty() {
-        return ToolOutput::error("`pattern` must not be empty");
-    }
-    let hidden = arguments["hidden"].as_bool().unwrap_or(false);
-    let max_files = arguments["max_results"]
-        .as_u64()
-        .map(|n| (n as usize).clamp(1, MAX_MAX_FILES))
-        .unwrap_or(DEFAULT_MAX_FILES);
-
-    let matcher = glob_regex(pattern);
-    let root = resolve_root(cwd, arguments);
-    if !root.is_dir() {
-        return ToolOutput::error(format!(
-            "search path is not a directory: {}",
-            root.display()
-        ));
-    }
-
-    let mut found: Vec<String> = Vec::new();
-    for file in walk_files(&root, hidden) {
-        let rel = display_path(&file, cwd);
-        let file_name = file
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        if glob_matches(&matcher, &rel, &file_name) {
-            found.push(rel);
-            if found.len() >= max_files {
-                break;
-            }
-        }
-    }
-    found.sort();
-
-    if found.is_empty() {
-        return ToolOutput::ok(format!(
-            "No files match `{pattern}` under {}.",
-            root.display()
-        ));
-    }
-    let capped = found.len() >= max_files;
-    let mut out = found.join("\n");
-    if capped {
-        out.push_str(&format!(
-            "\n[limit: {max_files} files reached; narrow the pattern or set max_results higher]"
-        ));
-    }
-    if let Some(cut) = crate::util::truncate_middle(&out, max_output_chars) {
-        out = cut;
-    }
-    ToolOutput::ok(out)
+        .collect::<Vec<_>>();
+    Ok(finish(&lines, limit, "matches", max_chars))
 }
 
 #[cfg(test)]
@@ -302,6 +265,19 @@ mod tests {
 
     fn args(value: serde_json::Value) -> Value {
         value
+    }
+
+    #[test]
+    fn regex_errors_precede_path_errors_and_globs_cap_after_filtering() {
+        let dir = dir_with(&[("a.txt", ""), ("b.rs", ""), ("c.rs", "")]);
+        let invalid = serde_json::json!({"pattern": "[", "path": "absent"});
+        let grep = grep_files(&invalid, dir.path(), 1000);
+        assert!(grep.is_error && grep.output.contains("invalid regex"));
+        let glob = glob_files(&invalid, dir.path(), 1000);
+        assert!(glob.is_error && glob.output.contains("not a directory"));
+        let query = serde_json::json!({"pattern":"*.rs", "max_results":0});
+        let found = glob_files(&query, dir.path(), 1000);
+        assert!(found.output.starts_with("b.rs\n[limit: 1 files reached"));
     }
 
     #[test]

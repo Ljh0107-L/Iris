@@ -1,9 +1,10 @@
 //! Reading, writing and editing files. A change the user made after the model
 //! read a file is never silently overwritten.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -19,16 +20,14 @@ const MAX_LINE_CHARS: usize = 2000;
 const MAX_FILE_BYTES: u64 = 20 * 1024 * 1024;
 /// Raw image file size accepted from disk before downscaling.
 const MAX_RAW_IMAGE_BYTES: u64 = 30 * 1024 * 1024;
-/// Images already under both `MAX_IMAGE_SIDE` and this byte limit pass through untouched.
-const PASSTHROUGH_IMAGE_BYTES: usize = 1024 * 1024;
-/// PNGs above this threshold without alpha are compressed as JPEG q85 after resizing.
-const PNG_KEEP_BYTES: usize = 512 * 1024;
-/// Target encoded size per image sent to models / stored in history.
-const MAX_ENCODED_IMAGE_BYTES: usize = 3_500_000;
-/// Hard ceiling per encoded image after fallback compression.
-const MAX_HARD_IMAGE_BYTES: usize = 5 * 1024 * 1024;
+/// Normalize once, before the tool result is recorded. 768 KiB is exactly 1 MiB
+/// in base64, so twelve images fit the history budget without later transcoding.
+const MAX_ENCODED_IMAGE_BYTES: usize = 768 * 1024;
+/// Bound vision cost even for highly compressible images. Wide screenshots
+/// can still use the full 1568px long edge for readable text.
+const MAX_IMAGE_PIXELS: u32 = 1_500_000;
 /// Combined binary cap per `view_image` call (8 MiB binary ≈ 10.7 MiB base64 < 12 MiB wire budget).
-const MAX_TOTAL_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
+pub(crate) const MAX_TOTAL_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 /// Decoded image memory cap to guard against decompression bombs.
 const MAX_DECODED_IMAGE_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_DECODED_IMAGE_DIM: u32 = 20_000;
@@ -45,18 +44,11 @@ pub struct Seen {
 
 impl Seen {
     fn get(&self, path: &Path) -> Option<u64> {
-        self.complete
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(path)
-            .copied()
+        util::lock(&self.complete).get(path).copied()
     }
 
     fn set(&self, path: &Path, content: &str) {
-        self.complete
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(path.to_path_buf(), hash(content));
+        util::lock(&self.complete).insert(path.to_path_buf(), hash(content));
     }
 }
 
@@ -92,15 +84,15 @@ fn load(path: &Path) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|_| format!("{} is not valid UTF-8", path.display()))
 }
 
-fn image_media_type(header: &[u8]) -> Option<(&'static str, image::ImageFormat)> {
-    if header.len() >= 8 && &header[..8] == b"\x89PNG\r\n\x1a\n" {
-        Some(("image/png", image::ImageFormat::Png))
-    } else if header.len() >= 3 && header[0] == 0xFF && header[1] == 0xD8 && header[2] == 0xFF {
-        Some(("image/jpeg", image::ImageFormat::Jpeg))
-    } else if header.len() >= 6 && (&header[..6] == b"GIF87a" || &header[..6] == b"GIF89a") {
-        Some(("image/gif", image::ImageFormat::Gif))
-    } else if header.len() >= 12 && &header[..4] == b"RIFF" && &header[8..12] == b"WEBP" {
-        Some(("image/webp", image::ImageFormat::WebP))
+fn image_format(header: &[u8]) -> Option<image::ImageFormat> {
+    if header.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some(image::ImageFormat::Png)
+    } else if header.starts_with(b"\xff\xd8\xff") {
+        Some(image::ImageFormat::Jpeg)
+    } else if header.starts_with(b"GIF87a") || header.starts_with(b"GIF89a") {
+        Some(image::ImageFormat::Gif)
+    } else if header.starts_with(b"RIFF") && header.get(8..12) == Some(b"WEBP") {
+        Some(image::ImageFormat::WebP)
     } else {
         None
     }
@@ -117,14 +109,14 @@ fn format_bytes(size: usize) -> String {
 }
 
 /// Checks regular-file metadata BEFORE opening so FIFOs/named pipes/devices never block.
-fn peek_image_media_type(path: &Path) -> Option<&'static str> {
+fn peek_image_format(path: &Path) -> Option<image::ImageFormat> {
     if !std::fs::metadata(path).ok()?.is_file() {
         return None;
     }
     let mut file = std::fs::File::open(path).ok()?;
     let mut header = [0u8; 16];
     let n = file.read(&mut header).ok()?;
-    image_media_type(&header[..n]).map(|(media, _)| media)
+    image_format(&header[..n])
 }
 
 fn encode_png(img: &image::DynamicImage) -> Result<Vec<u8>, String> {
@@ -144,21 +136,18 @@ fn composite_on_white(img: &image::DynamicImage) -> image::RgbImage {
     let (w, h) = rgba.dimensions();
     let mut rgb = image::RgbImage::new(w, h);
     for (dst, src) in rgb.pixels_mut().zip(rgba.pixels()) {
-        let a = u16::from(src[3]);
-        let inv = 255 - a;
-        dst[0] = ((u16::from(src[0]) * a + 255 * inv + 127) / 255) as u8;
-        dst[1] = ((u16::from(src[1]) * a + 255 * inv + 127) / 255) as u8;
-        dst[2] = ((u16::from(src[2]) * a + 255 * inv + 127) / 255) as u8;
+        let [r, g, b, alpha] = src.0;
+        let a = u16::from(alpha);
+        dst.0 = [r, g, b].map(|c| ((u16::from(c) * a + 255 * (255 - a) + 127) / 255) as u8);
     }
     rgb
 }
 
-fn encode_jpeg(img: &image::DynamicImage, quality: u8) -> Result<Vec<u8>, String> {
-    let rgb = composite_on_white(img);
+fn encode_jpeg(rgb: &image::RgbImage, quality: u8) -> Result<Vec<u8>, String> {
     let mut buf = Vec::new();
     let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, quality);
     encoder
-        .encode_image(&rgb)
+        .encode_image(rgb)
         .map_err(|e| format!("failed to encode JPEG: {e}"))?;
     Ok(buf)
 }
@@ -169,21 +158,26 @@ fn encode_resized(
 ) -> Result<(&'static str, Vec<u8>), String> {
     if !prefer_jpeg {
         let png = encode_png(img)?;
-        let png_limit = if img.color().has_alpha() {
-            MAX_ENCODED_IMAGE_BYTES
-        } else {
-            PNG_KEEP_BYTES
-        };
-        if png.len() <= png_limit {
+        if png.len() <= MAX_ENCODED_IMAGE_BYTES {
             return Ok(("image/png", png));
         }
     }
-    let jpg = encode_jpeg(img, 85)?;
+    let rgb = composite_on_white(img);
+    let jpg = encode_jpeg(&rgb, 85)?;
     if jpg.len() <= MAX_ENCODED_IMAGE_BYTES {
         return Ok(("image/jpeg", jpg));
     }
-    let smaller = encode_jpeg(img, 70)?;
-    Ok(("image/jpeg", smaller))
+    Ok(("image/jpeg", encode_jpeg(&rgb, 70)?))
+}
+
+fn check_image_size(size: u64, label: impl std::fmt::Display) -> Result<(), String> {
+    if size > MAX_RAW_IMAGE_BYTES {
+        return Err(format!(
+            "{label} is too large ({}; raw image limit is 30 MB): resize or crop it first",
+            format_bytes(size as usize)
+        ));
+    }
+    Ok(())
 }
 
 /// Strictly decodes, validates (with decompression-bomb limits), applies EXIF orientation,
@@ -193,13 +187,8 @@ pub fn decode_and_normalize_image(
     display_label: &str,
     max_side: u32,
 ) -> Result<(String, Image, usize), String> {
-    if raw_bytes.len() as u64 > MAX_RAW_IMAGE_BYTES {
-        return Err(format!(
-            "{display_label} is too large ({}; raw image limit is 30 MB): resize or crop it first",
-            format_bytes(raw_bytes.len())
-        ));
-    }
-    let (orig_media, format) = image_media_type(raw_bytes).ok_or_else(|| {
+    check_image_size(raw_bytes.len() as u64, display_label)?;
+    let format = image_format(raw_bytes).ok_or_else(|| {
         format!("{display_label} is not a supported image (PNG, JPEG, GIF, WebP)")
     })?;
 
@@ -221,48 +210,56 @@ pub fn decode_and_normalize_image(
     decoded.apply_orientation(orientation);
 
     let (ow, oh) = (decoded.width(), decoded.height());
-    let is_gif = orig_media == "image/gif";
+    let is_gif = format == image::ImageFormat::Gif;
+    let scale = (f64::from(MAX_IMAGE_PIXELS) / (f64::from(ow) * f64::from(oh)))
+        .sqrt()
+        .min(f64::from(max_side) / f64::from(ow.max(oh)));
+    let oversized = scale < 1.0;
     // Gemini does not accept `image/gif` and OpenAI rejects animated GIFs, so GIFs always
     // normalize to a clean still PNG frame; upright compact PNG/JPEG/WebP pass through losslessly.
     let needs_reencode = is_gif
         || orientation != image::metadata::Orientation::NoTransforms
-        || ow > max_side
-        || oh > max_side
-        || raw_bytes.len() > PASSTHROUGH_IMAGE_BYTES;
+        || oversized
+        || raw_bytes.len() > MAX_ENCODED_IMAGE_BYTES;
 
-    let (media_type, bytes, (fw, fh), resized_from) = if !needs_reencode {
-        (orig_media, raw_bytes.to_vec(), (ow, oh), None)
-    } else {
-        let mut current = if ow > max_side || oh > max_side {
-            decoded.resize(max_side, max_side, image::imageops::FilterType::CatmullRom)
-        } else {
-            decoded
-        };
-        let prefer_jpeg = orig_media == "image/jpeg" && !current.color().has_alpha();
-        let (mut media, mut encoded) = encode_resized(&current, prefer_jpeg)?;
-        if encoded.len() > MAX_HARD_IMAGE_BYTES {
-            let half = (max_side / 2).max(512);
-            current = current.resize(half, half, image::imageops::FilterType::CatmullRom);
-            (media, encoded) = encode_resized(&current, true)?;
+    let (media_type, bytes) = if needs_reencode {
+        if oversized {
+            let scaled = |dim| ((f64::from(dim) * scale) as u32).max(1);
+            decoded = decoded.resize_exact(
+                scaled(ow),
+                scaled(oh),
+                image::imageops::FilterType::CatmullRom,
+            );
         }
-        if encoded.len() > MAX_HARD_IMAGE_BYTES {
+        let prefer_jpeg = format == image::ImageFormat::Jpeg && !decoded.color().has_alpha();
+        let (mut media, mut encoded) = encode_resized(&decoded, prefer_jpeg)?;
+        // Only noisy images that still exceed the budget at JPEG q70 lose more pixels.
+        while encoded.len() > MAX_ENCODED_IMAGE_BYTES && decoded.width().max(decoded.height()) > 512
+        {
+            let side = (decoded.width().max(decoded.height()) * 3 / 4).max(512);
+            decoded = decoded.resize(side, side, image::imageops::FilterType::CatmullRom);
+            (media, encoded) = encode_resized(&decoded, true)?;
+        }
+        if encoded.len() > MAX_ENCODED_IMAGE_BYTES {
             return Err(format!(
-                "{display_label} is still too large after resizing ({}; limit 5 MB)",
-                format_bytes(encoded.len())
+                "{display_label} is still too large after resizing ({}; limit {})",
+                format_bytes(encoded.len()),
+                format_bytes(MAX_ENCODED_IMAGE_BYTES)
             ));
         }
-        let dims = (current.width(), current.height());
-        let from = (dims.0 != ow || dims.1 != oh).then_some((ow, oh));
-        (media, encoded, dims, from)
+        (media, Cow::Owned(encoded))
+    } else {
+        (format.to_mime_type(), Cow::Borrowed(raw_bytes))
     };
 
+    let (fw, fh) = (decoded.width(), decoded.height());
     let size = bytes.len();
     let mut notes = vec![media_type.to_string(), format!("{fw}×{fh}")];
     if is_gif {
         notes.push("first frame from GIF".into());
     }
-    if let Some((orig_w, orig_h)) = resized_from {
-        notes.push(format!("resized from {orig_w}×{orig_h}"));
+    if (fw, fh) != (ow, oh) {
+        notes.push(format!("resized from {ow}×{oh}"));
     }
     notes.push(format_bytes(size));
     let summary = format!("Image: {display_label} ({})", notes.join(", "));
@@ -274,11 +271,7 @@ pub fn decode_and_normalize_image(
     Ok((summary, image, size))
 }
 
-fn load_image_file(
-    path: &Path,
-    display_label: &str,
-    max_side: u32,
-) -> Result<(String, Image, usize), String> {
+fn load_image_file(path: &Path, display_label: &str) -> Result<(String, Image, usize), String> {
     let metadata =
         std::fs::metadata(path).map_err(|error| format!("{}: {error}", path.display()))?;
     if metadata.is_dir() {
@@ -287,15 +280,9 @@ fn load_image_file(
     if !metadata.is_file() {
         return Err(format!("{} is not a regular file", path.display()));
     }
-    if metadata.len() > MAX_RAW_IMAGE_BYTES {
-        return Err(format!(
-            "{} is too large ({}; raw image limit is 30 MB): resize or crop it first",
-            path.display(),
-            format_bytes(metadata.len() as usize)
-        ));
-    }
+    check_image_size(metadata.len(), path.display())?;
     let raw_bytes = std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
-    decode_and_normalize_image(&raw_bytes, display_label, max_side)
+    decode_and_normalize_image(&raw_bytes, display_label, MAX_IMAGE_SIDE)
 }
 
 /// Reads a text file, or visually returns a PNG/JPEG/GIF/WebP image when the
@@ -309,14 +296,17 @@ pub fn read_or_image(
     max_chars: usize,
     allow_images: bool,
 ) -> ToolOutput {
-    if peek_image_media_type(path).is_some() {
+    if peek_image_format(path).is_some() {
+        if offset.is_some() || limit.is_some() {
+            return ToolOutput::error("offset and limit apply to text, not images");
+        }
         if !allow_images {
             return ToolOutput::error(format!(
                 "{}: the current model does not support images",
                 path.display()
             ));
         }
-        return match load_image_file(path, display_label, MAX_IMAGE_SIDE) {
+        return match load_image_file(path, display_label) {
             Ok((summary, image, _)) => ToolOutput::with_images(summary, vec![image]),
             Err(error) => ToolOutput::error(error),
         };
@@ -334,19 +324,15 @@ pub fn view_images(
     if !allow_images {
         return ToolOutput::error("the current model does not support images");
     }
-    let mut unique: Vec<(String, PathBuf)> = Vec::new();
-    let mut seen_paths: HashSet<PathBuf> = HashSet::new();
+    let mut unique = Vec::new();
+    let mut seen_paths = HashSet::new();
     for raw_path in requested {
         if raw_path.trim().is_empty() {
             continue;
         }
-        let resolved = if Path::new(raw_path).is_absolute() {
-            PathBuf::from(raw_path)
-        } else {
-            cwd.join(raw_path)
-        };
+        let resolved = cwd.join(raw_path);
         if seen_paths.insert(resolved.clone()) {
-            unique.push((raw_path.clone(), resolved));
+            unique.push((raw_path, resolved));
         }
     }
     if unique.is_empty() {
@@ -360,20 +346,20 @@ pub fn view_images(
     }
     let mut lines = Vec::new();
     let mut images = Vec::new();
-    let mut total_bytes = 0u64;
+    let mut total_bytes = 0;
     for (raw_path, resolved) in unique {
         if stop.is_some_and(CancellationToken::is_cancelled) {
             return ToolOutput::error(crate::tools::NOT_RUN);
         }
-        match load_image_file(&resolved, &raw_path, MAX_IMAGE_SIDE) {
+        match load_image_file(&resolved, raw_path) {
             Ok((summary, image, size)) => {
-                if total_bytes + size as u64 > MAX_TOTAL_IMAGE_BYTES {
+                if total_bytes + size > MAX_TOTAL_IMAGE_BYTES {
                     lines.push(format!(
                         "Error ({raw_path}): combined image batch exceeds 8 MB limit"
                     ));
                     continue;
                 }
-                total_bytes += size as u64;
+                total_bytes += size;
                 lines.push(summary);
                 images.push(image);
             }
@@ -437,8 +423,28 @@ pub fn read(
     Ok(out)
 }
 
-pub fn write(seen: &Seen, path: &Path, content: &str) -> Result<String, String> {
+pub fn write(
+    seen: &Seen,
+    path: &Path,
+    content: &str,
+    mode: Option<&str>,
+) -> Result<String, String> {
     let existed = path.exists();
+    match (mode, existed) {
+        (Some("create"), true) => {
+            return Err(format!(
+                "{} already exists; create will not overwrite it",
+                path.display()
+            ));
+        }
+        (Some("replace"), false) => {
+            return Err(format!(
+                "{} does not exist; replace will not create it",
+                path.display()
+            ));
+        }
+        _ => {}
+    }
     if existed {
         let current = load(path)?;
         match seen.get(path) {
@@ -459,7 +465,13 @@ pub fn write(seen: &Seen, path: &Path, content: &str) -> Result<String, String> 
     } else if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
-    std::fs::write(path, content).map_err(|error| format!("{}: {error}", path.display()))?;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(!existed)
+        .truncate(existed)
+        .open(path)
+        .and_then(|mut file| file.write_all(content.as_bytes()))
+        .map_err(|error| format!("{}: {error}", path.display()))?;
     seen.set(path, content);
     let verb = if existed { "Overwrote" } else { "Created" };
     Ok(format!(
@@ -475,6 +487,7 @@ pub fn edit(
     old: &str,
     new: &str,
     replace_all: bool,
+    expected_matches: Option<u64>,
 ) -> Result<String, String> {
     if old.is_empty() {
         return Err("old_string is empty: use write_file to create a file".into());
@@ -484,6 +497,13 @@ pub fn edit(
     }
     let current = load(path)?;
     let count = current.matches(old).count();
+    if let Some(expected) = expected_matches
+        && count as u64 != expected
+    {
+        return Err(format!(
+            "expected {expected} matches, found {count}; no changes made"
+        ));
+    }
     if count == 0 {
         let squash = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
         let hint = if squash(&current).contains(&squash(old)) {
@@ -502,11 +522,7 @@ pub fn edit(
             path.display()
         ));
     }
-    let changed = if replace_all {
-        current.replace(old, new)
-    } else {
-        current.replacen(old, new, 1)
-    };
+    let changed = current.replace(old, new);
     std::fs::write(path, &changed).map_err(|error| format!("{}: {error}", path.display()))?;
     let mut message = format!(
         "Edited {} ({count} replacement{}).",

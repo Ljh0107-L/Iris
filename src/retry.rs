@@ -22,6 +22,19 @@ pub struct ProviderError {
 }
 
 impl ProviderError {
+    pub fn mentions_output_limit(&self) -> bool {
+        let lower = self.message.to_ascii_lowercase();
+        [
+            "max_tokens",
+            "max_completion_tokens",
+            "max_output_tokens",
+            "maxoutputtokens",
+            "decode",
+        ]
+        .iter()
+        .any(|key| lower.contains(key))
+    }
+
     pub fn transient(message: impl Into<String>) -> Self {
         ProviderError {
             kind: ErrorKind::Transient,
@@ -99,6 +112,12 @@ impl ProviderError {
 }
 
 fn is_overflow(lower: &str) -> bool {
+    if lower.contains("prefill")
+        && lower.contains("decode")
+        && (lower.contains("context") || lower.contains("exceed") || lower.contains('>'))
+    {
+        return true;
+    }
     [
         "prompt is too long",
         "context_length_exceeded",
@@ -107,6 +126,10 @@ fn is_overflow(lower: &str) -> bool {
         "exceeds the context window",
         "input token count",
         "context window exceeded",
+        "context length exceeded",
+        "context_window_exceeded",
+        "exceeds context limit",
+        "exceeds the maximum number of tokens",
     ]
     .iter()
     .any(|needle| lower.contains(needle))
@@ -171,6 +194,13 @@ mod tests {
         assert_eq!(kind(400, "bad field"), ErrorKind::Fatal);
         assert_eq!(kind(401, "no"), ErrorKind::Fatal);
         assert_eq!(kind(400, "prompt is too long: 9 > 8"), ErrorKind::Overflow);
+        assert_eq!(kind(400, "prefill + decode > context"), ErrorKind::Overflow);
+        let error = ProviderError::from_stream(
+            "invalid_argument",
+            "Prefill tokens + Decode tokens exceed context length",
+        );
+        assert_eq!(error.kind, ErrorKind::Overflow);
+        assert!(error.mentions_output_limit());
         let told = ProviderError::from_status(500, "x", None, Some(false));
         assert_eq!(told.kind, ErrorKind::Fatal);
     }

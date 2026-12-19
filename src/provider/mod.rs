@@ -7,13 +7,14 @@ mod gemini;
 mod responses;
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use crate::config::Provider;
 use crate::message::{Block, BlockBody, Entry, Image, Protocol, StopReason, ToolCall};
 use crate::retry::ProviderError;
 
 pub use gemini::DUMMY_SIGNATURE;
+pub(crate) use responses::ResponseCache;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolSpec {
@@ -63,9 +64,34 @@ pub struct Usage {
     pub input: u64,
     /// Of `input`, how many were read from the service's cache.
     pub cached: u64,
+    /// A missing read counter is not a reported zero.
+    pub cache_read_reported: bool,
+    pub cache_write: Option<u64>,
+    pub cache_miss: Option<CacheMiss>,
     pub output: u64,
     /// Of `output`, how many were reasoning, where the service says so.
     pub reasoning: u64,
+}
+
+/// Only these categories can reach the usage logs, never diagnostic text or IDs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CacheMiss {
+    ModelChanged,
+    PromptCacheKeyChanged,
+    ServiceTierChanged,
+    ToolsChanged,
+    TextFormatChanged,
+    ReasoningEffortChanged,
+    VerbosityChanged,
+    ContextCompacted,
+    InputChanged,
+    PrefixMismatch,
+    PromptTooShort,
+    CacheExpired,
+    CacheEvicted,
+    #[serde(other)]
+    Other,
 }
 
 /// What to keep of a reply.
@@ -85,6 +111,10 @@ pub trait Parser: Send {
     fn is_complete(&self) -> bool;
     fn stop(&self) -> StopReason;
     fn usage(&self) -> Option<Usage>;
+    /// Only for an in-memory comparison with the next request.
+    fn response_id(&self) -> Option<&str> {
+        None
+    }
     fn slots(&self) -> &Slots;
 }
 
@@ -100,6 +130,14 @@ pub struct Slot {
 pub struct Slots(pub Vec<Slot>);
 
 impl Slots {
+    fn normal_stop(&self) -> StopReason {
+        if self.0.iter().any(|s| s.block.as_tool_call().is_some()) {
+            StopReason::ToolUse
+        } else {
+            StopReason::EndTurn
+        }
+    }
+
     pub fn push(&mut self, block: Block, done: bool) -> usize {
         self.0.push(Slot { block, done });
         self.0.len() - 1
@@ -166,15 +204,19 @@ pub(crate) fn url_of(provider: &Provider, path: &str) -> String {
 /// `base` with the version segment added when it has none.
 pub(crate) fn endpoint(base: &str, version: &str, path: &str) -> String {
     let base = base.trim_end_matches('/');
-    let last = base.rsplit('/').next().unwrap_or_default();
-    let versioned = last
-        .strip_prefix('v')
-        .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()));
-    if versioned {
+    if without_version(base).is_some() {
         format!("{base}/{path}")
     } else {
         format!("{base}/{version}/{path}")
     }
+}
+
+pub(crate) fn without_version(base: &str) -> Option<&str> {
+    let (prefix, version) = base.rsplit_once('/')?;
+    version
+        .strip_prefix('v')?
+        .starts_with(|c: char| c.is_ascii_digit())
+        .then_some(prefix)
 }
 
 fn merge_extra(body: &mut Value, extra: &Map<String, Value>) {
@@ -199,6 +241,38 @@ fn data_url(image: &Image) -> String {
     format!("data:{};base64,{}", image.media_type, image.data)
 }
 
+fn bearer(key: Option<&str>) -> Vec<(String, String)> {
+    key.into_iter()
+        .map(|k| ("authorization".into(), format!("Bearer {k}")))
+        .collect()
+}
+
+/// Anthropic and Responses carry images inside the tool result itself.
+fn tool_output(
+    output: &str,
+    images: &[Image],
+    text_type: &str,
+    image_part: fn(&Image) -> Value,
+) -> Value {
+    if images.is_empty() {
+        return Value::String(output.into());
+    }
+    let text = |s: &str| json!({"type":text_type, "text":s});
+    let mut parts = Vec::with_capacity(images.len() * 2 + 1);
+    if !output.is_empty() {
+        parts.push(text(output));
+    }
+    for image in images {
+        if images.len() > 1
+            && let Some(label) = &image.label
+        {
+            parts.push(text(&format!("[Image: {label}]")));
+        }
+        parts.push(image_part(image));
+    }
+    Value::Array(parts)
+}
+
 /// Tool call ids from another protocol, limited to characters all accept.
 fn portable_id(id: &str) -> String {
     id.chars()
@@ -212,29 +286,35 @@ fn portable_id(id: &str) -> String {
         .collect()
 }
 
-/// Maximum number of historical tool-result images sent on the wire in one request.
+/// Normal budget when adding tool images to history.
 const MAX_WIRE_TOOL_IMAGES: usize = 12;
-/// Maximum total base64 bytes of historical tool-result images sent on the wire (~9 MB raw).
 const MAX_WIRE_TOOL_IMAGE_BYTES: usize = 12 * 1024 * 1024;
-/// Generous ceiling for fresh (never-yet-observed) tool results right after the last assistant turn.
+/// One batch of parallel calls may need more room. Bound even tiny images
+/// (vision tokens) and old, less compressed results (base64 bytes).
+const MAX_WIRE_FRESH_IMAGES: usize = 16;
 const MAX_WIRE_FRESH_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 /// How many images are left out at a time. One at a time would change what was
 /// already sent, and so lose the cache, with every new image.
 const WIRE_IMAGE_STEP: usize = 6;
 
-/// How many of the oldest tool images a request leaves out. `sizes` are those it
-/// could carry, oldest first, of which the model has replied to the first
-/// `seen`. A longer history never leaves out fewer.
-fn left_out(sizes: &[usize], seen: usize) -> usize {
-    let bytes = |from: usize| sizes[from..].iter().sum::<usize>();
-    let mut out = 0;
+/// Replay a request boundary. `out..seen` is the previous request's window;
+/// `seen..` is the new batch. A text-only follow-up must not evict images just
+/// because the model has now seen a batch larger than the normal budget.
+fn left_out(sizes: &[usize], seen: usize, mut out: usize) -> usize {
+    if seen == sizes.len() {
+        return out;
+    }
+    let mut bytes = sizes[out..].iter().sum::<usize>();
     while out < seen
-        && (sizes.len() - out > MAX_WIRE_TOOL_IMAGES || bytes(out) > MAX_WIRE_TOOL_IMAGE_BYTES)
+        && (sizes.len() - out > MAX_WIRE_TOOL_IMAGES || bytes > MAX_WIRE_TOOL_IMAGE_BYTES)
     {
-        out = (out + WIRE_IMAGE_STEP).min(seen);
+        let next = (out + WIRE_IMAGE_STEP).min(seen);
+        bytes -= sizes[out..next].iter().sum::<usize>();
+        out = next;
     }
     // Images the model has not seen go only if the request would be too big.
-    while out + 1 < sizes.len() && bytes(out) > MAX_WIRE_FRESH_IMAGE_BYTES {
+    while sizes.len() - out > MAX_WIRE_FRESH_IMAGES || bytes > MAX_WIRE_FRESH_IMAGE_BYTES {
+        bytes -= sizes[out];
         out += 1;
     }
     out
@@ -291,6 +371,7 @@ fn prepare_wire_history<'a>(
 
     let mut sizes = Vec::new();
     let mut seen = 0;
+    let mut out = 0;
     // For each reply: where it is, the images before it, and how many of those
     // its request left out.
     let mut replies = Vec::new();
@@ -300,32 +381,45 @@ fn prepare_wire_history<'a>(
                 sizes.extend(images.iter().map(|image| image.data.len()));
             }
             Entry::Assistant(_) => {
-                replies.push((index, sizes.len(), left_out(&sizes, seen)));
+                out = left_out(&sizes, seen, out);
+                replies.push((index, sizes.len(), out));
                 seen = sizes.len();
             }
             Entry::User { .. } => {}
         }
     }
-    let out = left_out(&sizes, seen);
+    let out = left_out(&sizes, seen, out);
     if out == 0 {
         return std::borrow::Cow::Borrowed(history);
     }
 
-    let mut trimmed = history.to_vec();
-    let mut before = 0;
-    for entry in &mut trimmed {
-        let Entry::ToolResult { output, images, .. } = entry else {
+    // Don't clone the base64 of every omitted image just to drain it again.
+    let mut trimmed = Vec::with_capacity(history.len());
+    let mut remaining = out;
+    for entry in history {
+        let Entry::ToolResult {
+            call_id,
+            name,
+            output,
+            is_error,
+            batch,
+            images,
+        } = entry
+        else {
+            trimmed.push(entry.clone());
             continue;
         };
-        let here = out.saturating_sub(before).min(images.len());
-        before += images.len();
+        let here = remaining.min(images.len());
         if here == 0 {
+            trimmed.push(entry.clone());
             continue;
         }
-        let dropped_labels: Vec<String> = images
-            .drain(..here)
-            .filter_map(|image| image.label)
+        remaining -= here;
+        let dropped_labels: Vec<_> = images[..here]
+            .iter()
+            .filter_map(|image| image.label.as_deref())
             .collect();
+        let mut output = output.clone();
         if !output.is_empty() {
             output.push('\n');
         }
@@ -338,6 +432,14 @@ fn prepare_wire_history<'a>(
         output.push_str(&format!(
             "[{detail} omitted from request context; call view_image to inspect again]"
         ));
+        trimmed.push(Entry::ToolResult {
+            call_id: call_id.clone(),
+            name: name.clone(),
+            output,
+            is_error: *is_error,
+            batch: *batch,
+            images: images[here..].to_vec(),
+        });
     }
     for (index, images_before, left_then) in replies {
         if out.min(images_before) != left_then
@@ -349,26 +451,54 @@ fn prepare_wire_history<'a>(
     std::borrow::Cow::Owned(trimmed)
 }
 
+pub(crate) const SESSION_UUID: &str = "{session_uuid}";
+
 pub fn build_request(
     provider: &Provider,
     api_key: Option<&str>,
     context: &RequestContext<'_>,
 ) -> HttpRequest {
+    build_request_with_cache(provider, api_key, context, &ResponseCache::default())
+}
+
+pub(crate) fn build_request_with_cache(
+    provider: &Provider,
+    api_key: Option<&str>,
+    context: &RequestContext<'_>,
+    cache: &ResponseCache,
+) -> HttpRequest {
     let wire_history = prepare_wire_history(context.history, provider.supports_images());
     let wire_context = RequestContext {
-        system: context.system,
-        tools: context.tools,
         history: &wire_history,
-        session_id: context.session_id,
-        max_output_tokens: context.max_output_tokens,
+        ..*context
     };
     let mut request = match provider.protocol {
         Protocol::Anthropic => anthropic::request(provider, api_key, &wire_context),
-        Protocol::OpenaiResponses => responses::request(provider, api_key, &wire_context),
+        Protocol::OpenaiResponses => responses::request(provider, api_key, &wire_context, cache),
         Protocol::OpenaiChat => chat::request(provider, api_key, &wire_context),
         Protocol::Gemini => gemini::request(provider, api_key, &wire_context),
     };
-    merge_extra(&mut request.body, &provider.extra_body);
+    if provider.protocol != Protocol::OpenaiResponses {
+        merge_extra(&mut request.body, &provider.extra_body);
+    }
+    // A compatible endpoint may require an alternate field (notably Chat's
+    // max_tokens). A configured override can lower, but not undo, the budget.
+    if !provider.extra_body.is_empty() {
+        for path in [
+            "/max_tokens",
+            "/max_completion_tokens",
+            "/max_output_tokens",
+            "/generationConfig/maxOutputTokens",
+        ] {
+            if let Some(limit) = request.body.pointer_mut(path)
+                && limit
+                    .as_u64()
+                    .is_some_and(|n| n > context.max_output_tokens)
+            {
+                *limit = json!(context.max_output_tokens);
+            }
+        }
+    }
     request
         .headers
         .push(("content-type".into(), "application/json".into()));
@@ -376,7 +506,17 @@ pub fn build_request(
         request
             .headers
             .retain(|(existing, _)| !existing.eq_ignore_ascii_case(name));
-        request.headers.push((name.clone(), value.clone()));
+        // A persisted Iris session keeps the same UUID across turns, retries and restarts.
+        let value = if value == SESSION_UUID {
+            uuid::Uuid::new_v5(
+                &uuid::Uuid::NAMESPACE_URL,
+                format!("iris:session:{}", context.session_id).as_bytes(),
+            )
+            .to_string()
+        } else {
+            value.clone()
+        };
+        request.headers.push((name.clone(), value));
     }
     request
 }
@@ -406,9 +546,19 @@ fn number(value: &Value, key: &str) -> u64 {
 
 /// Appends to a string field of a JSON object.
 fn append_field(object: &mut Value, key: &str, more: &str) {
-    let mut text = string(object, key).to_string();
-    text.push_str(more);
-    object[key] = Value::String(text);
+    match object.get_mut(key) {
+        Some(Value::String(text)) => text.push_str(more),
+        _ => object[key] = Value::String(more.into()),
+    }
+}
+
+fn append_args(call: &mut ToolCall, index: usize, more: &str, out: &mut Vec<Update>) {
+    call.arguments.push_str(more);
+    out.push(Update::ToolArgs {
+        index,
+        name: call.name.clone(),
+        delta: more.into(),
+    });
 }
 
 #[cfg(test)]

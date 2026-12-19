@@ -9,7 +9,6 @@ use tokio_util::sync::CancellationToken;
 
 use crate::ask::Gate;
 use crate::config::Provider;
-use crate::goal::{self, Goal};
 use crate::message::Outgoing;
 
 /// Maximum automatic background wake-ups permitted within `WAKE_WINDOW`
@@ -20,8 +19,8 @@ pub const MAX_WAKES: u32 = 20;
 /// tight runaway loop inside one minute trips the breaker.
 pub const WAKE_WINDOW: Duration = Duration::from_secs(60);
 
-/// News of a background task, for the model.
-#[derive(Debug, Clone, Default)]
+/// News of a background task, or a message from another session, for the model.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct TaskNotice {
     /// The task's id. A newer notice about it replaces an undelivered one.
     pub task: String,
@@ -35,25 +34,53 @@ pub struct TaskNotice {
 struct State {
     /// A model change waiting for the next request.
     target: Option<(Provider, Option<String>)>,
-    /// Why no request may be made of the model, until another is chosen.
-    refused: Option<String>,
     steers: VecDeque<Outgoing>,
     followups: VecDeque<Outgoing>,
     notices: Vec<TaskNotice>,
-    /// The user stopped a turn: nothing starts on its own until they send
-    /// something.
+    /// Esc holds news until the user speaks. A scheduled turn can still run.
     held: bool,
+    /// The hold is another session's doing, not the user's: a message lifts it.
+    held_by_session: bool,
     /// Timestamps of turns started on their own within `WAKE_WINDOW`.
     wake_times: VecDeque<Instant>,
+    /// The last allowed wake must still be able to collect its own news.
+    wake_reserved: bool,
     /// True once too many automatic wakes happened inside `WAKE_WINDOW`.
     wakes_tripped: bool,
     /// True once the UI/user has already been told about the current trip.
     exhausted_reported: bool,
-    goal: Option<Goal>,
     /// Present while a turn is running.
     turn: Option<CancellationToken>,
 }
 
+impl State {
+    fn requeue_steers(&mut self) {
+        while let Some(message) = self.steers.pop_back() {
+            self.followups.push_front(message);
+        }
+    }
+
+    fn has_waking_news(&self) -> bool {
+        !self.held && self.notices.iter().any(|notice| notice.wake)
+    }
+
+    fn can_start_wake(&self) -> bool {
+        !self.wake_reserved
+            && self.turn.is_none()
+            && self.followups.is_empty()
+            && self.has_waking_news()
+    }
+
+    fn at_wake_limit(&self) -> bool {
+        self.wakes_tripped || (!self.wake_reserved && self.wake_times.len() >= MAX_WAKES as usize)
+    }
+
+    fn news_paused(&self) -> bool {
+        self.held || self.at_wake_limit()
+    }
+}
+
+#[derive(Default)]
 struct Shared {
     state: Mutex<State>,
     /// Bumped whenever the undelivered messages change.
@@ -63,23 +90,10 @@ struct Shared {
 }
 
 /// A handle an interface keeps while the agent runs.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Control {
     shared: Arc<Shared>,
     gate: Gate,
-}
-
-impl Default for Control {
-    fn default() -> Self {
-        Control {
-            gate: Gate::default(),
-            shared: Arc::new(Shared {
-                state: Mutex::new(State::default()),
-                waiting: watch::Sender::new(0),
-                changed: watch::Sender::new(0),
-            }),
-        }
-    }
 }
 
 impl Control {
@@ -88,15 +102,6 @@ impl Control {
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    /// A control with signals of its own that answers to the same permission
-    /// settings and asks the same user. For a subagent.
-    pub fn child(&self) -> Control {
-        Control {
-            gate: self.gate.clone(),
-            ..Control::default()
-        }
     }
 
     /// Questions for the user.
@@ -117,7 +122,7 @@ impl Control {
             state
                 .followups
                 .iter()
-                .filter(|message| !message.goal)
+                .filter(|message| message.is_user())
                 .map(Outgoing::shown)
                 .collect(),
         )
@@ -133,124 +138,6 @@ impl Control {
         self.state().target.take()
     }
 
-    /// Stops further requests to the model in use, saying why; `None` lifts it.
-    pub fn refuse(&self, why: Option<String>) {
-        self.state().refused = why;
-    }
-
-    pub(crate) fn refused(&self) -> Option<String> {
-        self.state().refused.clone()
-    }
-
-    pub fn goal(&self) -> Option<Goal> {
-        self.state().goal.clone()
-    }
-
-    /// Puts back a goal saved earlier, as it was.
-    pub fn restore_goal(&self, goal: Option<Goal>) {
-        let mut state = self.state();
-        state.goal = goal;
-        self.publish(&state);
-    }
-
-    /// Replaces any goal with a new one and sends its first message.
-    pub fn set_goal(&self, text: &str) {
-        let mut state = self.state();
-        state.goal = Some(Goal::new(text));
-        state.followups.retain(|message| !message.goal);
-        state
-            .followups
-            .push_back(Outgoing::goal(goal::start_message(text)));
-        self.publish(&state);
-    }
-
-    /// Picks up a goal that is paused or blocked.
-    pub fn resume_goal(&self) -> bool {
-        let mut state = self.state();
-        let Some(goal) = state.goal.as_mut() else {
-            return false;
-        };
-        if goal.status == goal::Status::Active || goal.status == goal::Status::Complete {
-            return false;
-        }
-        goal.status = goal::Status::Active;
-        goal.note.clear();
-        goal.rounds = 0;
-        let message = goal::resume_message(&goal.text);
-        state.followups.push_back(Outgoing::goal(message));
-        self.publish(&state);
-        true
-    }
-
-    /// Keeps the goal but stops working toward it on its own.
-    pub fn pause_goal(&self, why: &str) {
-        let mut state = self.state();
-        if let Some(goal) = state.goal.as_mut()
-            && goal.status == goal::Status::Active
-        {
-            goal.status = goal::Status::Paused;
-            goal.note = why.to_string();
-            state.followups.retain(|message| !message.goal);
-            self.publish(&state);
-        }
-    }
-
-    pub fn clear_goal(&self) {
-        let mut state = self.state();
-        state.goal = None;
-        state.followups.retain(|message| !message.goal);
-        self.publish(&state);
-    }
-
-    /// What `update_goal` does.
-    pub(crate) fn report_goal(&self, status: &str, summary: &str) -> Result<String, String> {
-        let status = match status {
-            "complete" => goal::Status::Complete,
-            "blocked" => goal::Status::Blocked,
-            _ => return Err("`status` is complete or blocked".into()),
-        };
-        let mut state = self.state();
-        match state.goal.as_mut() {
-            Some(goal) if goal.status == goal::Status::Active => {
-                goal.status = status;
-                goal.note = summary.to_string();
-                state.followups.retain(|message| !message.goal);
-                self.publish(&state);
-                Ok("Recorded. Tell the user the outcome.".into())
-            }
-            _ => Err("there is no goal being worked on".into()),
-        }
-    }
-
-    /// After a round that ran to its end: whether to start another. While
-    /// the model is `waiting` for background work, its news starts the next
-    /// one instead.
-    pub(crate) fn continue_goal(&self, continuation: bool, calls: usize, waiting: bool) {
-        let mut state = self.state();
-        // The user's own messages come first.
-        if !state.followups.is_empty() || waiting || state.notices.iter().any(|n| n.wake) {
-            return;
-        }
-        let Some(goal) = state.goal.as_mut() else {
-            return;
-        };
-        if goal.status != goal::Status::Active {
-            return;
-        }
-        if continuation && calls == 0 {
-            goal.status = goal::Status::Paused;
-            goal.note = "No progress: the last round only replied.".into();
-        } else if goal.rounds >= goal::MAX_ROUNDS {
-            goal.status = goal::Status::Paused;
-            goal.note = format!("Reached {} rounds in a row.", goal::MAX_ROUNDS);
-        } else {
-            goal.rounds += 1;
-            let message = goal::continue_message(&goal.text);
-            state.followups.push_back(Outgoing::goal(message));
-        }
-        self.publish(&state);
-    }
-
     pub fn watch_pending(&self) -> watch::Receiver<u64> {
         self.shared.changed.subscribe()
     }
@@ -258,19 +145,8 @@ impl Control {
     /// Leaves news for the model.
     pub fn notify(&self, notice: TaskNotice) {
         let mut state = self.state();
-        if notice.task.starts_with("session:")
-            && let Some(existing) = state.notices.iter_mut().find(|old| old.task == notice.task)
-            && existing.wake
-        {
-            // Keep an unread waking report instead of overwriting it with a
-            // follow-up notice from the same child session.
-            existing.text.push_str("\n\n");
-            existing.text.push_str(&notice.text);
-            existing.wake |= notice.wake;
-        } else {
-            state.notices.retain(|old| old.task != notice.task);
-            state.notices.push(notice);
-        }
+        state.notices.retain(|old| old.task != notice.task);
+        state.notices.push(notice);
         self.publish(&state);
     }
 
@@ -292,7 +168,13 @@ impl Control {
     }
 
     pub(crate) fn take_notices(&self) -> Vec<TaskNotice> {
-        let mut state = self.state();
+        let mut state = self.wake_state(Instant::now());
+        // A queued schedule starts its own turn even after Esc or a trip. It
+        // must not take paused news along on any of that turn's requests.
+        if state.news_paused() {
+            return Vec::new();
+        }
+        state.wake_reserved = false;
         if state.notices.is_empty() {
             return Vec::new();
         }
@@ -301,30 +183,36 @@ impl Control {
         notices
     }
 
+    fn wake_state(&self, now: Instant) -> MutexGuard<'_, State> {
+        let mut state = self.state();
+        while state
+            .wake_times
+            .front()
+            .is_some_and(|oldest| now.saturating_duration_since(*oldest) >= WAKE_WINDOW)
+        {
+            state.wake_times.pop_front();
+        }
+        state
+    }
+
     /// Whether a turn should start by itself to deliver news.
     pub fn wake_due(&self) -> bool {
-        let now = Instant::now();
-        let mut state = self.state();
-        prune_wakes(&mut state, now);
-        due(&state)
+        let state = self.wake_state(Instant::now());
+        state.can_start_wake() && !state.at_wake_limit()
     }
 
     /// News is waiting only because too many turns started on their own in a
     /// short window.
     pub fn wakes_exhausted(&self) -> bool {
-        let now = Instant::now();
-        let mut state = self.state();
-        prune_wakes(&mut state, now);
-        exhausted(&state)
+        let state = self.wake_state(Instant::now());
+        state.at_wake_limit() && state.has_waking_news()
     }
 
     /// Returns true once per circuit-breaker trip when waking news is blocked,
     /// so callers can surface a notice immediately instead of stalling silently.
     pub fn take_exhausted_alert(&self) -> bool {
-        let now = Instant::now();
-        let mut state = self.state();
-        prune_wakes(&mut state, now);
-        if exhausted(&state) && !state.exhausted_reported {
+        let mut state = self.wake_state(Instant::now());
+        if state.at_wake_limit() && state.has_waking_news() && !state.exhausted_reported {
             state.wakes_tripped = true;
             state.exhausted_reported = true;
             true
@@ -344,20 +232,17 @@ impl Control {
     }
 
     fn begin_wake_at(&self, now: Instant) -> bool {
-        let mut state = self.state();
-        prune_wakes(&mut state, now);
-        let ready = due(&state);
-        if ready {
-            state.wake_times.push_back(now);
-        } else if !state.held
-            && state.turn.is_none()
-            && state.followups.is_empty()
-            && state.notices.iter().any(|n| n.wake)
-            && state.wake_times.len() >= MAX_WAKES as usize
-        {
-            state.wakes_tripped = true;
+        let mut state = self.wake_state(now);
+        if !state.can_start_wake() {
+            return false;
         }
-        ready
+        if state.at_wake_limit() {
+            state.wakes_tripped = true;
+            return false;
+        }
+        state.wake_times.push_back(now);
+        state.wake_reserved = true;
+        true
     }
 
     /// Enter: reaches the model as soon as possible. When nothing is running
@@ -365,8 +250,8 @@ impl Control {
     pub fn steer(&self, message: impl Into<Outgoing>) {
         let message = message.into();
         let mut state = self.state();
-        // A command of the user's own waits for the turn to end.
-        if state.turn.is_some() && !message.shell {
+        // Only a person can steer. Scheduled and delegated work gets its own turn.
+        if state.turn.is_some() && message.is_user() && !message.shell {
             state.steers.push_back(message);
         } else {
             state.followups.push_back(message);
@@ -384,24 +269,45 @@ impl Control {
     /// Esc: ends the running turn. Undelivered steering messages are sent as
     /// the next turn, ahead of queued ones.
     pub fn stop(&self) {
+        self.stop_turn(false);
+    }
+
+    fn stop_turn(&self, by_session: bool) {
         let mut state = self.state();
         let Some(turn) = state.turn.clone() else {
             return;
         };
-        while let Some(text) = state.steers.pop_back() {
-            state.followups.push_front(text);
-        }
-        // Nothing may start on its own again until the user says something,
-        // or the news of what was just set aside would restart the work.
+        state.requeue_steers();
+        // Stopping a scheduled turn from another session cannot downgrade Esc.
+        state.held_by_session = by_session && (!state.held || state.held_by_session);
         state.held = true;
         self.publish(&state);
         turn.cancel();
     }
 
+    /// Another session stops this one. Its news starts nothing either, but
+    /// a message from a session does: the one that stopped it can give it
+    /// other work.
+    pub fn stop_by_session(&self) {
+        self.stop_turn(true);
+    }
+
+    /// Leaves a message from another session, which starts a turn unless
+    /// the user stopped the last one.
+    pub fn message(&self, message: TaskNotice) {
+        {
+            let mut state = self.state();
+            if state.held_by_session {
+                state.held = false;
+                state.held_by_session = false;
+            }
+        }
+        self.notify(message);
+    }
+
     /// Leaving: drops every undelivered message, then ends the running turn,
     /// so nothing starts on the way out.
     pub fn quit(&self) {
-        self.pause_goal("Iris was closed.");
         let mut state = self.state();
         state.steers.clear();
         state.followups.clear();
@@ -413,13 +319,15 @@ impl Control {
         }
     }
 
-    /// Takes back the newest message the model has not received.
+    /// Takes back the user's newest message, never an automatic turn.
     pub fn take_back(&self) -> Option<Outgoing> {
         let mut state = self.state();
-        let text = match state.followups.iter().rposition(|message| !message.goal) {
-            Some(index) => state.followups.remove(index),
-            None => state.steers.pop_back(),
-        };
+        let text = state
+            .followups
+            .iter()
+            .rposition(Outgoing::is_user)
+            .and_then(|index| state.followups.remove(index))
+            .or_else(|| state.steers.pop_back());
         self.publish(&state);
         text
     }
@@ -459,7 +367,7 @@ impl Control {
         let next = state.followups.pop_front();
         if let Some(message) = &next {
             // A command of the user's own asks nothing of the model.
-            if !message.goal && !message.shell {
+            if message.is_user() && !message.shell {
                 heard_from_user(&mut state);
             }
             self.publish(&state);
@@ -475,9 +383,8 @@ impl Control {
 
     /// Ends the turn unless a steering message arrived in the meantime.
     pub(crate) fn try_end_turn(&self) -> bool {
-        let mut state = self.state();
-        let news = !state.held && state.notices.iter().any(|notice| notice.wake);
-        if !state.steers.is_empty() || news {
+        let mut state = self.wake_state(Instant::now());
+        if !state.steers.is_empty() || (state.has_waking_news() && !state.news_paused()) {
             return false;
         }
         state.turn = None;
@@ -486,42 +393,18 @@ impl Control {
 
     pub(crate) fn end_turn(&self) {
         let mut state = self.state();
-        while let Some(text) = state.steers.pop_back() {
-            state.followups.push_front(text);
-        }
+        state.wake_reserved = false;
+        state.requeue_steers();
         self.publish(&state);
         state.turn = None;
     }
 }
 
-fn prune_wakes(state: &mut State, now: Instant) {
-    while let Some(oldest) = state.wake_times.front() {
-        if now.saturating_duration_since(*oldest) >= WAKE_WINDOW {
-            state.wake_times.pop_front();
-        } else {
-            break;
-        }
-    }
-}
-
-fn due(state: &State) -> bool {
-    state.turn.is_none()
-        && state.followups.is_empty()
-        && !state.held
-        && !state.wakes_tripped
-        && state.wake_times.len() < MAX_WAKES as usize
-        && state.notices.iter().any(|notice| notice.wake)
-}
-
-fn exhausted(state: &State) -> bool {
-    !state.held
-        && (state.wakes_tripped || state.wake_times.len() >= MAX_WAKES as usize)
-        && state.notices.iter().any(|n| n.wake)
-}
-
 fn heard_from_user(state: &mut State) {
     state.held = false;
+    state.held_by_session = false;
     state.wake_times.clear();
+    state.wake_reserved = false;
     state.wakes_tripped = false;
     state.exhausted_reported = false;
 }
@@ -529,6 +412,7 @@ fn heard_from_user(state: &mut State) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::message::UserKind;
 
     fn news() -> TaskNotice {
         TaskNotice {
@@ -544,7 +428,8 @@ mod tests {
         for _ in 0..MAX_WAKES {
             control.notify(news());
             assert!(control.begin_wake());
-            control.take_notices();
+            assert!(!control.take_exhausted_alert());
+            assert_eq!(control.take_notices().len(), 1);
         }
         control.notify(news());
         assert!(!control.begin_wake());
@@ -556,6 +441,62 @@ mod tests {
         control.steer("go on");
         control.next_followup();
         assert!(control.begin_wake());
+    }
+
+    #[test]
+    fn automatic_turns_leave_esc_and_held_news_alone() {
+        let control = Control::default();
+        control.begin_turn();
+        control.queue(Outgoing::cron("tick".into()));
+        control.steer(Outgoing::delegated("child task".into()));
+        assert!(!control.has_steer());
+        assert!(control.take_back().is_none());
+        control.stop();
+        control.end_turn();
+        control.notify(news());
+
+        for kind in [UserKind::Cron, UserKind::Delegated] {
+            let message = control.next_followup().unwrap();
+            assert_eq!(message.kind(UserKind::Input), kind);
+            control.begin_turn();
+            assert!(control.is_held());
+            assert!(control.take_notices().is_empty());
+            assert!(control.try_end_turn());
+            control.end_turn();
+            assert!(!control.wake_due());
+        }
+
+        // A person quoting a scheduler payload is still a person.
+        control.steer("<cron_event>tick</cron_event>");
+        assert!(control.next_followup().unwrap().is_user());
+        assert!(!control.is_held());
+        assert_eq!(control.take_notices().len(), 1);
+    }
+
+    #[test]
+    fn a_scheduled_turn_does_not_reset_or_bypass_the_wake_limit() {
+        let control = Control::default();
+        for _ in 0..MAX_WAKES {
+            control.notify(news());
+            assert!(control.begin_wake());
+            assert_eq!(control.take_notices().len(), 1);
+        }
+        control.notify(news());
+        // Check both the full window and the latched circuit breaker.
+        for first in [true, false] {
+            control.queue(Outgoing::cron("tick".into()));
+            assert!(control.next_followup().is_some());
+            control.begin_turn();
+            assert!(control.take_notices().is_empty());
+            assert!(control.try_end_turn());
+            control.end_turn();
+            assert!(control.wakes_exhausted());
+            assert_eq!(control.take_exhausted_alert(), first);
+        }
+        control.begin_turn();
+        control.steer("resume");
+        assert_eq!(control.take_steers().len(), 1);
+        assert_eq!(control.take_notices().len(), 1);
     }
 
     #[test]
@@ -580,30 +521,31 @@ mod tests {
     }
 
     #[test]
+    fn stopping_preserves_steer_order_and_only_a_session_hold_can_be_lifted_by_news() {
+        for by_session in [false, true] {
+            let control = Control::default();
+            let stop = control.begin_turn();
+            control.queue("last");
+            control.steer("first");
+            control.steer("second");
+            if by_session {
+                control.stop_by_session();
+            } else {
+                control.stop();
+            }
+            control.end_turn();
+            assert!(stop.is_cancelled());
+            assert_eq!(control.pending().1, ["first", "second", "last"]);
+            control.message(news());
+            assert_eq!(control.is_held(), !by_session);
+        }
+    }
+
+    #[test]
     fn a_newer_notice_about_a_task_replaces_the_older_one() {
         let control = Control::default();
         control.notify(news());
         control.notify(news());
         assert_eq!(control.take_notices().len(), 1);
-    }
-
-    #[test]
-    fn unread_session_report_is_preserved_when_followup_arrives() {
-        let control = Control::default();
-        control.notify(TaskNotice {
-            task: "session:child-1".into(),
-            text: "first report".into(),
-            wake: true,
-        });
-        control.notify(TaskNotice {
-            task: "session:child-1".into(),
-            text: "user intervened".into(),
-            wake: false,
-        });
-        let notices = control.take_notices();
-        assert_eq!(notices.len(), 1);
-        assert!(notices[0].wake);
-        assert!(notices[0].text.contains("first report"));
-        assert!(notices[0].text.contains("user intervened"));
     }
 }

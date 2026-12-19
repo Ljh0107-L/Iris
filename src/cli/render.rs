@@ -1,5 +1,7 @@
 //! Turns kernel events into terminal text.
 
+use std::fmt::Write;
+
 use iris::ask::{Ask, AskKind};
 use iris::event::Event;
 use iris::message::UserKind;
@@ -22,26 +24,18 @@ pub enum Piece {
 
 /// A question and how to answer it.
 pub fn ask(ask: &Ask) -> Vec<Piece> {
-    let (heading, body, how) = match &ask.kind {
-        AskKind::Question { questions } => {
-            let mut body = String::new();
-            for question in questions {
-                body.push_str(&format!("{}\n", question.question));
-                for (index, option) in question.options.iter().enumerate() {
-                    body.push_str(&format!("  {}. {}\n", index + 1, option.label));
-                }
-            }
-            (
-                "A question".to_string(),
-                body,
-                "type a number or your answer".to_string(),
-            )
+    let AskKind::Question { questions } = &ask.kind;
+    let mut body = String::new();
+    for question in questions {
+        let _ = writeln!(body, "{}", question.question);
+        for (index, option) in question.options.iter().enumerate() {
+            let _ = writeln!(body, "  {}. {}", index + 1, option.label);
         }
-    };
+    }
     vec![
-        Piece::Line(clean(&format!("? {heading}")), Style::Plain),
+        Piece::Line("? A question".into(), Style::Plain),
         Piece::Line(clean(body.trim_end()), Style::Dim),
-        Piece::Line(clean(&format!("[{how}]")), Style::Plain),
+        Piece::Line("[type a number or your answer]".into(), Style::Plain),
     ]
 }
 
@@ -81,9 +75,9 @@ impl Renderer {
         }
     }
 
-    fn line(&mut self, text: impl Into<String>, style: Style, out: &mut Vec<Piece>) {
+    fn line(&mut self, text: impl AsRef<str>, style: Style, out: &mut Vec<Piece>) {
         self.switch(Stream::None, out);
-        out.push(Piece::Line(clean(&text.into()), style));
+        out.push(Piece::Line(clean(text.as_ref()), style));
     }
 
     pub fn render(&mut self, event: Event) -> Vec<Piece> {
@@ -95,9 +89,7 @@ impl Renderer {
             | Event::History { .. }
             | Event::Queue { .. }
             | Event::Asks { .. }
-            | Event::Goal { .. }
             | Event::Tasks { .. }
-            | Event::Agent { .. }
             | Event::Spent { .. } => {}
             Event::Request { .. } => self.writing_call = None,
             Event::UserDelivered { text, kind } => {
@@ -137,26 +129,22 @@ impl Renderer {
                 output,
             } => {
                 let mark = if is_error { "✗" } else { "✓" };
+                let mut lines = output.lines();
                 if self.streamed.remove(&id) || name == "read_file" && !is_error {
-                    let first = output.lines().next().unwrap_or_default();
                     let detail = if name == "read_file" {
-                        format!("{} lines", output.lines().count())
+                        format!("{} lines", lines.count())
                     } else {
-                        first.to_string()
+                        lines.next().unwrap_or_default().to_string()
                     };
                     self.line(format!("{mark} {name}: {detail}"), Style::Dim, o);
                 } else {
                     self.line(format!("{mark} {name}"), Style::Dim, o);
-                    let total = output.lines().count();
-                    for text in output.lines().take(RESULT_PREVIEW_LINES) {
+                    for text in lines.by_ref().take(RESULT_PREVIEW_LINES) {
                         self.line(format!("  {text}"), Style::Dim, o);
                     }
-                    if total > RESULT_PREVIEW_LINES {
-                        self.line(
-                            format!("  … {} more lines", total - RESULT_PREVIEW_LINES),
-                            Style::Dim,
-                            o,
-                        );
+                    let remaining = lines.count();
+                    if remaining > 0 {
+                        self.line(format!("  … {remaining} more lines"), Style::Dim, o);
                     }
                 }
             }

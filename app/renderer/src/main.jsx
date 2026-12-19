@@ -1,9 +1,8 @@
-import './web-bridge.js';
 import { createRoot } from 'react-dom/client';
 import { App } from './App.jsx';
-import './styles.css';
-import './workspace.css';
-import './app.css';
+import './styles/styles.css';
+import './styles/workspace.css';
+import './styles/app.css';
 import { getState, setAppearance } from './store.js';
 import { watchSystemAppearance } from './appearance.js';
 

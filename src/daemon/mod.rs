@@ -1,11 +1,9 @@
 //! `irisd`: sessions that outlive the interface, spoken to over a Unix socket
 //! in JSON lines. See docs/ipc.md.
 
-mod commands;
 mod cron;
 mod discover;
 pub mod files;
-mod forward;
 mod git;
 pub mod host;
 pub mod hub;
@@ -13,14 +11,10 @@ pub mod info;
 pub mod live;
 mod methods;
 mod providers;
-mod remote;
-pub mod share;
-pub mod side_chat;
-mod ssh;
 mod terminal;
+mod tree;
 mod update_resume;
-pub mod web;
-mod workspace;
+mod view;
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
@@ -109,7 +103,6 @@ async fn serve_client(hub: Arc<Hub>, stream: UnixStream, client: u64) {
         methods::serve_request(&hub, client, request).await;
     }
     hub.disconnect(client);
-    hub.share.remove_presence(&hub, client);
     let _ = writing.await;
 }
 
@@ -125,11 +118,11 @@ pub async fn serve(home: Home) -> io::Result<()> {
     let listener = UnixListener::bind(&path)?;
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
     let hub = Hub::new(home);
-    providers::forget_chatgpt_plan(&hub);
-    remote::Remotes::restore(&hub);
+    providers::forget_removed_features(&hub);
+    tokio::spawn(hub.clone().tell_sessions());
+    tokio::spawn(hub.clone().sweep_idle());
     cron::start_scheduler(hub.clone(), hub.shutdown.clone());
     update_resume::spawn_resume(hub.clone());
-    hub.share.auto_restore(hub.clone());
     let next = AtomicU64::new(1);
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
@@ -147,7 +140,7 @@ pub async fn serve(home: Home) -> io::Result<()> {
     }
     let preserve =
         hub.preserve_tasks.load(Ordering::SeqCst) || update_resume::marker_exists(&hub.home);
-    let hosts: Vec<_> = host::lock(&hub.hosts).values().cloned().collect();
+    let hosts = hub.loaded_hosts();
     if preserve {
         let mut preserved = Vec::new();
         for host in &hosts {
@@ -165,9 +158,6 @@ pub async fn serve(home: Home) -> io::Result<()> {
         }
     }
     hub.terminals.close_all();
-    hub.share.shut_down();
-    // Closing a connection leaves what runs on the host alone.
-    hub.remotes.close_all();
     // Lets the last replies and records go out.
     tokio::time::sleep(Duration::from_millis(300)).await;
     if !preserve {
@@ -196,7 +186,7 @@ fn start_detached(home: &Home) -> io::Result<()> {
         .stderr(log);
     unsafe {
         command.pre_exec(|| {
-            // A new session: closing the app or an SSH connection leaves it be.
+            // A new session: closing the app leaves it be.
             libc::setsid();
             Ok(())
         });
@@ -223,7 +213,7 @@ async fn connect(home: &Home) -> io::Result<UnixStream> {
 }
 
 /// Connects standard input and output to the daemon, starting it if needed.
-/// This is how the app talks to it, here and over SSH.
+/// This is how the app talks to it.
 pub async fn attach(home: Home) -> io::Result<()> {
     let stream = connect(&home).await?;
     let (mut reader, mut writer) = stream.into_split();

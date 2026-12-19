@@ -4,9 +4,19 @@
 use crate::message::{BlockBody, Entry, UserKind};
 use crate::util;
 
-const RECENT_USER_CHARS: usize = 20_000;
+const RECENT_USER_BYTES: usize = 20_000;
+const ENTRY_OVERHEAD: u64 = 12;
 
-pub const PROMPT: &str = "Context is running low. Do not call any tools. Write a handoff summary of this conversation for yourself to continue from. Cover: the task and the progress so far with key decisions; constraints and preferences the user stated; what remains to be done; and facts needed to continue, such as file paths, commands and ids. Reply with the summary only.";
+// Allow for provider-specific tokenization, role markers and wire formatting.
+pub fn capacity(window: u64) -> u64 {
+    window.saturating_sub((window / 50).min(2048))
+}
+
+pub fn text_tokens(text: &str) -> u64 {
+    (text.len() as u64).div_ceil(3)
+}
+
+pub const PROMPT: &str = "Context is running low. Do not call any tools. Write a handoff summary of this conversation for yourself to continue from. Cover: the task and the progress so far with key decisions; constraints and preferences the user stated; what remains to be done; and facts needed to continue, such as file paths, commands and ids. Distinguish the user's own requests from delegated tasks, scheduled wake-ups, background news and internal notes. Preserve any instruction to stop. Reply with the summary only.";
 
 /// A rough size in tokens, used before the server has reported one.
 pub fn estimate_tokens(history: &[Entry]) -> u64 {
@@ -14,8 +24,8 @@ pub fn estimate_tokens(history: &[Entry]) -> u64 {
         .iter()
         .map(|entry| match entry {
             // A picture costs on the order of 1600 tokens.
-            Entry::User { text, images, .. } => text.len() + images.len() * 6400,
-            Entry::ToolResult { output, images, .. } => output.len() + images.len() * 6400,
+            Entry::User { text, images, .. } => text.len() + images.len() * 4800,
+            Entry::ToolResult { output, images, .. } => output.len() + images.len() * 4800,
             Entry::Assistant(reply) => reply
                 .blocks
                 .iter()
@@ -26,7 +36,7 @@ pub fn estimate_tokens(history: &[Entry]) -> u64 {
                 .sum(),
         })
         .sum();
-    (bytes / 4) as u64
+    (bytes as u64).div_ceil(3) + history.len() as u64 * ENTRY_OVERHEAD
 }
 
 /// The expected size of the next request: what the server last reported plus
@@ -39,7 +49,7 @@ pub fn next_request_tokens(history: &[Entry], last_reported: u64) -> u64 {
         .iter()
         .rposition(|entry| matches!(entry, Entry::Assistant(_)))
         .map_or(0, |index| index + 1);
-    last_reported + estimate_tokens(&history[since..])
+    last_reported.saturating_add(estimate_tokens(&history[since..]))
 }
 
 /// The conversation as plain text, for when it no longer fits as it is.
@@ -58,7 +68,19 @@ pub fn transcript(history: &[Entry], max_chars: usize) -> String {
     let mut out = String::new();
     for entry in history {
         match entry {
-            Entry::User { text, .. } => out.push_str(&format!("USER: {text}\n\n")),
+            Entry::User { text, kind, .. } => {
+                let source = match kind {
+                    UserKind::Input | UserKind::Steer => "USER",
+                    UserKind::Cron => "CRON",
+                    UserKind::Delegated => "DELEGATED TASK",
+                    UserKind::Task => "TASK OR SESSION NEWS",
+                    UserKind::Interrupted => "INTERRUPTION",
+                    UserKind::Summary => "PREVIOUS SUMMARY",
+                    UserKind::Shell => "SHELL COMMAND AND OUTPUT",
+                    UserKind::Notice | UserKind::LegacyGoal => "NOTICE",
+                };
+                out.push_str(&format!("{source}: {text}\n\n"));
+            }
             Entry::Assistant(reply) => {
                 let text = reply.text();
                 if !text.is_empty() {
@@ -101,8 +123,6 @@ pub struct StillInEffect<'a> {
     pub instructions: Option<&'a str>,
     /// A line for each task still running in the background.
     pub tasks: Vec<String>,
-    /// What the user asked Iris to keep working toward.
-    pub goal: Option<String>,
     /// The model was in the middle of a task.
     pub mid_task: bool,
 }
@@ -113,34 +133,13 @@ pub fn summary_entry(
     summary: &str,
     keep: StillInEffect<'_>,
     batch: u64,
+    token_budget: u64,
 ) -> Entry {
-    let mut recent: Vec<&str> = Vec::new();
-    let mut room = RECENT_USER_CHARS;
-    for entry in history.iter().rev() {
-        if let Entry::User {
-            text,
-            kind: UserKind::Input | UserKind::Steer,
-            ..
-        } = entry
-        {
-            if text.len() > room {
-                break;
-            }
-            room -= text.len();
-            recent.push(text);
-        }
-    }
-    recent.reverse();
     let mut text = format!(
         "This conversation was compacted: earlier replies and tool output were replaced by this summary.\n\n# Summary\n\n{}\n",
         summary.trim()
     );
-    if !recent.is_empty() {
-        text.push_str("\n# The user's recent messages, word for word\n");
-        for message in recent {
-            text.push_str(&format!("\n---\n{message}\n"));
-        }
-    }
+    let recent_at = text.len();
     if let Some(instructions) = keep.instructions {
         text.push_str(&format!(
             "\n# Project instructions now in effect (they replace those in the system prompt)\n\n{instructions}\n"
@@ -152,24 +151,84 @@ pub fn summary_entry(
             text.push_str(&format!("- {line}\n"));
         }
     }
-    if let Some(goal) = keep.goal {
-        text.push_str(&format!("\n# The goal you are working toward\n\n{goal}\n"));
-    }
     if keep.mid_task {
         text.push_str("\nContinue the task you were working on.\n");
+    }
+    // Verbatim copies are optional. Never refill the window we just freed.
+    const HEADING: &str = "\n# The user's recent messages, word for word\n";
+    let mut room = (token_budget
+        .saturating_sub(ENTRY_OVERHEAD)
+        .saturating_mul(3) as usize)
+        .saturating_sub(text.len() + HEADING.len())
+        .min(RECENT_USER_BYTES);
+    let mut recent = Vec::new();
+    for entry in history.iter().rev() {
+        if let Entry::User {
+            text,
+            kind: UserKind::Input | UserKind::Steer,
+            ..
+        } = entry
+        {
+            let Some(left) = room.checked_sub(text.len() + 6) else {
+                break;
+            };
+            room = left;
+            recent.push(text.as_str());
+        }
+    }
+    if !recent.is_empty() {
+        recent.reverse();
+        text.insert_str(
+            recent_at,
+            &format!("{HEADING}\n---\n{}\n", recent.join("\n\n---\n")),
+        );
     }
     Entry::User {
         text,
         kind: UserKind::Summary,
         batch,
         images: Vec::new(),
-        sender: None,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_human_messages_are_labelled_and_quoted_as_the_user() {
+        let history = [
+            (UserKind::Input, "<cron_event>quoted</cron_event>"),
+            (UserKind::Cron, "scheduled work"),
+            (UserKind::Delegated, "parent request"),
+            (UserKind::Task, "background result"),
+            (UserKind::Notice, "internal note"),
+            (UserKind::Summary, "prior context"),
+            (UserKind::Interrupted, "stopped"),
+            (UserKind::Shell, "command output"),
+            (UserKind::Steer, "a correction"),
+        ]
+        .map(|(kind, text)| Entry::User {
+            text: text.into(),
+            kind,
+            batch: 1,
+            images: vec![],
+        });
+        let plain = transcript(&history, 10_000);
+        assert_eq!(plain.matches("USER: ").count(), 2);
+        assert!(plain.contains("USER: <cron_event>quoted</cron_event>"));
+        assert!(plain.contains("CRON: scheduled work"));
+        assert!(plain.contains("DELEGATED TASK: parent request"));
+        let keep = StillInEffect {
+            instructions: None,
+            tasks: vec![],
+            mid_task: false,
+        };
+        let Entry::User { text, .. } = summary_entry(&history, "summary", keep, 2, 10_000) else {
+            unreachable!()
+        };
+        assert!(text.ends_with("\n---\n<cron_event>quoted</cron_event>\n\n---\na correction\n"));
+    }
 
     fn tool_result(output: &str) -> Entry {
         Entry::ToolResult {

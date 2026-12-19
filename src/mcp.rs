@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -15,19 +15,17 @@ use tokio::sync::oneshot;
 use crate::config::McpServer;
 use crate::message::Image;
 use crate::provider::ToolSpec;
+use crate::tools::files::{
+    MAX_IMAGE_SIDE, MAX_IMAGES_PER_CALL, MAX_TOTAL_IMAGE_BYTES, decode_and_normalize_image,
+};
 use crate::transport::SseDecoder;
+use crate::util::lock;
 
 const PROTOCOL_VERSION: &str = "2025-06-18";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const CALL_TIMEOUT: Duration = Duration::from_secs(600);
 const MAX_TOOL_NAME: usize = 64;
 const MAX_TOOLS_PER_SERVER: usize = 200;
-
-fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
 
 type Waiters = Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>;
 
@@ -63,12 +61,21 @@ impl Drop for Connection {
     }
 }
 
-fn answer(reply: Value) -> Result<Value, String> {
+// Requests from the server are not supported.
+fn parse_reply(line: &str) -> Option<(u64, Value)> {
+    let message: Value = serde_json::from_str(line).ok()?;
+    if message.get("method").is_some() {
+        return None;
+    }
+    Some((message["id"].as_u64()?, message))
+}
+
+fn answer(mut reply: Value) -> Result<Value, String> {
     if let Some(error) = reply.get("error") {
         let message = error["message"].as_str().unwrap_or("unknown error");
         return Err(format!("the server answered with an error: {message}"));
     }
-    Ok(reply.get("result").cloned().unwrap_or(Value::Null))
+    Ok(reply.get_mut("result").map(Value::take).unwrap_or_default())
 }
 
 impl Connection {
@@ -108,21 +115,14 @@ impl Connection {
                 tokio::spawn(async move {
                     let mut lines = BufReader::new(output).lines();
                     while let Ok(Some(line)) = lines.next_line().await {
-                        let Ok(message) = serde_json::from_str::<Value>(&line) else {
-                            continue;
-                        };
-                        // Requests from the server are not supported.
-                        if message.get("method").is_some() {
-                            continue;
-                        }
-                        if let Some(id) = message["id"].as_u64()
-                            && let Some(waiter) = locked(&reading).remove(&id)
+                        if let Some((id, message)) = parse_reply(&line)
+                            && let Some(waiter) = lock(&reading).remove(&id)
                         {
                             let _ = waiter.send(message);
                         }
                     }
                     ended.store(true, Ordering::SeqCst);
-                    locked(&reading).clear();
+                    lock(&reading).clear();
                     let _ = child.wait().await;
                 });
                 Link::Stdio {
@@ -155,31 +155,30 @@ impl Connection {
             )
             .await?;
         connection
-            .send(
-                &json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
-                None,
-            )
+            .send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
             .await?;
         Ok(connection)
     }
 
     async fn request(&self, method: &str, params: Value) -> Result<Value, String> {
         let id = self.next.fetch_add(1, Ordering::SeqCst);
-        let message = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        let mut message = json!({"jsonrpc": "2.0", "id": id, "method": method});
+        message["params"] = params;
         let reply = self
-            .send(&message, Some(id))
+            .send(&message)
             .await?
             .ok_or("the server did not answer")?;
         answer(reply)
     }
 
     /// Sends one message. With an id, waits for the reply to it.
-    async fn send(&self, message: &Value, id: Option<u64>) -> Result<Option<Value>, String> {
+    async fn send(&self, message: &Value) -> Result<Option<Value>, String> {
+        let id = message["id"].as_u64();
         match &self.link {
             Link::Stdio { input, waiters, .. } => {
                 let receiver = id.map(|id| {
                     let (sender, receiver) = oneshot::channel();
-                    locked(waiters).insert(id, sender);
+                    lock(waiters).insert(id, sender);
                     receiver
                 });
                 if self.closed.load(Ordering::SeqCst) {
@@ -216,7 +215,7 @@ impl Connection {
                 for (name, value) in headers {
                     request = request.header(name, value);
                 }
-                if let Some(session) = locked(session).clone() {
+                if let Some(session) = lock(session).clone() {
                     request = request.header("mcp-session-id", session);
                 }
                 let mut response = request
@@ -228,7 +227,7 @@ impl Connection {
                     .get("mcp-session-id")
                     .and_then(|value| value.to_str().ok())
                 {
-                    *locked(session) = Some(value.to_string());
+                    *lock(session) = Some(value.to_string());
                 }
                 let status = response.status();
                 if !status.is_success() {
@@ -255,9 +254,8 @@ impl Connection {
                 while let Some(chunk) = response.chunk().await.map_err(|error| error.to_string())? {
                     decoder.push(&chunk, &mut events);
                     for event in events.drain(..) {
-                        if let Ok(reply) = serde_json::from_str::<Value>(&event.data)
-                            && reply["id"].as_u64() == Some(id)
-                            && reply.get("method").is_none()
+                        if let Some((reply_id, reply)) = parse_reply(&event.data)
+                            && reply_id == id
                         {
                             return Ok(Some(reply));
                         }
@@ -270,18 +268,17 @@ impl Connection {
 
     async fn tools(&self) -> Result<Vec<Value>, String> {
         let mut tools = Vec::new();
-        let mut cursor: Option<String> = None;
+        let mut params = json!({});
         loop {
-            let params = cursor
-                .as_ref()
-                .map_or_else(|| json!({}), |cursor| json!({"cursor": cursor}));
-            let result = self.request("tools/list", params).await?;
-            tools.extend(result["tools"].as_array().cloned().unwrap_or_default());
-            cursor = result["nextCursor"].as_str().map(str::to_string);
-            if cursor.is_none() || tools.len() >= MAX_TOOLS_PER_SERVER {
+            let mut result = self.request("tools/list", params).await?;
+            if let Some(Value::Array(page)) = result.get_mut("tools") {
+                tools.append(page);
+            }
+            if tools.len() >= MAX_TOOLS_PER_SERVER || !result["nextCursor"].is_string() {
                 tools.truncate(MAX_TOOLS_PER_SERVER);
                 return Ok(tools);
             }
+            params = json!({"cursor": result["nextCursor"]});
         }
     }
 }
@@ -303,6 +300,24 @@ pub fn tool_name(server: &str, tool: &str) -> String {
     let mut name = format!("mcp__{}__{}", clean(server), clean(tool));
     name.truncate(MAX_TOOL_NAME);
     name
+}
+
+fn tool_spec(server: &str, mut tool: Value) -> Option<ToolSpec> {
+    let name = tool_name(server, tool["name"].as_str()?);
+    let parameters = match tool["inputSchema"].take() {
+        schema @ Value::Object(_) => schema,
+        _ => json!({"type": "object", "properties": {}}),
+    };
+    Some(ToolSpec {
+        name,
+        description: tool["description"]
+            .as_str()
+            .unwrap_or_default()
+            .chars()
+            .take(2_000)
+            .collect(),
+        parameters,
+    })
 }
 
 /// The servers one conversation may use. Each is started when first needed.
@@ -362,31 +377,11 @@ impl Servers {
     pub async fn offers(&self) -> Vec<Offer> {
         futures_util::future::join_all(self.configs.keys().map(|server| async move {
             let tools = tokio::time::timeout(CONNECT_TIMEOUT, async {
-                let connection = self.connection(server).await?;
-                Ok::<_, String>(
-                    connection
-                        .tools()
-                        .await?
-                        .iter()
-                        .filter_map(|tool| {
-                            let name = tool["name"].as_str()?;
-                            let mut parameters = tool["inputSchema"].clone();
-                            if !parameters.is_object() {
-                                parameters = json!({"type": "object", "properties": {}});
-                            }
-                            Some(ToolSpec {
-                                name: tool_name(server, name),
-                                description: tool["description"]
-                                    .as_str()
-                                    .unwrap_or_default()
-                                    .chars()
-                                    .take(2_000)
-                                    .collect(),
-                                parameters,
-                            })
-                        })
-                        .collect(),
-                )
+                let tools = self.connection(server).await?.tools().await?;
+                Ok(tools
+                    .into_iter()
+                    .filter_map(|tool| tool_spec(server, tool))
+                    .collect())
             })
             .await
             .unwrap_or_else(|_| Err("the server did not answer in time".into()));
@@ -407,7 +402,6 @@ impl Servers {
     ) -> Result<(String, Vec<Image>, bool), String> {
         const IMAGE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
         const MAX_MCP_BASE64_CHARS: usize = 40_000_000; // ~30 MB raw before resize
-        const MAX_MCP_IMAGES: usize = 8;
 
         let server = self
             .configs
@@ -423,16 +417,17 @@ impl Servers {
             .find(|tool| tool_name(server, tool) == name)
             .map(str::to_string)
             .ok_or_else(|| format!("the server `{server}` no longer offers this tool"))?;
-        let result = tokio::time::timeout(
-            CALL_TIMEOUT,
-            connection.request("tools/call", json!({"name": tool, "arguments": arguments})),
-        )
-        .await
-        .map_err(|_| "the tool took too long".to_string())??;
+        let mut params = json!({"name": tool});
+        params["arguments"] = arguments;
+        let mut result =
+            tokio::time::timeout(CALL_TIMEOUT, connection.request("tools/call", params))
+                .await
+                .map_err(|_| "the tool took too long".to_string())??;
         let mut text: Vec<String> = Vec::new();
         let mut images: Vec<Image> = Vec::new();
         let mut total_img_bytes = 0usize;
-        for part in result["content"].as_array().into_iter().flatten() {
+        let parts = result.get_mut("content").and_then(Value::as_array_mut);
+        for part in parts.into_iter().flatten() {
             match part["type"].as_str() {
                 Some("text") => text.push(part["text"].as_str().unwrap_or_default().to_string()),
                 Some("image") => {
@@ -441,30 +436,28 @@ impl Servers {
                         .unwrap_or_default()
                         .trim()
                         .to_ascii_lowercase();
-                    let data = part["data"].as_str().unwrap_or_default();
+                    let raw = match part["data"].take() {
+                        Value::String(data) => data,
+                        _ => String::new(),
+                    };
                     if !IMAGE_TYPES.contains(&mime.as_str())
-                        || data.is_empty()
-                        || data.len() > MAX_MCP_BASE64_CHARS
-                        || images.len() >= MAX_MCP_IMAGES
+                        || raw.is_empty()
+                        || raw.len() > MAX_MCP_BASE64_CHARS
+                        || images.len() >= MAX_IMAGES_PER_CALL
                     {
                         text.push(format!("[image content ({mime}) omitted]"));
                         continue;
                     }
                     let label = format!("{tool} image {}", images.len() + 1);
-                    let raw = data.to_string();
                     let decoded = tokio::task::spawn_blocking(move || {
                         let bytes = crate::util::decode_base64_strict(&raw)
                             .ok_or_else(|| "invalid base64 image payload".to_string())?;
-                        crate::tools::files::decode_and_normalize_image(
-                            &bytes,
-                            &label,
-                            crate::tools::files::MAX_IMAGE_SIDE,
-                        )
+                        decode_and_normalize_image(&bytes, &label, MAX_IMAGE_SIDE)
                     })
                     .await
                     .unwrap_or_else(|e| Err(format!("image validation failed: {e}")));
                     match decoded {
-                        Ok((_, image, size)) if total_img_bytes + size <= 8 * 1024 * 1024 => {
+                        Ok((_, image, size)) if total_img_bytes + size <= MAX_TOTAL_IMAGE_BYTES => {
                             total_img_bytes += size;
                             images.push(image);
                         }
@@ -499,4 +492,19 @@ impl Servers {
             open.clear();
         }
     }
+}
+
+#[test]
+fn only_replies_supply_tool_schemas() {
+    assert!(parse_reply(r#"{"method":"ping","id":7}"#).is_none());
+    assert!(parse_reply(r#"{"result":{}}"#).is_none());
+    let (id, reply) =
+        parse_reply(r#"{"id":7,"result":{"name":"a.b","inputSchema":{"required":["x"]}}}"#)
+            .unwrap();
+    assert_eq!(id, 7);
+    let spec = tool_spec("example", answer(reply).unwrap()).unwrap();
+    assert_eq!(spec.name, "mcp__example__a_b");
+    assert_eq!(spec.parameters, json!({"required":["x"]}));
+    let empty = tool_spec("example", json!({"name":"empty"})).unwrap();
+    assert_eq!(empty.parameters, json!({"type":"object","properties":{}}));
 }

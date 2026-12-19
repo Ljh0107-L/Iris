@@ -1,5 +1,53 @@
 # Changelog
 
+## 2.0.0
+
+Iris 2 runs on your Mac. Pin projects and conversations, follow work across sessions on the Map, and review file changes alongside the conversation. This release removes SSH hosts, Web Share and Side Chat. If you need their local settings or chat history, back them up before updating.
+
+**Working in Iris**
+
+- The sidebar groups conversations under **Pinned**, **Projects** and **Recents**. A running border shows when a conversation or one of its children is working. Map connections stay gray.
+- Review writes and edits in the conversation or open the diff in the right pane to see added and removed lines.
+- Models at the same provider can use different protocols: Anthropic, Gemini, OpenAI Responses or OpenAI Chat Completions.
+- The composer accepts plain text and attachments. Goal mode and the command menu have been removed.
+
+**Removed**
+
+- **Web Share**: the *Share* entry, web visitors, who is online, and the agent's `share_*` tools.
+- **SSH hosts**: the *SSH hosts* settings page, choosing a machine for a new conversation, the `irisd` that was installed on hosts (and its Linux builds), and the *Local only* switch of a model, which only meant something to a host.
+- **Side Chat**, both *Ask* and *Team*.
+- **Automatic reports between sessions**: a parent is no longer told when a child session finishes, fails, is stopped or removed, or when you step into it. See below for what replaces them.
+- On a Map card: *+ Spawn*, *Fork*, *Edit* and *Stop*. In the `iris` command-line client: child sessions, which now exist in the app only.
+
+**Sessions message each other when they decide to**
+
+- **`send_message`** is the one way sessions hear from each other. A session calls it when it has something to say, to any session on this Mac (or `parent`, the session that started it): a final report, new or changed work, a blocker, an answer. Nothing is passed on automatically, so a child that finishes without reporting leaves its parent at rest.
+- A recipient at rest starts a turn to read the message, with everything it did before; one that is working reads it before its next step; one you stopped with Esc reads it when you next have it work. A message that has not been read yet is kept on disk, so quitting Iris does not lose it.
+- In the conversation a message shows as one line, *Received a message from …* or *Sent a message to …*: open it to read the text, *Open ↗* goes to the other session.
+- **`view_chat`** lets any session read the conversation of any other session on this Mac, without disturbing it, and `list_sessions` can list them all. A parent that wants to know how a child is doing looks instead of waiting.
+
+**Archive**
+
+- Archiving is a button on each row of the sidebar and on each Map card. It takes the sessions under a conversation with it and stops any that are still working (after asking once).
+- Archived chats are no longer in the sidebar or the Map. **Settings → Archived chats** lists them by folder, to *Unarchive* or *Delete*. An archived chat is not kept in memory, runs no schedules and takes no messages.
+
+**What you can do with a conversation**
+
+- In the sidebar: *Rename*, *Fork*, *Archive* (the button) and *Remove*. On a Map card: *Rename*, *Archive* and *Remove*.
+- **Fork makes a sibling**: the copy stands beside the conversation it was made from instead of under it.
+
+**Performance**
+
+- Long conversations, large diffs and syntax highlighting prioritize what's visible. Find can jump to older messages without rendering the entire conversation.
+- Streaming tables and simple lists keep completed rows in place so you can select text while the answer grows.
+- Read-only tools no longer reload the file pane. Edits refresh affected previews and folders.
+- Running borders pause offscreen and when the window is inactive. Background commands do less work while waiting for output.
+
+**Updating**
+
+- When Iris starts it deletes what the removed features kept (`hosts.json`, `share.json`, `team-chat.json` and the sharing certificate) and takes `local_only` out of `config.toml`, which could not be read otherwise. Conversations on SSH hosts are not touched: they stay on those hosts, out of Iris's reach.
+- A conversation from an earlier version loses the tools that no longer exist, gets the new ones, and is told once how sessions talk to each other now; its history, including the reports it received before, reads as it did.
+
 ## 1.5.6
 
 - **Panels belong to their conversation.** The file pane (and whether it is maximized), the conversation details, Side Chat and the terminal now open and close per conversation: opening one in a conversation no longer opens it in the others, and it is there again when you come back. A new conversation starts with all of them closed. The list of conversations and the terminal's height stay as they are for the whole window.

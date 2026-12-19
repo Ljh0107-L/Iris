@@ -1,0 +1,41 @@
+import assert from 'node:assert/strict';
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import test from 'node:test';
+import { call, text } from './fake-provider.mjs';
+import { chooseProject, seen, send, settled, world } from './harness.mjs';
+
+test('readonly results leave a preview alone; a targeted edit and manual refresh reload it', async t => {
+  const w = await world({ setup: ({ project }) => {
+    writeFileSync(join(project, 'open.txt'), 'Original');
+    writeFileSync(join(project, 'other.txt'), 'Other');
+  } });
+  t.after(() => w.close());
+  const page = await w.launch();
+  await chooseProject(page);
+  w.provider.push([text('[Inspect](open.txt)')]);
+  await send(page, 'Show file');
+  await seen(page, 'Inspect');
+  await settled(page);
+  await page.getByRole('link', { name: 'Inspect' }).click();
+  const source = page.locator('.fp-source');
+  await source.filter({ hasText: 'Original' }).waitFor();
+  const path = join(w.project, 'open.txt');
+  writeFileSync(path, 'Outside change');
+  w.provider.push([call('read_file', { path: 'other.txt' })]);
+  w.provider.push([call('write_file', { path: 'sibling.txt', content: 'A sibling' })]);
+  w.provider.push([text('Sibling saved.')]);
+  await send(page, 'Change a sibling');
+  await seen(page, 'Sibling saved.');
+  await settled(page);
+  assert.equal(await source.textContent(), 'Original');
+  await page.getByRole('button', { name: 'More file actions' }).click();
+  await page.getByText('Refresh', { exact: true }).last().click();
+  await source.filter({ hasText: 'Outside change' }).waitFor({ timeout: 5000 });
+  w.provider.push([call('edit_file', { path: './open.txt', old_string: 'Outside change', new_string: 'Updated by Iris' })]);
+  w.provider.push([text('File updated.')]);
+  await send(page, 'Edit the open file');
+  await source.filter({ hasText: 'Updated by Iris' }).waitFor({ timeout: 5000 });
+  await settled(page);
+  w.check();
+});

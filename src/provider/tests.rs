@@ -67,11 +67,58 @@ fn anthropic_keeps_blocks_as_received() {
         Some(Usage {
             input: 115,
             cached: 100,
+            cache_read_reported: true,
+            cache_write: Some(10),
             output: 7,
-            reasoning: 0
+            ..Usage::default()
         })
     );
     assert!(parser.is_complete());
+}
+
+#[test]
+fn responses_cache_diagnostics_keep_only_explicit_miss_categories() {
+    let parse = |diagnostic: Value| {
+        let event = json!({"type":"response.completed", "response":{
+            "usage":{"input_tokens":120,"input_tokens_details":{"cached_tokens":80,"cache_write_tokens":30}},
+            "prompt_cache_diagnostics":diagnostic
+        }});
+        feed(Protocol::OpenaiResponses, &[event]).0.usage().unwrap()
+    };
+    let usage = parse(json!({"type":"cache_miss","reason":"prefix_mismatch","id":"discard"}));
+    assert_eq!(
+        (usage.input, usage.cached, usage.cache_write),
+        (120, 80, Some(30))
+    );
+    assert!(usage.cache_read_reported);
+    assert_eq!(usage.cache_miss, Some(CacheMiss::PrefixMismatch));
+    let unknown = parse(json!({"type":"cache_miss","reason":"private text"}));
+    assert_eq!(json!(unknown.cache_miss), "other");
+    assert_eq!(parse(json!({"type":"cache_hit"})).cache_miss, None);
+    assert_eq!(parse(Value::Null).cache_miss, None);
+}
+
+#[test]
+fn explicit_cache_zeroes_differ_from_unreported_counts() {
+    let (parser, _) = feed(
+        Protocol::OpenaiChat,
+        &[json!({"usage":{
+            "prompt_tokens":10, "prompt_tokens_details":{"cached_tokens":0,"cache_write_tokens":0}
+        }})],
+    );
+    let usage = parser.usage().unwrap();
+    assert!(usage.cache_read_reported);
+    assert_eq!((usage.cached, usage.cache_write), (0, Some(0)));
+    let (parser, _) = feed(
+        Protocol::Gemini,
+        &[json!({"usageMetadata":{"promptTokenCount":10,"cachedContentTokenCount":4}})],
+    );
+    let usage = parser.usage().unwrap();
+    assert!(usage.cache_read_reported);
+    assert_eq!(
+        (usage.input, usage.cached, usage.cache_write),
+        (10, 4, None)
+    );
 }
 
 #[test]
@@ -128,7 +175,6 @@ fn gemini_separates_function_responses_from_user_text_and_handles_edge_cases() {
             kind: UserKind::Input,
             batch: 1,
             images: Vec::new(),
-            sender: None,
         },
         Entry::Assistant(Assistant {
             protocol: Protocol::Gemini,
@@ -143,6 +189,7 @@ fn gemini_separates_function_responses_from_user_text_and_handles_edge_cases() {
             )],
             stop: StopReason::ToolUse,
             interrupted: false,
+            effort: None,
             metrics: None,
         }),
         // Same batch: a tool result followed by background task news.
@@ -159,7 +206,6 @@ fn gemini_separates_function_responses_from_user_text_and_handles_edge_cases() {
             kind: UserKind::Task,
             batch: 2,
             images: Vec::new(),
-            sender: None,
         },
     ];
     let req = build_request(
@@ -385,7 +431,6 @@ fn gemini_strips_leaked_ctrl_tokens_and_breaks_repetition_loops() {
             kind: UserKind::Input,
             batch: 0,
             images: Vec::new(),
-            sender: None,
         },
         Entry::Assistant(Assistant {
             protocol: Protocol::Gemini,
@@ -402,6 +447,7 @@ fn gemini_strips_leaked_ctrl_tokens_and_breaks_repetition_loops() {
             ],
             stop: StopReason::Cut,
             interrupted: true,
+            effort: None,
             metrics: None,
         }),
         Entry::User {
@@ -409,7 +455,6 @@ fn gemini_strips_leaked_ctrl_tokens_and_breaks_repetition_loops() {
             kind: UserKind::Input,
             batch: 1,
             images: Vec::new(),
-            sender: None,
         },
     ];
     let req = build_request(
@@ -430,6 +475,85 @@ fn gemini_strips_leaked_ctrl_tokens_and_breaks_repetition_loops() {
             json!({"text": "回复正文。"}),
             json!({"text": "", "thoughtSignature": "SIG-KEEP"}),
         ]
+    );
+}
+
+#[test]
+fn gemini_nested_partials_keep_arrays_and_late_signature() {
+    let chunk = |part: Value| json!({"candidates": [{"content": {"parts": [part]}}]});
+    let (parser, updates) = feed(
+        Protocol::Gemini,
+        &[
+            chunk(
+                json!({"functionCall": {"id":"native", "name":"edit", "willContinue":true,
+            "partialArgs":[{"jsonPath":"$.edits[2]['text']", "stringValue":"中"},
+                           {"jsonPath":"$.edits[2].flags[1]", "boolValue":false}]}}),
+            ),
+            chunk(
+                json!({"thoughtSignature":"sig", "functionCall":{"partialArgs":[
+            {"jsonPath":"$.edits[2].text", "stringValue":"\n\""},
+            {"jsonPath":"$.edits[0]", "nullValue":null},
+            {"jsonPath":"$['a.b']", "numberValue":3}]}}),
+            ),
+        ],
+    );
+    let args = json!({"edits":[null,null,{"text":"中\n\"", "flags":[null,false]}], "a.b":3});
+    assert_eq!(
+        raws(&parser.slots().collect(Keep::Finished)),
+        [
+            json!({"thoughtSignature":"sig", "functionCall":{"name":"edit","id":"native","args":args}})
+        ]
+    );
+    assert!(
+        matches!(updates.last(), Some(Update::ToolCall(call)) if call.parsed().unwrap() == args)
+    );
+}
+
+#[test]
+fn chat_does_not_execute_interleaved_calls_with_partial_arguments() {
+    let part = |i: u64, args: &str| {
+        json!({"choices":[{"delta":{"tool_calls":[
+            {"index":i,"id":i.to_string(),"function":{"name":"run","arguments":args}}
+        ]}}]})
+    };
+    let mut events = vec![
+        part(0, "{\"n\":"),
+        part(1, ""),
+        part(0, "1}"),
+        part(1, "{}"),
+    ];
+    let (parser, updates) = feed(Protocol::OpenaiChat, &events[..2]);
+    assert!(!parser.slots().has_finished_content());
+    assert!(!updates.iter().any(|u| matches!(u, Update::ToolCall(_))));
+    events.push(json!({"choices":[{"finish_reason":"tool_calls"}]}));
+    let (_, updates) = feed(Protocol::OpenaiChat, &events);
+    let calls: Vec<_> = updates
+        .iter()
+        .filter_map(|u| match u {
+            Update::ToolCall(call) => Some((call.id.as_str(), call.arguments.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(calls, [("0", "{\"n\":1}"), ("1", "{}")]);
+
+    // A sequential, already complete call still runs before the stream ends.
+    let (parser, updates) = feed(Protocol::OpenaiChat, &[part(0, "{}"), part(1, "{")]);
+    assert!(parser.slots().has_finished_content());
+    assert!(
+        matches!(&updates[..], [Update::ToolArgs { .. }, Update::ToolCall(c), Update::ToolArgs { .. }] if c.id == "0")
+    );
+
+    // A truncated stream only releases the calls whose JSON was complete.
+    let (_, updates) = feed(
+        Protocol::OpenaiChat,
+        &[
+            part(0, "{"),
+            part(1, "{}"),
+            json!({"choices":[{"finish_reason":"length"}]}),
+        ],
+    );
+    assert!(
+        matches!(&updates[..], [Update::ToolArgs { .. }, Update::ToolArgs { .. }, Update::ToolCall(c)] if c.id == "1")
     );
 }
 
@@ -465,9 +589,8 @@ fn chat_assembles_parallel_calls_by_index() {
         parser.usage(),
         Some(Usage {
             input: 3,
-            cached: 0,
             output: 4,
-            reasoning: 0
+            ..Usage::default()
         })
     );
 }
@@ -576,6 +699,25 @@ fn a_cut_reply_never_keeps_empty_or_blank_text() {
 }
 
 #[test]
+fn tool_image_windows_bound_fresh_batches_and_do_not_reopen_old_ones() {
+    // Legacy tool results can exceed the new per-image budget. A fresh
+    // 20 MiB batch must lose one image, not the entire batch on the next turn.
+    let mib = 1024 * 1024;
+    let sizes = [5 * mib; 5];
+    let out = left_out(&sizes[..4], 0, 0);
+    assert_eq!(out, 1);
+    assert_eq!(left_out(&sizes[..4], 4, out), out);
+    assert_eq!(left_out(&sizes, 4, out), 4);
+    assert_eq!(left_out(&[17 * mib], 0, 0), 1);
+
+    // Even tiny results have a hard limit, and two full calls still fit.
+    assert_eq!(left_out(&[mib; 16], 0, 0), 0);
+    assert_eq!(left_out(&[1; 24], 0, 0), 8);
+    assert_eq!(left_out(&[1; 24], 24, 8), 8);
+    assert_eq!(left_out(&[1; 25], 24, 8), 14);
+}
+
+#[test]
 fn tool_result_images_serialize_across_all_four_protocols() {
     use crate::config::Model;
     use crate::message::{Assistant, UserKind};
@@ -605,7 +747,6 @@ fn tool_result_images_serialize_across_all_four_protocols() {
             kind: UserKind::Input,
             batch: 0,
             images: Vec::new(),
-            sender: None,
         },
         Entry::Assistant(Assistant {
             protocol: Protocol::Anthropic,
@@ -620,6 +761,7 @@ fn tool_result_images_serialize_across_all_four_protocols() {
             )],
             stop: StopReason::ToolUse,
             interrupted: false,
+            effort: None,
             metrics: None,
         }),
         Entry::ToolResult {
@@ -724,7 +866,6 @@ fn tool_result_images_serialize_across_all_four_protocols() {
             kind: UserKind::Input,
             batch: turn * 2,
             images: Vec::new(),
-            sender: None,
         });
         long_history.push(Entry::Assistant(Assistant {
             protocol: Protocol::Anthropic,
@@ -739,6 +880,7 @@ fn tool_result_images_serialize_across_all_four_protocols() {
             )],
             stop: StopReason::ToolUse,
             interrupted: false,
+            effort: None,
             metrics: None,
         }));
         long_history.push(Entry::ToolResult {
@@ -790,7 +932,6 @@ fn tool_result_images_serialize_across_all_four_protocols() {
             kind: UserKind::Input,
             batch: 0,
             images: Vec::new(),
-            sender: None,
         },
         Entry::Assistant(Assistant {
             protocol: Protocol::Anthropic,
@@ -815,6 +956,7 @@ fn tool_result_images_serialize_across_all_four_protocols() {
             ],
             stop: StopReason::ToolUse,
             interrupted: false,
+            effort: None,
             metrics: None,
         }),
         Entry::ToolResult {
@@ -850,6 +992,122 @@ fn tool_result_images_serialize_across_all_four_protocols() {
 }
 
 #[test]
+fn chat_session_header_is_stable_and_conversation_scoped() {
+    let provider = crate::config::Config::parse(
+        r#"
+[providers.chat]
+protocol = "openai-chat"
+base_url = "https://example.test/v1"
+model = "m"
+headers = { x-session-id = "{session_uuid}", x-static = "fixed" }
+extra_body = { max_tokens = 1024 }
+"#,
+    )
+    .unwrap()
+    .providers
+    .remove("chat")
+    .unwrap();
+    let render = |session_id| {
+        let request = build_request(
+            &provider,
+            Some("test"),
+            &RequestContext {
+                system: "",
+                history: &[],
+                tools: &[],
+                session_id,
+                max_output_tokens: 1024,
+            },
+        );
+        assert_eq!(request.url, "https://example.test/v1/chat/completions");
+        assert_eq!(request.body["max_tokens"], 1024);
+        assert!(request.body.get("max_completion_tokens").is_none());
+        let headers: std::collections::BTreeMap<_, _> = request.headers.into_iter().collect();
+        assert_eq!(headers["authorization"], "Bearer test");
+        assert_eq!(headers["x-static"], "fixed");
+        uuid::Uuid::parse_str(&headers["x-session-id"]).unwrap()
+    };
+    assert_eq!(render("one"), render("one"));
+    assert_ne!(render("one"), render("two"));
+}
+
+#[test]
+fn cache_features_fall_back_independently_without_overriding_custom_options() {
+    let mut p = crate::config::Config::parse(
+        r#"
+[providers.p]
+protocol = "openai-responses"
+base_url = "https://example.test/v1"
+model = "gpt-6.3-astra"
+"#,
+    )
+    .unwrap()
+    .providers
+    .remove("p")
+    .unwrap();
+    let (parser, _) = feed(
+        p.protocol,
+        &[json!({"type":"response.completed","response":{
+            "id":"resp_test", "usage":{"input_tokens":123},
+            "prompt_cache_diagnostics":{"type":"cache_miss","reason":"tools_changed"}
+        }})],
+    );
+    assert_eq!(
+        parser.usage().unwrap().cache_miss,
+        Some(CacheMiss::ToolsChanged)
+    );
+    let mut cache = ResponseCache::new(true);
+    cache.baseline = parser.response_id().map(str::to_owned);
+    let specs = crate::tools::specs();
+    let render = |p: &Provider, cache: &ResponseCache| {
+        build_request_with_cache(
+            p,
+            None,
+            &RequestContext {
+                system: "stable",
+                tools: &specs,
+                history: &[],
+                session_id: "test",
+                max_output_tokens: 100,
+            },
+            cache,
+        )
+        .body
+    };
+    let a = render(&p, &cache);
+    assert_eq!(
+        a["prompt_cache_options"]["comparison_response_id"],
+        "resp_test"
+    );
+    assert!(a.get("previous_response_id").is_none());
+    let error = |code, text| ProviderError::from_status(code, text, None, None);
+    assert!(!cache.rejected(&p, &a, &error(401, "bad allowed_tools")));
+    assert!(!cache.rejected(&p, &a, &error(400, "invalid model")));
+    assert!(cache.rejected(&p, &a, &error(400, "unknown prompt_cache_options")));
+    let b = render(&p, &cache);
+    assert!(b.get("prompt_cache_options").is_none());
+    assert_eq!(b["tool_choice"]["type"], "allowed_tools");
+    assert!(cache.rejected(&p, &b, &error(422, "unsupported allowed_tools")));
+    let c = render(&p, &cache);
+    assert!(c.get("tool_choice").is_none());
+    assert!(
+        c["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|t| t["name"] != "ask_user" && t["name"] != "reparent_session")
+    );
+    assert!(!cache.rejected(&p, &c, &error(422, "unsupported allowed_tools")));
+    p.extra_body
+        .insert("prompt_cache_options".into(), json!({"ttl":"12h"}));
+    let mut cache = ResponseCache::default();
+    cache.baseline = Some("resp_test".into());
+    let body = render(&p, &cache);
+    assert_eq!(body["prompt_cache_options"], json!({"ttl":"12h"}));
+    assert!(!cache.rejected(&p, &body, &error(400, "unknown prompt_cache_options")));
+}
+
+#[test]
 fn responses_reuse_session_instructions_before_history() {
     use crate::message::UserKind;
     let mut provider = crate::config::Config::parse(
@@ -869,7 +1127,6 @@ model = "gpt-6.3-astra"
         kind: UserKind::Input,
         batch: 0,
         images: vec![],
-        sender: None,
     };
     let history = [user("one"), user("two")];
     let render = |p: &Provider, n: usize, system: &str| {

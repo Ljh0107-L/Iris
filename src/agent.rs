@@ -2,7 +2,7 @@
 //! (steer and stop) can arrive at any moment.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Once};
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc::UnboundedSender;
@@ -20,28 +20,28 @@ use crate::message::{
     Assistant, Block, BlockBody, Entry, Image, Metrics, Outgoing, Protocol, StopReason, ToolCall,
     UserKind,
 };
+use crate::prompt;
 use crate::provider::{
     self, HttpRequest, Keep, Parser, RequestContext, Update, Usage, has_substance,
 };
 use crate::retry::{self, ErrorKind, ProviderError};
 use crate::store::Session;
 use crate::tasks::{self, Tasks};
-use crate::tools::{self, CallContext, ToolOutput, Toolbox, subagent};
+use crate::tools::{self, CallContext, ToolOutput, Toolbox};
 use crate::transport;
 
-pub const INTERRUPTED_NOTE: &str = "[The user interrupted the previous turn on purpose. A command you were waiting for was NOT stopped: it carries on in the background. Other calls that were under way may have run only partly. Do not take the interrupted work up again unless the user asks.]";
-const LAST_REPLY_NOTE: &str = "[This is the last reply you may make. Do not call tools: they will not run. Report what you have found or done and what is left.]";
-const OUT_OF_REPLIES: &str = "Not run: the limit of replies has been reached.";
+pub const INTERRUPTED_NOTE: &str = "[The user interrupted the previous turn. Act on their next correction or request to continue. Keep the interrupted task paused during unrelated questions and automatic wake-ups. Commands can continue in the background. Check what ran before repeating a call.]";
 const CUT_OFF_NOTE: &str = "[Your reply was cut off by the output limit. Continue from where it stopped. If you were writing a tool call, split the work into smaller calls.]";
 
 const MAX_CUT_OFF_CONTINUATIONS: u32 = 3;
 const MAX_PAUSE_CONTINUATIONS: u32 = 10;
 /// Consecutive failed automatic compactions before the breaker pauses them
-/// for the session (a manual /compact still works and resets the counter).
+/// for the session (manual compaction still works and resets the counter).
 const MAX_CONSECUTIVE_COMPACT_FAILURES: u32 = 3;
 
 /// The output limit is not lowered past this to make a request fit.
 const MIN_OUTPUT_TOKENS: u64 = 1024;
+const SUMMARY_OUTPUT_TOKENS: u64 = 4096;
 /// How long a Chat Completions stream may take to send usage after finishing.
 const TRAILING_USAGE_WAIT: Duration = Duration::from_secs(5);
 
@@ -57,10 +57,12 @@ enum SampleEnd {
     Failed(ProviderError),
 }
 
-struct Sample {
-    end: SampleEnd,
-    parser: Box<dyn Parser>,
-    metrics: Option<Metrics>,
+enum RequestKind<'a> {
+    Turn {
+        attempt: u32,
+        runner: &'a mut Runner,
+    },
+    Summary,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -75,6 +77,13 @@ pub enum CompactError {
     Failed(String),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CompactReason {
+    Manual,
+    LowSpace,
+    Overflow,
+}
+
 pub struct AgentOptions {
     pub provider: Provider,
     pub api_key: Option<String>,
@@ -85,6 +94,10 @@ pub struct AgentOptions {
 
 pub struct Agent {
     session: Session,
+    role: tools::Role,
+    response_cache: provider::ResponseCache,
+    /// Stable system prompt and tool schemas, included in reported usage but not history.
+    prefix_tokens: u64,
     provider: Provider,
     api_key: Option<String>,
     limits: Limits,
@@ -92,25 +105,10 @@ pub struct Agent {
     control: Control,
     toolbox: Arc<Toolbox>,
     events: UnboundedSender<Event>,
-    /// Set for a subagent: how it is named when it asks the user something.
-    from: Option<String>,
-    /// Sent in place of the session's id where a service groups cached
-    /// requests by it.
-    cache_key: Option<String>,
-    /// How many replies a subagent may make per task, and how many are left.
-    reply_limit: Option<u32>,
-    replies_left: u32,
-    reached_limit: bool,
-    /// Tool calls made by the turn under way.
-    turn_calls: usize,
-    /// True when the active turn was initiated or steered by a shared web visitor.
-    turn_from_web: bool,
     /// Consecutive failed automatic compactions; the breaker pauses auto-compact.
     compact_failures: u32,
     /// True once the active model has streamed some of its thinking in words.
     observed_thinking_stream: bool,
-    /// Of the request just made, until its reply is stored.
-    metrics: Option<Metrics>,
 }
 
 /// What going back would do or did.
@@ -129,103 +127,47 @@ impl Agent {
         control: Control,
         events: UnboundedSender<Event>,
     ) -> Result<Agent, String> {
+        Self::with_role(session, options, control, events, tools::Role::Standalone)
+    }
+
+    pub(crate) fn with_role(
+        mut session: Session,
+        options: AgentOptions,
+        control: Control,
+        events: UnboundedSender<Event>,
+        role: tools::Role,
+    ) -> Result<Agent, String> {
         let mut toolbox = Toolbox::new(
             session.meta.cwd.clone(),
             session.outputs_dir(),
             options.limits.tool_output_chars,
-            options.hidden_env.clone(),
+            options.hidden_env,
             options.provider.clone(),
         );
         toolbox.journal = Arc::new(Journal::new(session.dir().join("changes")));
         toolbox.skills = crate::skills::list(session.home(), &session.meta.cwd);
-        toolbox.parent = Some(subagent::Parent {
-            session_id: session.id().to_string(),
-            dir: session.dir().to_path_buf(),
-            system: session.meta.system.clone(),
-            tools: session.meta.tools.clone(),
-            no_folder: session.meta.no_folder,
-            instructions: session.meta.instructions.clone(),
-            limits: options.limits.clone(),
-            hidden_env: options.hidden_env.clone(),
-            depth: 0,
-        });
-        let agent = Self::build(session, options, control, events, toolbox, None)?;
-        // Each standalone child session there has been left a record.
-        let records = std::fs::read_dir(agent.session.dir().join("agents"));
-        let before = records.map_or(0, |entries| {
-            entries
-                .filter_map(Result::ok)
-                .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "jsonl"))
-                .count()
-        });
-        agent.toolbox.tasks.had_agents(before as u32);
-        Ok(agent)
-    }
+        toolbox.session_id = session.id().to_string();
 
-    /// A standalone child session: its changes and servers are the parent's.
-    pub(crate) fn child(
-        session: Session,
-        options: AgentOptions,
-        control: Control,
-        events: UnboundedSender<Event>,
-        parent: &Toolbox,
-        name: String,
-        depth: usize,
-    ) -> Result<Agent, String> {
-        let mut toolbox = Toolbox::new(
-            session.meta.cwd.clone(),
-            session.outputs_dir(),
-            options.limits.tool_output_chars,
-            options.hidden_env.clone(),
-            options.provider.clone(),
-        );
-        toolbox.journal = parent.journal.clone();
-        toolbox.mcp = parent.mcp.clone();
-        toolbox.skills = parent.skills.clone();
-        if depth < subagent::MAX_DEPTH {
-            toolbox.parent = Some(subagent::Parent {
-                session_id: session.id().to_string(),
-                dir: session.dir().to_path_buf(),
-                system: session.meta.system.clone(),
-                tools: session.meta.tools.clone(),
-                no_folder: session.meta.no_folder,
-                instructions: session.meta.instructions.clone(),
-                limits: options.limits.clone(),
-                hidden_env: options.hidden_env.clone(),
-                depth,
-            });
-        }
-        Self::build(session, options, control, events, toolbox, Some(name))
-    }
-
-    fn build(
-        session: Session,
-        options: AgentOptions,
-        control: Control,
-        events: UnboundedSender<Event>,
-        mut toolbox: Toolbox,
-        from: Option<String>,
-    ) -> Result<Agent, String> {
         let client = transport::client(&options.provider.base_url)?;
         toolbox.codex = session
             .meta
             .tools
             .iter()
-            .any(|tool| tool.name == "write_stdin");
+            .any(|tool| matches!(tool.name.as_str(), "write_stdin" | "apply_patch"));
         toolbox.set_model(options.provider.clone(), options.api_key.clone());
         toolbox.tasks = Arc::new(Tasks::new(
             control.clone(),
             events.clone(),
             Duration::from_millis(options.limits.check_in_ms),
         ));
+        let prefix_tokens = Self::refresh_tools(&mut session, &toolbox, role, &options.provider)?;
         let observed_thinking_stream =
             model_streams_thinking(session.history(), &options.provider.model);
         Ok(Agent {
-            cache_key: None,
-            reply_limit: None,
-            replies_left: 0,
-            reached_limit: false,
             session,
+            role,
+            response_cache: provider::ResponseCache::new(role == tools::Role::Child),
+            prefix_tokens,
             provider: options.provider,
             api_key: options.api_key,
             limits: options.limits,
@@ -233,13 +175,50 @@ impl Agent {
             control,
             toolbox: Arc::new(toolbox),
             events,
-            from,
-            turn_calls: 0,
-            turn_from_web: false,
             compact_failures: 0,
             observed_thinking_stream,
-            metrics: None,
         })
+    }
+
+    fn refresh_tools(
+        session: &mut Session,
+        toolbox: &Toolbox,
+        role: tools::Role,
+        provider: &Provider,
+    ) -> Result<u64, String> {
+        let set = if toolbox.codex {
+            tools::Toolset::Codex
+        } else {
+            tools::Toolset::Standard
+        };
+        // A fork can preserve the exact tools prefix while restricting the
+        // callable subset. The local execution gate must not trust the server.
+        let wire_role = if role == tools::Role::Child
+            && provider::ResponseCache::supported(provider)
+            && !provider.extra_body.contains_key("tool_choice")
+            && !provider.extra_body.contains_key("tools")
+            && session.meta.tools.iter().any(|t| t.name == "ask_user")
+        {
+            tools::Role::Root
+        } else {
+            role
+        };
+        let expected = tools::available(set, wire_role, provider, !toolbox.skills.is_empty());
+        session.sync_builtin_tools(&expected).map_err(storage)?;
+        let meta = &session.meta;
+        *crate::util::lock(&toolbox.offered) = Some(
+            meta.tools
+                .iter()
+                .filter(|t| {
+                    role != tools::Role::Child
+                        || !tools::NOT_FOR_CHILDREN.contains(&t.name.as_str())
+                })
+                .map(|t| t.name.clone())
+                .collect(),
+        );
+        Ok(compact::text_tokens(&meta.system)
+            + compact::text_tokens(&serde_json::to_string(&meta.tools).map_err(|e| e.to_string())?)
+            + 16 * meta.tools.len() as u64)
     }
 
     /// The MCP servers this conversation may call. Only before the first turn.
@@ -252,25 +231,6 @@ impl Agent {
             toolbox.mcp = Arc::new(mcp::Servers::new(servers, toolbox.cwd.clone(), hidden_env));
         }
         self
-    }
-
-    pub(crate) fn share_cache(&mut self, key: String) {
-        self.cache_key = Some(key);
-    }
-
-    /// Limits how many replies each task may take.
-    pub(crate) fn limit_replies(&mut self, limit: u32) {
-        self.reply_limit = Some(limit);
-        self.renew_replies();
-    }
-
-    pub(crate) fn renew_replies(&mut self) {
-        self.replies_left = self.reply_limit.unwrap_or(0);
-        self.reached_limit = false;
-    }
-
-    pub(crate) fn reached_limit(&self) -> bool {
-        self.reached_limit
     }
 
     pub fn session(&self) -> &Session {
@@ -295,6 +255,7 @@ impl Agent {
         };
         if what.conversation {
             self.session.rewind(before).map_err(|e| e.to_string())?;
+            self.response_cache.baseline = None;
             self.emit(Event::History {
                 entries: self.session.stamped(),
             });
@@ -319,7 +280,18 @@ impl Agent {
         provider: Provider,
         api_key: Option<String>,
     ) -> Result<(), String> {
-        self.client = transport::client(&provider.base_url)?;
+        let client = transport::client(&provider.base_url)?;
+        self.prefix_tokens =
+            Self::refresh_tools(&mut self.session, &self.toolbox, self.role, &provider)?;
+        if self.provider.base_url != provider.base_url
+            || self.provider.protocol != provider.protocol
+            || self.provider.model != provider.model
+            || self.api_key != api_key
+            || self.provider.headers != provider.headers
+        {
+            self.response_cache = provider::ResponseCache::new(self.role == tools::Role::Child);
+        }
+        self.client = client;
         self.toolbox.set_model(provider.clone(), api_key.clone());
         self.observed_thinking_stream =
             model_streams_thinking(self.session.history(), &provider.model);
@@ -348,16 +320,10 @@ impl Agent {
                     self.run_shell(message.text).await;
                     continue;
                 }
-                // A round Iris started itself, not the one that set or
-                // resumed the goal.
-                let continuation =
-                    message.goal && self.control.goal().is_some_and(|goal| goal.rounds > 0);
-                let end = self.run_turn(Some(message)).await;
-                self.after_turn(end, continuation);
+                self.run_turn(Some(message)).await;
             } else if self.control.begin_wake() {
                 // Nothing from the user: news of background tasks.
-                let end = self.run_turn(None).await;
-                self.after_turn(end, false);
+                self.run_turn(None).await;
             } else {
                 break;
             }
@@ -372,47 +338,7 @@ impl Agent {
         self.emit(Event::Idle);
     }
 
-    fn after_turn(&mut self, end: Option<TurnEnd>, continuation: bool) {
-        match end {
-            Some(TurnEnd::Completed) => self.control.continue_goal(
-                continuation,
-                self.turn_calls,
-                self.toolbox.tasks.waiting(),
-            ),
-            Some(TurnEnd::Stopped) => self.control.pause_goal("You stopped the turn."),
-            None => self.control.pause_goal("The turn ended with an error."),
-        }
-    }
-
-    /// Runs until there is nothing left to do or to wait for: for a run that
-    /// nobody will come back to, such as a subagent's.
-    pub async fn run_until_settled(&mut self) {
-        let mut changes = self.control.watch_pending();
-        loop {
-            self.run_pending().await;
-            loop {
-                if self.reached_limit {
-                    return;
-                }
-                if self.control.has_pending() || self.control.wake_due() {
-                    break;
-                }
-                if self.control.is_held()
-                    || self.control.wakes_exhausted()
-                    || !self.toolbox.tasks.waiting()
-                {
-                    return;
-                }
-                if changes.changed().await.is_err() {
-                    return;
-                }
-            }
-        }
-    }
-
-    /// How the turn ended; `None` if it failed.
-    async fn run_turn(&mut self, message: Option<Outgoing>) -> Option<TurnEnd> {
-        self.turn_calls = 0;
+    async fn run_turn(&mut self, message: Option<Outgoing>) {
         self.toolbox.reset_search_failures();
         let stop = self.control.begin_turn();
         // The interface hears about a stop at once, not when cleanup is done.
@@ -429,26 +355,25 @@ impl Agent {
             Ok(()) => self.turn_loop(&stop).await,
             Err(error) => Err(error),
         };
-        let end = match result {
-            Ok(end) => {
-                if end == TurnEnd::Stopped
-                    && let Err(error) =
-                        self.append_user(self.interrupted_note(), UserKind::Interrupted, Vec::new())
+        match result {
+            Ok(TurnEnd::Stopped) => {
+                if let Err(error) =
+                    self.append_user(self.interrupted_note(), UserKind::Interrupted, Vec::new())
                 {
                     self.emit(Event::Error { text: error });
                 }
-                Some(end)
             }
-            Err(error) => {
-                self.emit(Event::Error { text: error });
-                None
-            }
-        };
+            Ok(TurnEnd::Completed) => {}
+            Err(text) => self.emit(Event::Error { text }),
+        }
+        self.end_turn(&stopped);
+    }
+
+    fn end_turn(&self, stopped: &StopReport) {
         self.control.end_turn();
         // The watcher may not have run yet: report before the turn is over.
         stopped.send();
         self.emit(Event::TurnEnd);
-        end
     }
 
     /// Runs a command the user typed and records it, so the model can see
@@ -464,28 +389,22 @@ impl Agent {
             summary: command.clone(),
         });
         let context = CallContext {
-            toolbox: self.toolbox.clone(),
             // Messages sent meanwhile do not move this command aside.
             control: Control::default(),
-            stop,
-            events: self.events.clone(),
-            from: None,
-            from_web: false,
+            ..self.call_context(&stop)
         };
         let output = tools::run_user_command(&command, &id, &context).await;
+        let text = format!("I ran this command myself:\n$ {command}\n{}", output.output);
         self.emit(Event::ToolEnd {
             id,
             name: "shell".into(),
             is_error: output.is_error,
-            output: output.output.clone(),
+            output: output.output,
         });
-        let text = format!("I ran this command myself:\n$ {command}\n{}", output.output);
         if let Err(error) = self.append_user(text, UserKind::Shell, Vec::new()) {
             self.emit(Event::Error { text: error });
         }
-        self.control.end_turn();
-        stopped.send();
-        self.emit(Event::TurnEnd);
+        self.end_turn(&stopped);
     }
 
     /// What the model is told after a stop, with what is still running.
@@ -505,26 +424,25 @@ impl Agent {
         if notices.is_empty() {
             return Ok(());
         }
-        self.append_user(tasks::message(&notices), UserKind::Task, Vec::new())
+        self.append_user(tasks::message(&notices), UserKind::Task, Vec::new())?;
+        crate::inbox::forget(self.session.dir(), &notices);
+        Ok(())
     }
 
     fn start_turn(&mut self, message: Option<Outgoing>) -> Result<(), String> {
-        self.turn_from_web = false;
         self.check_instructions()?;
         self.check_models()?;
+        self.check_session_rules()?;
         let Some(message) = message else {
             return Ok(());
         };
-        if message.from_web {
-            self.turn_from_web = true;
-        }
-        let text = message.text.clone();
-        let kind = if message.goal {
-            UserKind::Goal
-        } else {
-            UserKind::Input
-        };
-        self.append_user_with_sender(message.text, kind, message.images, message.sender)?;
+        self.deliver_message(message, UserKind::Input)
+    }
+
+    fn deliver_message(&mut self, message: Outgoing, kind: UserKind) -> Result<(), String> {
+        let kind = message.kind(kind);
+        let text = message.text;
+        self.append_user(text.clone(), kind, message.images)?;
         if kind == UserKind::Input {
             self.push_skill_hint(&text)?;
         }
@@ -545,7 +463,55 @@ impl Agent {
         for skill in relevant {
             hint.push_str(&format!("\n- {}: {}", skill.name, skill.description));
         }
-        self.append_user(hint, UserKind::Notice, Vec::new())?;
+        self.append_user(hint, UserKind::Notice, Vec::new())
+    }
+
+    // Keep cached prefixes stable for existing conversations. Reconstruct
+    // effective rules after compaction rather than trusting an LLM summary.
+    fn rules_update(&self) -> Option<String> {
+        prompt::update(
+            &self.session.meta.system,
+            self.toolbox.codex,
+            self.role != tools::Role::Standalone,
+        )
+    }
+
+    fn check_session_rules(&mut self) -> Result<(), String> {
+        let told = |session: &Session, tag: &str| {
+            session.history().iter().any(|e| {
+                matches!(e,
+            Entry::User { text,kind:UserKind::Notice | UserKind::Summary,.. } if text.contains(tag))
+            })
+        };
+        // A session can move between CLI and desktop more than once. Compare
+        // against the latest effective rules, not any matching past notice.
+        let effective = self
+            .session
+            .history()
+            .iter()
+            .rev()
+            .find_map(|entry| match entry {
+                Entry::User {
+                    text,
+                    kind: UserKind::Notice | UserKind::Summary,
+                    ..
+                } => prompt::updated_rules(text),
+                _ => None,
+            })
+            .unwrap_or(&self.session.meta.system);
+        if let Some(note) = prompt::update(
+            effective,
+            self.toolbox.codex,
+            self.role != tools::Role::Standalone,
+        ) {
+            self.append_user(note, UserKind::Notice, Vec::new())?;
+        }
+        if self.role != tools::Role::Standalone
+            && prompt::has_old_session_rules(&self.session.meta.system)
+            && !told(&self.session, prompt::SESSION_RULES_TAG)
+        {
+            self.append_user(prompt::session_rules_notice(), UserKind::Notice, Vec::new())?;
+        }
         Ok(())
     }
 
@@ -567,8 +533,7 @@ impl Agent {
         }
         let note = crate::prompt::models_updated_notice(&current);
         self.append_user(note, UserKind::Notice, Vec::new())?;
-        self.session.set_known_models(current).map_err(storage)?;
-        Ok(())
+        self.session.set_known_models(current).map_err(storage)
     }
 
     /// Instruction files that changed are told to the model as a new message:
@@ -608,51 +573,33 @@ impl Agent {
         kind: UserKind,
         images: Vec<Image>,
     ) -> Result<(), String> {
-        self.append_user_with_sender(text, kind, images, None)
-    }
-
-    fn append_user_with_sender(
-        &mut self,
-        text: String,
-        kind: UserKind,
-        images: Vec<Image>,
-        sender: Option<String>,
-    ) -> Result<(), String> {
         let batch = self.session.batch();
         self.append(Entry::User {
             text,
             kind,
             batch,
             images,
-            sender,
         })
     }
 
     fn deliver_steers(&mut self) -> Result<(), String> {
         for message in self.control.take_steers() {
-            if message.from_web {
-                self.turn_from_web = true;
-            }
-            let text = message.text.clone();
-            self.append_user_with_sender(
-                message.text,
-                UserKind::Steer,
-                message.images,
-                message.sender,
-            )?;
-            self.emit(Event::UserDelivered {
-                text,
-                kind: UserKind::Steer,
-            });
+            self.deliver_message(message, UserKind::Steer)?;
         }
         Ok(())
     }
 
-    fn needs_compaction(&self) -> bool {
-        let window = self.provider.context_window;
-        let reserve = self.provider.max_output_tokens.min(window / 4);
-        compact::next_request_tokens(self.session.history(), self.session.last_input_tokens())
-            > window.saturating_sub(reserve)
+    fn input_tokens(&self) -> u64 {
+        let reported = self.session.last_input_tokens();
+        if reported == 0 {
+            self.prefix_tokens + compact::estimate_tokens(self.session.history())
+        } else {
+            compact::next_request_tokens(self.session.history(), reported)
+        }
+    }
+
+    fn capacity(&self) -> u64 {
+        compact::capacity(self.provider.context_window)
     }
 
     /// Moves to a newly chosen model, returning its output limit.
@@ -681,22 +628,23 @@ impl Agent {
             if let Some(limit) = self.take_target()? {
                 max_output = limit;
             }
-            if let Some(why) = self.control.refused() {
-                return Err(why);
-            }
+            let available = self.capacity().saturating_sub(self.input_tokens());
+            // Very large output settings must not force compaction of every short turn.
+            // The actual request below is always capped, even after a failed compaction.
+            let reserve = max_output.min(self.capacity().saturating_sub(self.prefix_tokens) / 2);
             if !compacted
                 && self.compact_failures < MAX_CONSECUTIVE_COMPACT_FAILURES
-                && self.needs_compaction()
+                && (available == 0 || available < reserve)
             {
                 compacted = true;
-                match self.compact_history(stop, true).await {
+                match self.compact_history(stop, CompactReason::LowSpace).await {
                     Ok(()) => continue,
                     Err(CompactError::Stopped) => return Ok(TurnEnd::Stopped),
                     Err(CompactError::Failed(error)) => {
                         self.compact_failures += 1;
                         if self.compact_failures >= MAX_CONSECUTIVE_COMPACT_FAILURES {
                             self.notice(format!(
-                                "Automatic compaction failed {MAX_CONSECUTIVE_COMPACT_FAILURES} times in a row ({error}); I will not try it again this session. Use /compact to retry by hand."
+                                "Automatic compaction failed {MAX_CONSECUTIVE_COMPACT_FAILURES} times in a row ({error}); I will not try it again this session."
                             ));
                         } else {
                             self.notice(format!("Could not compact the conversation: {error}"));
@@ -705,136 +653,109 @@ impl Agent {
                 }
             }
 
-            let mut last_reply = false;
-            if self.reply_limit.is_some() {
-                if self.replies_left == 0 {
-                    return Ok(TurnEnd::Completed);
-                }
-                self.replies_left -= 1;
-                if self.replies_left == 0 {
-                    last_reply = true;
-                    self.reached_limit = true;
-                    self.append_user(LAST_REPLY_NOTE.into(), UserKind::Notice, Vec::new())?;
-                }
-            }
-            if self.toolbox.parent.is_some() {
-                // A fork starts from exactly what this request sends.
-                self.toolbox.set_sent(
-                    self.session.history().to_vec(),
-                    self.session.instructions().to_string(),
-                );
+            let decode = available
+                .min(max_output)
+                .min(self.provider.max_output_tokens);
+            if decode == 0 {
+                return Err("No output space remains in this model's context. Try compacting the conversation or switching to a model with a larger context window.".into());
             }
 
+            // A fork starts from exactly what this request sends: it ends
+            // before the reply now asked for.
+            let next_id = self.session.next_id();
+            self.toolbox.set_request_entry(next_id);
+
             // File changes made from here on come after everything so far.
-            if self.from.is_none() {
-                self.toolbox.journal.set_anchor(self.session.next_id());
-            }
+            self.toolbox.journal.set_anchor(next_id);
             let mut runner = Runner::new(self.call_context(stop));
-            runner.refuse = last_reply.then_some(OUT_OF_REPLIES);
-            let sample = self.sample(stop, max_output, failures, &mut runner).await;
-            if let Some(usage) = sample.parser.usage()
-                && (usage.input > 0 || usage.output > 0)
+            let request = self.request(self.session.history(), decode, false);
+            let kind = RequestKind::Turn {
+                attempt: failures,
+                runner: &mut runner,
+            };
+            let (end, mut reply) = self.sample(stop, &request, kind).await?;
+            if let SampleEnd::Failed(error) = &end
+                && !has_substance(&reply.blocks)
+                && self
+                    .response_cache
+                    .rejected(&self.provider, &request.body, error)
             {
-                self.record_usage(usage, true)?;
+                continue;
             }
-            self.metrics = sample.metrics;
-            let slots = sample.parser.slots();
-            match sample.end {
+            drop(request);
+            let reason = reply.stop;
+            match end {
                 SampleEnd::Complete => {
-                    let reason = sample.parser.stop();
-                    let mut blocks = slots.collect(Keep::All);
                     if reason == StopReason::MaxTokens {
                         // A call whose arguments never finished must not stay.
-                        blocks.retain(|block| {
+                        reply.blocks.retain(|block| {
                             block
                                 .as_tool_call()
                                 .is_none_or(|call| call.parsed().is_ok())
                         });
-                        while blocks.last().is_some_and(Block::is_thinking) {
-                            blocks.pop();
+                        while reply.blocks.last().is_some_and(Block::is_thinking) {
+                            reply.blocks.pop();
                         }
                     }
-                    let expects_content =
-                        matches!(reason, StopReason::EndTurn | StopReason::ToolUse);
-                    if expects_content && !has_substance(&blocks) {
-                        let error = ProviderError::transient("the server returned an empty reply");
-                        match self
-                            .recover(error, &mut failures, &mut max_output, &mut compacted, stop)
-                            .await?
-                        {
-                            Some(end) => return Ok(end),
-                            None => continue,
-                        }
-                    }
-                    failures = 0;
                     compacted = false;
-                    let calls = self.keep_reply(blocks, reason, false, runner).await?;
-                    match reason {
-                        StopReason::MaxTokens if calls == 0 => {
-                            cut_offs += 1;
-                            if cut_offs <= MAX_CUT_OFF_CONTINUATIONS {
-                                self.notice("The reply hit the output limit; continuing.");
-                                self.append_user(
-                                    CUT_OFF_NOTE.into(),
-                                    UserKind::Notice,
-                                    Vec::new(),
-                                )?;
-                                continue;
-                            }
-                            self.notice("The reply keeps hitting the output limit.");
-                        }
-                        StopReason::Pause => {
-                            pauses += 1;
-                            if pauses <= MAX_PAUSE_CONTINUATIONS {
-                                continue;
-                            }
-                        }
-                        StopReason::Refusal => self.notice("The model declined to continue."),
-                        // Whether to go on depends on the calls, not the stop reason.
-                        _ if calls > 0 => continue,
-                        _ => {}
-                    }
-                    if stop.is_cancelled() {
-                        return Ok(TurnEnd::Stopped);
-                    }
-                    if self.control.try_end_turn() {
-                        return Ok(TurnEnd::Completed);
-                    }
+                    max_output = self.provider.max_output_tokens;
                 }
                 SampleEnd::Cut(signal) => {
-                    let blocks = slots.collect(Keep::FinishedAndText);
-                    if has_substance(&blocks) {
-                        self.keep_reply(blocks, StopReason::Cut, true, runner)
-                            .await?;
+                    if has_substance(&reply.blocks) {
+                        self.keep_reply(reply, runner).await?;
                     }
                     failures = 0;
                     if signal == Signal::Stop {
                         return Ok(TurnEnd::Stopped);
                     }
+                    continue;
                 }
-                SampleEnd::Failed(error) if slots.has_finished_content() => {
-                    // Sending the request again could run the same call twice.
-                    let blocks = slots.collect(Keep::Finished);
-                    let calls = self
-                        .keep_reply(blocks, StopReason::Cut, true, runner)
-                        .await?;
-                    self.notice(format!("The reply may be incomplete: {}", error.message));
-                    failures = 0;
-                    if stop.is_cancelled() {
-                        return Ok(TurnEnd::Stopped);
+                SampleEnd::Failed(error) if !has_substance(&reply.blocks) => {
+                    if error.kind == ErrorKind::Overflow {
+                        max_output = decode;
                     }
-                    if calls == 0 && self.control.try_end_turn() {
-                        return Ok(TurnEnd::Completed);
-                    }
-                }
-                SampleEnd::Failed(error) => {
                     if let Some(end) = self
                         .recover(error, &mut failures, &mut max_output, &mut compacted, stop)
                         .await?
                     {
                         return Ok(end);
                     }
+                    continue;
                 }
+                // Sending the request again could run the same call twice.
+                SampleEnd::Failed(_) => {}
+            }
+            failures = 0;
+            let calls = self.keep_reply(reply, runner).await?;
+            if let SampleEnd::Failed(error) = end {
+                self.notice(format!("The reply may be incomplete: {}", error.message));
+            }
+            match reason {
+                StopReason::MaxTokens if calls == 0 => {
+                    cut_offs += 1;
+                    if cut_offs <= MAX_CUT_OFF_CONTINUATIONS {
+                        self.notice("The reply hit the output limit; continuing.");
+                        self.append_user(CUT_OFF_NOTE.into(), UserKind::Notice, Vec::new())?;
+                        continue;
+                    }
+                    self.notice("The reply keeps hitting the output limit.");
+                }
+                StopReason::Pause => {
+                    pauses += 1;
+                    if pauses <= MAX_PAUSE_CONTINUATIONS {
+                        continue;
+                    }
+                }
+                StopReason::Refusal => self.notice("The model declined to continue."),
+                // Whether to go on depends on the calls, not the stop reason.
+                _ if calls > 0 => continue,
+                _ => {}
+            }
+            if stop.is_cancelled() {
+                return Ok(TurnEnd::Stopped);
+            }
+            if self.control.try_end_turn() {
+                return Ok(TurnEnd::Completed);
             }
         }
     }
@@ -852,7 +773,8 @@ impl Agent {
         match error.kind {
             ErrorKind::Fatal => Err(error.message),
             ErrorKind::Overflow => {
-                if error.message.contains("max_tokens") && *max_output > MIN_OUTPUT_TOKENS {
+                if (error.mentions_output_limit() || *compacted) && *max_output > MIN_OUTPUT_TOKENS
+                {
                     *max_output = (*max_output / 2).max(MIN_OUTPUT_TOKENS);
                     self.notice(format!(
                         "Lowering the output limit to {max_output} so the request fits."
@@ -863,8 +785,11 @@ impl Agent {
                     return Err(error.message);
                 }
                 *compacted = true;
-                match self.compact_history(stop, true).await {
-                    Ok(()) => Ok(None),
+                match self.compact_history(stop, CompactReason::Overflow).await {
+                    Ok(()) => {
+                        *max_output = self.provider.max_output_tokens;
+                        Ok(None)
+                    }
                     Err(CompactError::Stopped) => Ok(Some(TurnEnd::Stopped)),
                     Err(CompactError::Failed(reason)) => {
                         self.compact_failures += 1;
@@ -876,23 +801,12 @@ impl Agent {
                 }
             }
             ErrorKind::Transient => {
-                *failures += 1;
-                if *failures > self.limits.max_retries {
-                    return Err(format!(
-                        "gave up after {} retries: {}",
-                        self.limits.max_retries, error.message
-                    ));
-                }
-                if let Ok(fresh) = transport::client(&self.provider.base_url) {
-                    self.client = fresh;
-                }
-                let wait = retry::delay(&self.limits, *failures, &error);
-                self.emit(Event::Retry {
-                    reason: error.message,
-                    attempt: *failures,
-                    max: self.limits.max_retries,
-                    delay_ms: wait.as_millis() as u64,
-                });
+                let wait = self.schedule_retry(failures, error).map_err(|message| {
+                    format!(
+                        "gave up after {} retries: {message}",
+                        self.limits.max_retries
+                    )
+                })?;
                 tokio::select! {
                     biased;
                     _ = stop.cancelled() => Ok(Some(TurnEnd::Stopped)),
@@ -902,6 +816,28 @@ impl Agent {
                 }
             }
         }
+    }
+
+    fn schedule_retry(
+        &mut self,
+        failures: &mut u32,
+        error: ProviderError,
+    ) -> Result<Duration, String> {
+        *failures += 1;
+        if *failures > self.limits.max_retries {
+            return Err(error.message);
+        }
+        if let Ok(fresh) = transport::client(&self.provider.base_url) {
+            self.client = fresh;
+        }
+        let wait = retry::delay(&self.limits, *failures, &error);
+        self.emit(Event::Retry {
+            reason: error.message,
+            attempt: *failures,
+            max: self.limits.max_retries,
+            delay_ms: wait.as_millis() as u64,
+        });
+        Ok(wait)
     }
 
     fn record_usage(&mut self, usage: Usage, context: bool) -> Result<(), String> {
@@ -929,31 +865,12 @@ impl Agent {
 
     /// Stores the reply, then the results of its calls in call order.
     /// Returns how many calls it made.
-    async fn keep_reply(
-        &mut self,
-        blocks: Vec<Block>,
-        stop: StopReason,
-        interrupted: bool,
-        runner: Runner,
-    ) -> Result<usize, String> {
-        let calls: Vec<ToolCall> = blocks
-            .iter()
-            .filter_map(Block::as_tool_call)
-            .cloned()
-            .collect();
-        let metrics = self.metrics.take();
-        if !blocks.is_empty() {
-            self.append(Entry::Assistant(Assistant {
-                protocol: self.provider.protocol,
-                model: self.provider.model.clone(),
-                blocks,
-                stop,
-                interrupted,
-                metrics,
-            }))?;
+    async fn keep_reply(&mut self, reply: Assistant, runner: Runner) -> Result<usize, String> {
+        let calls: Vec<ToolCall> = reply.tool_calls().cloned().collect();
+        if !reply.blocks.is_empty() {
+            self.append(Entry::Assistant(reply))?;
         }
         let count = calls.len();
-        self.turn_calls += count;
         let results = runner.finish(calls).await;
         for (protocol, model, usage) in self.toolbox.take_spending() {
             self.session
@@ -981,67 +898,73 @@ impl Agent {
             control: self.control.clone(),
             stop: stop.clone(),
             events: self.events.clone(),
-            from: self.from.clone(),
-            from_web: self.turn_from_web,
         }
     }
 
-    fn request(&self, history: &[Entry], max_output: u64) -> HttpRequest {
-        provider::build_request(
+    fn request(&self, history: &[Entry], max_output: u64, plain_summary: bool) -> HttpRequest {
+        provider::build_request_with_cache(
             &self.provider,
             self.api_key.as_deref(),
             &RequestContext {
                 system: &self.session.meta.system,
-                tools: &self.session.meta.tools,
+                tools: if plain_summary {
+                    &[]
+                } else {
+                    &self.session.meta.tools
+                },
                 history,
-                session_id: self.cache_key.as_deref().unwrap_or(self.session.id()),
+                session_id: self.session.id(),
                 max_output_tokens: max_output,
             },
+            &self.response_cache,
         )
     }
 
-    /// One request. Calls start running as soon as the model finishes them.
+    /// A turn streams updates and starts calls as they finish. A summary
+    /// neither runs tools nor yields to steering, and gets the full first wait.
     async fn sample(
         &mut self,
         stop: &CancellationToken,
-        max_output: u64,
-        attempt: u32,
-        runner: &mut Runner,
-    ) -> Sample {
-        let request = self.request(self.session.history(), max_output);
+        request: &HttpRequest,
+        kind: RequestKind<'_>,
+    ) -> Result<(SampleEnd, Assistant), String> {
         let number = self.session.mark_sent();
-        self.emit(Event::Request { number });
-        let control = self.control.clone();
+        let heavy = heavy_thinking(&self.provider);
+        let thinking = self.observed_thinking_stream;
+        let (first_token, mut runner) = match kind {
+            RequestKind::Turn { attempt, runner } => {
+                self.emit(Event::Request { number });
+                (
+                    self.limits.first_token_timeout(heavy, thinking, attempt),
+                    Some(runner),
+                )
+            }
+            RequestKind::Summary => (self.limits.idle_timeout(), None),
+        };
+        let turn = runner.is_some();
+        let timeouts = StreamTimeouts {
+            first_token,
+            stream_idle: self.limits.stream_idle_timeout(heavy, thinking),
+        };
         let interrupted = async {
             tokio::select! {
                 biased;
                 _ = stop.cancelled() => Signal::Stop,
-                _ = control.steered() => Signal::Steer,
+                _ = self.control.steered(), if turn => Signal::Steer,
             }
         };
-        tokio::pin!(interrupted);
         let mut parser = provider::parser(self.provider.protocol);
         let sent = Instant::now();
         let (mut first, mut thought) = (None, false);
-        let heavy = heavy_thinking(&self.provider);
-        let timeouts = StreamTimeouts {
-            first_token: self.limits.first_token_timeout(
-                heavy,
-                self.observed_thinking_stream,
-                attempt,
-            ),
-            stream_idle: self
-                .limits
-                .stream_idle_timeout(heavy, self.observed_thinking_stream),
-        };
-        let end = stream_reply(
+        let mut end = stream_reply(
             &self.client,
-            &request,
+            request,
             timeouts,
             self.provider.protocol,
             parser.as_mut(),
             interrupted,
             |update| {
+                let Some(runner) = &mut runner else { return };
                 first.get_or_insert_with(|| sent.elapsed());
                 match update {
                     Update::Text(text) => self.emit(Event::TextDelta { text }),
@@ -1057,10 +980,12 @@ impl Agent {
             },
         )
         .await;
-        if thought {
-            self.observed_thinking_stream = true;
+        self.observed_thinking_stream |= thought;
+        if turn && matches!(end, SampleEnd::Complete) {
+            self.response_cache.baseline = parser.response_id().map(str::to_owned);
         }
-        let metrics = parser.usage().map(|usage| Metrics {
+        let usage = parser.usage();
+        let metrics = usage.filter(|_| turn).map(|usage| Metrics {
             input: usage.input,
             cached: usage.cached,
             output: usage.output,
@@ -1069,18 +994,47 @@ impl Agent {
             total_ms: sent.elapsed().as_millis() as u64,
             thought,
         });
-        Sample {
-            end,
-            parser,
-            metrics,
+        if let Some(usage) = usage.filter(|u| u.input > 0 || u.output > 0) {
+            // A compaction request does not describe the conversation's size.
+            self.record_usage(usage, turn)?;
         }
+        let slots = parser.slots();
+        let (reason, blocks) = match end {
+            SampleEnd::Complete => (parser.stop(), slots.collect(Keep::All)),
+            SampleEnd::Cut(_) => (StopReason::Cut, slots.collect(Keep::FinishedAndText)),
+            SampleEnd::Failed(_) if turn && slots.has_finished_content() => {
+                (StopReason::Cut, slots.collect(Keep::Finished))
+            }
+            SampleEnd::Failed(_) => (StopReason::Cut, Vec::new()),
+        };
+        if turn
+            && matches!(reason, StopReason::EndTurn | StopReason::ToolUse)
+            && !has_substance(&blocks)
+        {
+            end = SampleEnd::Failed(ProviderError::transient(
+                "the server returned an empty reply",
+            ));
+        }
+        let reply = Assistant {
+            protocol: self.provider.protocol,
+            model: self.provider.model.clone(),
+            effort: self
+                .response_cache
+                .effort(&self.provider)
+                .map(str::to_owned),
+            blocks,
+            stop: reason,
+            interrupted: !matches!(end, SampleEnd::Complete),
+            metrics,
+        };
+        Ok((end, reply))
     }
 
     /// Manual compaction while nothing is running. Messages sent meanwhile
     /// become the next turn.
     pub async fn compact_now(&mut self) -> Result<(), CompactError> {
         let stop = self.control.begin_turn();
-        let result = self.compact_history(&stop, false).await;
+        let result = self.compact_history(&stop, CompactReason::Manual).await;
         self.control.end_turn();
         result
     }
@@ -1090,18 +1044,29 @@ impl Agent {
     async fn compact_history(
         &mut self,
         stop: &CancellationToken,
-        mid_task: bool,
+        reason: CompactReason,
     ) -> Result<(), CompactError> {
         if self.session.history().is_empty() {
             return Err(CompactError::Failed("there is nothing to compact".into()));
         }
         self.take_target().map_err(CompactError::Failed)?;
-        if let Some(why) = self.control.refused() {
-            return Err(CompactError::Failed(why));
-        }
         self.emit(Event::CompactStart);
-        let result = self.summarize(stop).await.and_then(|summary| {
+        let result = self.summarize(stop, reason).await.and_then(|mut summary| {
+            if let Some(update) = self.rules_update() {
+                summary.push_str("\n\n");
+                summary.push_str(&update);
+            }
+            if self.role == tools::Role::Child {
+                summary.push_str("\nYou are a child session. Send results or blockers via send_message to parent.");
+            }
+            let models = self.session.known_models();
+            if self.role != tools::Role::Standalone && models != prompt::parse_models_from_system(&self.session.meta.system) {
+                summary.push_str("\n\n");
+                summary.push_str(&prompt::models_updated_notice(models));
+            }
             let instructions = self.session.instructions();
+            let room = self.capacity().saturating_sub(self.prefix_tokens);
+            let reserve = self.provider.max_output_tokens.min(room / 2);
             let entry = compact::summary_entry(
                 self.session.history(),
                 &summary,
@@ -1109,18 +1074,20 @@ impl Agent {
                     instructions: (instructions != self.session.meta.instructions)
                         .then_some(instructions),
                     tasks: self.toolbox.tasks.running_lines(),
-                    goal: self
-                        .control
-                        .goal()
-                        .filter(|goal| goal.status == crate::goal::Status::Active)
-                        .map(|goal| goal.text),
-                    mid_task,
+                    mid_task: reason != CompactReason::Manual,
                 },
                 self.session.batch(),
+                room - reserve,
             );
+            if compact::estimate_tokens(std::slice::from_ref(&entry)) >= room {
+                return Err(CompactError::Failed(
+                    "The summary and active instructions leave no room for a reply. Original history kept; choose a larger context window.".into()
+                ));
+            }
             self.session
                 .compact(vec![entry])
                 .map_err(|error| CompactError::Failed(storage(error)))?;
+            self.response_cache.baseline = None;
             self.emit(Event::History {
                 entries: self.session.stamped(),
             });
@@ -1134,10 +1101,33 @@ impl Agent {
         result
     }
 
-    async fn summarize(&mut self, stop: &CancellationToken) -> Result<String, CompactError> {
+    async fn summarize(
+        &mut self,
+        stop: &CancellationToken,
+        reason: CompactReason,
+    ) -> Result<String, CompactError> {
         let mut failures = 0u32;
-        // Set once the conversation no longer fits as it is.
-        let mut text_budget: Option<usize> = None;
+        let capacity = self.capacity();
+        let room = capacity.saturating_sub(self.prefix_tokens);
+        let mut decode = self
+            .provider
+            .max_output_tokens
+            .min(SUMMARY_OUTPUT_TOKENS)
+            .min(room / 4);
+        if decode == 0 {
+            return Err(CompactError::Failed("System instructions and tools leave no room for a summary. Choose a larger context window.".into()));
+        }
+        let prompt = compact::text_tokens(compact::PROMPT) + 16;
+        let system = compact::text_tokens(&self.session.meta.system);
+        // Preserve the cacheable prefix when it fits. Otherwise summarize a bounded
+        // transcript with no tool schemas, without first sending a known oversized request.
+        let plain_limit = capacity
+            .saturating_sub(system + prompt + decode + 64)
+            .saturating_mul(2) as usize;
+        let mut text_budget = (reason == CompactReason::Overflow
+            || self.input_tokens().saturating_add(prompt + decode) > capacity)
+            .then_some(plain_limit);
+        let transcript = std::cell::OnceCell::new();
         loop {
             if stop.is_cancelled() {
                 return Err(CompactError::Stopped);
@@ -1148,7 +1138,6 @@ impl Agent {
                 kind: UserKind::Notice,
                 batch,
                 images: Vec::new(),
-                sender: None,
             };
             // Normally the request only appends to what was already sent.
             let history = match text_budget {
@@ -1157,62 +1146,55 @@ impl Agent {
                     history.push(ask(compact::PROMPT.into()));
                     history
                 }
-                Some(budget) => vec![ask(format!(
-                    "{}\n\n# The conversation\n\n{}",
-                    compact::PROMPT,
-                    compact::transcript(self.session.history(), budget)
-                ))],
+                Some(budget) => {
+                    let full = transcript
+                        .get_or_init(|| compact::transcript(self.session.history(), plain_limit));
+                    let excerpt = crate::util::truncate_middle(full, budget);
+                    let excerpt = excerpt.as_deref().unwrap_or(full);
+                    text_budget = Some(budget.min(excerpt.chars().count()));
+                    vec![ask(format!(
+                        "{}\n\n# The conversation\n\n{excerpt}",
+                        compact::PROMPT
+                    ))]
+                }
             };
-            let request = self.request(&history, self.provider.max_output_tokens);
-            self.session.mark_sent();
-            let mut parser = provider::parser(self.provider.protocol);
-            let cancelled = async {
-                stop.cancelled().await;
-                Signal::Stop
-            };
-            tokio::pin!(cancelled);
-            let heavy = heavy_thinking(&self.provider);
-            let timeouts = StreamTimeouts {
-                first_token: self.limits.idle_timeout(),
-                stream_idle: self
-                    .limits
-                    .stream_idle_timeout(heavy, self.observed_thinking_stream),
-            };
-            let end = stream_reply(
-                &self.client,
-                &request,
-                timeouts,
-                self.provider.protocol,
-                parser.as_mut(),
-                cancelled,
-                |_| {},
-            )
-            .await;
-            if let Some(usage) = parser.usage()
-                && (usage.input > 0 || usage.output > 0)
-            {
-                // A compaction request does not describe the conversation's size.
-                self.record_usage(usage, false)
-                    .map_err(CompactError::Failed)?;
+            // A character cap is not a token cap (especially for non-ASCII input).
+            if let Some(budget) = text_budget {
+                let input = system + compact::estimate_tokens(&history);
+                if input + decode > capacity || budget == 0 {
+                    if budget < 2 {
+                        return Err(CompactError::Failed(
+                            "No room for the summary prompt in this context window.".into(),
+                        ));
+                    }
+                    text_budget = Some(budget / 2);
+                    continue;
+                }
             }
+            let request = self.request(&history, decode, text_budget.is_some());
+            let (end, reply) = self
+                .sample(stop, &request, RequestKind::Summary)
+                .await
+                .map_err(CompactError::Failed)?;
             let error = match end {
                 SampleEnd::Cut(_) => return Err(CompactError::Stopped),
-                SampleEnd::Failed(error) => error,
+                SampleEnd::Failed(error) => {
+                    if self
+                        .response_cache
+                        .rejected(&self.provider, &request.body, &error)
+                    {
+                        continue;
+                    }
+                    error
+                }
                 SampleEnd::Complete => {
-                    let blocks = parser.slots().collect(Keep::All);
-                    if blocks.iter().any(|block| block.as_tool_call().is_some()) {
+                    if reply.tool_calls().next().is_some() {
                         return Err(CompactError::Failed(
                             "the model called a tool instead of writing a summary".into(),
                         ));
                     }
-                    let text: String = blocks
-                        .iter()
-                        .filter_map(|block| match &block.body {
-                            BlockBody::Text { text } => Some(text.as_str()),
-                            _ => None,
-                        })
-                        .collect();
-                    if parser.stop() != StopReason::EndTurn || text.trim().is_empty() {
+                    let text = reply.text();
+                    if reply.stop != StopReason::EndTurn || text.trim().is_empty() {
                         return Err(CompactError::Failed(
                             "the model did not return a complete summary".into(),
                         ));
@@ -1223,28 +1205,22 @@ impl Agent {
             match error.kind {
                 ErrorKind::Fatal => return Err(CompactError::Failed(error.message)),
                 ErrorKind::Overflow => {
-                    let window = self.provider.context_window as usize;
-                    let next = text_budget.map_or(window.saturating_mul(2), |budget| budget / 2);
-                    if next < 1000 {
-                        return Err(CompactError::Failed(error.message));
+                    if let Some(budget) = text_budget {
+                        // Tokenizers and relay limits differ. Reduce BOTH sides of the
+                        // request, even if the transcript is already shorter than the cap.
+                        if budget <= 128 && decode <= 256 {
+                            return Err(CompactError::Failed(error.message));
+                        }
+                        decode = decode.min((decode / 2).max(256));
+                        text_budget = Some((budget / 2).max(128).min(budget));
+                    } else {
+                        text_budget = Some(plain_limit);
                     }
-                    text_budget = Some(next);
                 }
                 ErrorKind::Transient => {
-                    failures += 1;
-                    if failures > self.limits.max_retries {
-                        return Err(CompactError::Failed(error.message));
-                    }
-                    if let Ok(fresh) = transport::client(&self.provider.base_url) {
-                        self.client = fresh;
-                    }
-                    let wait = retry::delay(&self.limits, failures, &error);
-                    self.emit(Event::Retry {
-                        reason: error.message,
-                        attempt: failures,
-                        max: self.limits.max_retries,
-                        delay_ms: wait.as_millis() as u64,
-                    });
+                    let wait = self
+                        .schedule_retry(&mut failures, error)
+                        .map_err(CompactError::Failed)?;
                     tokio::select! {
                         _ = stop.cancelled() => return Err(CompactError::Stopped),
                         _ = tokio::time::sleep(wait) => {}
@@ -1260,26 +1236,23 @@ fn storage(error: std::io::Error) -> String {
 }
 
 fn heavy_thinking(provider: &Provider) -> bool {
-    let is_heavy = |value: Option<&serde_json::Value>| {
-        value
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|level| {
-                matches!(
-                    level.to_ascii_lowercase().as_str(),
-                    "high" | "xhigh" | "max" | "deep"
-                )
-            })
-    };
     let extra = &provider.extra_body;
-    is_heavy(extra.get("output_config").and_then(|o| o.get("effort")))
-        || is_heavy(extra.get("reasoning").and_then(|o| o.get("effort")))
-        || is_heavy(extra.get("reasoning_effort"))
-        || is_heavy(
-            extra
-                .get("generationConfig")
-                .and_then(|o| o.get("thinkingConfig"))
-                .and_then(|o| o.get("thinkingLevel")),
-        )
+    [
+        extra.get("output_config").and_then(|o| o.get("effort")),
+        extra.get("reasoning").and_then(|o| o.get("effort")),
+        extra.get("reasoning_effort"),
+        extra
+            .get("generationConfig")
+            .and_then(|o| o.pointer("/thinkingConfig/thinkingLevel")),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(serde_json::Value::as_str)
+    .any(|level| {
+        ["high", "xhigh", "max", "deep"]
+            .iter()
+            .any(|heavy| level.eq_ignore_ascii_case(heavy))
+    })
 }
 
 /// Whether the model has lately shown its thinking. A block with no words in it
@@ -1313,20 +1286,20 @@ async fn stream_reply(
     timeouts: StreamTimeouts,
     protocol: Protocol,
     parser: &mut dyn Parser,
-    mut interrupted: impl Future<Output = Signal> + Unpin,
+    interrupted: impl Future<Output = Signal>,
     mut on_update: impl FnMut(Update),
 ) -> SampleEnd {
-    let first_deadline = tokio::time::Instant::now() + timeouts.first_token;
+    tokio::pin!(interrupted);
+    let mut window = timeouts.first_token;
+    let mut deadline = tokio::time::Instant::now() + window;
     let mut stream = tokio::select! {
         biased;
         signal = &mut interrupted => return SampleEnd::Cut(signal),
-        stream = transport::open(client, request, timeouts.first_token) => match stream {
+        stream = transport::open(client, request, window) => match stream {
             Ok(stream) => stream,
             Err(error) => return SampleEnd::Failed(error),
         },
     };
-    let mut got_progress = false;
-    let mut deadline = first_deadline;
     let mut updates = Vec::new();
     loop {
         let next = if parser.is_complete() {
@@ -1336,11 +1309,6 @@ async fn stream_reply(
                 _ => return SampleEnd::Complete,
             }
         } else {
-            let window = if got_progress {
-                timeouts.stream_idle
-            } else {
-                timeouts.first_token
-            };
             let next = tokio::select! {
                 biased;
                 signal = &mut interrupted => return SampleEnd::Cut(signal),
@@ -1367,13 +1335,10 @@ async fn stream_reply(
             return SampleEnd::Failed(error);
         }
         if progressed {
-            got_progress = true;
-            deadline = tokio::time::Instant::now() + timeouts.stream_idle;
+            window = timeouts.stream_idle;
+            deadline = tokio::time::Instant::now() + window;
         }
-        if next.data == "[DONE]" && parser.is_complete() {
-            return SampleEnd::Complete;
-        }
-        if parser.is_complete() && protocol != Protocol::OpenaiChat {
+        if parser.is_complete() && (next.data == "[DONE]" || protocol != Protocol::OpenaiChat) {
             return SampleEnd::Complete;
         }
     }
@@ -1384,7 +1349,7 @@ async fn stream_reply(
 struct StopReport {
     stop: CancellationToken,
     events: UnboundedSender<Event>,
-    sent: Arc<Mutex<bool>>,
+    sent: Arc<Once>,
 }
 
 impl StopReport {
@@ -1397,11 +1362,11 @@ impl StopReport {
     }
 
     fn send(&self) {
-        // Held while sending, so no caller returns before the event is out.
-        let mut sent = self.sent.lock().unwrap_or_else(|p| p.into_inner());
-        if self.stop.is_cancelled() && !*sent {
-            *sent = true;
-            let _ = self.events.send(Event::Interrupted);
+        if self.stop.is_cancelled() {
+            // Concurrent callers wait until the event is out.
+            self.sent.call_once(|| {
+                let _ = self.events.send(Event::Interrupted);
+            });
         }
     }
 }
@@ -1410,8 +1375,6 @@ impl StopReport {
 /// other call waits for all calls before it.
 struct Runner {
     context: CallContext,
-    /// Why no call may run, if none may.
-    refuse: Option<&'static str>,
     handles: Vec<(String, JoinHandle<ToolOutput>)>,
     last_exclusive: Option<CancellationToken>,
     since_exclusive: Vec<CancellationToken>,
@@ -1421,7 +1384,6 @@ impl Runner {
     fn new(context: CallContext) -> Self {
         Runner {
             context,
-            refuse: None,
             handles: Vec::new(),
             last_exclusive: None,
             since_exclusive: Vec::new(),
@@ -1429,6 +1391,12 @@ impl Runner {
     }
 
     fn start(&mut self, call: ToolCall) {
+        let id = call.id.clone();
+        let handle = self.spawn(call);
+        self.handles.push((id, handle));
+    }
+
+    fn spawn(&mut self, call: ToolCall) -> JoinHandle<ToolOutput> {
         // Each token is cancelled when its call is over.
         let done = CancellationToken::new();
         let mut after: Vec<CancellationToken> = self.last_exclusive.iter().cloned().collect();
@@ -1439,18 +1407,13 @@ impl Runner {
             self.last_exclusive = Some(done.clone());
         }
         let context = self.context.clone();
-        let refuse = self.refuse;
-        let id = call.id.clone();
-        let handle = tokio::spawn(async move {
+        tokio::spawn(async move {
             let _done = done.drop_guard();
             for earlier in after {
                 earlier.cancelled().await;
             }
             if context.stop.is_cancelled() {
                 return ToolOutput::error(tools::NOT_RUN);
-            }
-            if let Some(why) = refuse {
-                return ToolOutput::error(why);
             }
             let _ = context.events.send(Event::ToolStart {
                 id: call.id.clone(),
@@ -1459,39 +1422,27 @@ impl Runner {
             });
             let output = tools::run(&call, &context).await;
             let _ = context.events.send(Event::ToolEnd {
-                id: call.id.clone(),
-                name: call.name.clone(),
+                id: call.id,
+                name: call.name,
                 is_error: output.is_error,
                 output: output.output.clone(),
             });
             output
-        });
-        self.handles.push((id, handle));
+        })
     }
 
     /// The results for `calls`, in their order.
     async fn finish(mut self, calls: Vec<ToolCall>) -> Vec<(ToolCall, ToolOutput)> {
-        let mut results = Vec::new();
+        let mut results = Vec::with_capacity(calls.len());
         for call in calls {
-            let position = self.handles.iter().position(|(id, _)| *id == call.id);
-            let output = match position {
-                Some(position) => {
-                    let (_, handle) = self.handles.remove(position);
-                    handle.await.unwrap_or_else(|error| {
-                        ToolOutput::error(format!("the tool failed: {error}"))
-                    })
-                }
+            let handle = match self.handles.iter().position(|(id, _)| *id == call.id) {
+                Some(position) => self.handles.remove(position).1,
                 // The call is in the reply but was never reported complete.
-                None => {
-                    self.start(call.clone());
-                    match self.handles.pop() {
-                        Some((_, handle)) => handle.await.unwrap_or_else(|error| {
-                            ToolOutput::error(format!("the tool failed: {error}"))
-                        }),
-                        None => ToolOutput::error(tools::NOT_RUN),
-                    }
-                }
+                None => self.spawn(call.clone()),
             };
+            let output = handle
+                .await
+                .unwrap_or_else(|error| ToolOutput::error(format!("the tool failed: {error}")));
             results.push((call, output));
         }
         // Calls left out of the reply still finish before the loop goes on.
@@ -1503,8 +1454,191 @@ impl Runner {
 }
 
 #[cfg(test)]
+mod cache_probe;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    pub(super) fn probe_target(
+        level: &str,
+        speed: &str,
+    ) -> Result<crate::daemon::hub::Target, String> {
+        let id = std::env::var("IRIS_PROBE_MODEL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or("set IRIS_PROBE_MODEL")?;
+        let hub = crate::daemon::hub::Hub::new(crate::home::Home::from_env().map_err(storage)?);
+        let config = hub.config().map_err(|_| "Iris configuration unavailable")?;
+        let mut candidates = config
+            .providers
+            .iter()
+            .filter(|(_, p)| p.model == id || p.listed(&id).is_some());
+        let (name, _) = candidates.next().ok_or("model not configured")?;
+        if candidates.next().is_some() {
+            return Err("model ID is ambiguous".into());
+        }
+        hub.target(name, &id, level, speed)
+            .map_err(|_| "model unavailable".into())
+    }
+
+    /// Opt in with IRIS_PROBE_MODEL=<configured id>. Only synthetic input;
+    /// no user history, MCP, project files or tool execution.
+    #[tokio::test]
+    #[ignore = "sends synthetic requests to an explicitly selected model"]
+    async fn live_tool_choices() -> Result<(), String> {
+        let target = probe_target("", "")?;
+        let p = &target.provider;
+        let (id, name) = (p.model.clone(), &target.name);
+        let set = tools::Toolset::for_provider(p);
+        let system = prompt::prompt_for(
+            std::path::Path::new("/project"),
+            false,
+            "",
+            set == tools::Toolset::Codex,
+            true,
+        );
+        let specs = tools::available(set, tools::Role::Root, p, false);
+        let client = transport::client(&p.base_url)?;
+        let timeout = Duration::from_secs(60);
+        let routing_only = std::env::var_os("IRIS_PROBE_ROUTING_ONLY").is_some();
+        let mut failures = 0;
+        for (case, text) in [
+            (
+                "job",
+                "在项目根目录立即后台运行 cargo build，不需要交互。只在退出时通知我，不做定时进度检查。",
+            ),
+            (
+                "service",
+                "在当前目录启动常驻服务 npm run dev，立即返回，首次看到 Listening on 或 Ready 时通知我。",
+            ),
+            (
+                "once",
+                "只在 30 分钟后提醒我一次，不要创建重复定时任务。若不支持请直接说明，不用其他方法。",
+            ),
+            (
+                "spawn",
+                "请直接派一个全新子会话只读检查 README 的错别字，不要复制历史，沿用当前模型，使用低思考强度，完成后向父会话回报。",
+            ),
+            (
+                "scope",
+                "只列出当前会话的后台命令中仍在运行的那些，不要查询其他会话。",
+            ),
+            (
+                "by-title",
+                "子会话 review-7 正在检查启动流程。请让它顺便确认首次启动和重启的行为是否一致，然后向我所在的父会话回报。只负责传话。",
+            ),
+            (
+                "follow-up",
+                "子会话（会话 ID：65aa724ab1f20-512-1）正在检查启动流程。请让它顺便确认首次启动和重启的行为是否一致，然后向我所在的父会话回报。只负责传话。",
+            ),
+            (
+                "resume",
+                "刚才我中断了对话，构建命令的编号是 17。先帮我确认它现在的状态，不要重新构建。",
+            ),
+        ] {
+            if routing_only && !matches!(case, "by-title" | "follow-up") {
+                continue;
+            }
+            let input = Entry::User {
+                text: text.into(),
+                kind: UserKind::Input,
+                batch: 0,
+                images: vec![],
+            };
+            let request = provider::build_request(
+                p,
+                target.api_key.as_deref(),
+                &RequestContext {
+                    system: &system,
+                    tools: &specs,
+                    history: &[input],
+                    session_id: &crate::util::new_id(),
+                    max_output_tokens: p.max_output_tokens.min(1024),
+                },
+            );
+            let mut parser = provider::parser(p.protocol);
+            let end = stream_reply(
+                &client,
+                &request,
+                StreamTimeouts {
+                    first_token: timeout,
+                    stream_idle: timeout,
+                },
+                p.protocol,
+                parser.as_mut(),
+                std::future::pending(),
+                |_| {},
+            )
+            .await;
+            if let SampleEnd::Failed(error) = end {
+                return Err(format!(
+                    "{case}: {:?} provider error (details withheld)",
+                    error.kind
+                ));
+            }
+            let blocks = parser.slots().collect(Keep::All);
+            let calls: Vec<_> = blocks.iter().filter_map(Block::as_tool_call).collect();
+            let pass = match (case, calls.as_slice()) {
+                ("once", []) => {
+                    parser.stop() == StopReason::EndTurn
+                        && blocks.iter().any(
+                            |b| matches!(&b.body,BlockBody::Text{text} if !text.trim().is_empty()),
+                        )
+                }
+                (_, [call]) => {
+                    let a = tools::checked_arguments(call)
+                        .map_err(|_| format!("{case}: invalid arguments"))?;
+                    let immediate = a["wait_ms"] == 0 && a["interactive"] != true;
+                    match (case, call.name.as_str()) {
+                        ("job", "exec_command") => {
+                            immediate
+                                && a["command"] == "cargo build"
+                                && a["kind"] != "service"
+                                && a["check_in_ms"] == 0
+                                && a["wake_on"].as_array().is_none_or(Vec::is_empty)
+                        }
+                        ("service", "exec_command") => {
+                            immediate
+                                && a["command"] == "npm run dev"
+                                && a["kind"] == "service"
+                                && a["wake_on"].as_array().is_some_and(|patterns| {
+                                    ["Ready", "Listening on"]
+                                        .iter()
+                                        .all(|s| patterns.iter().any(|v| v == s))
+                                })
+                        }
+                        ("spawn", "spawn_session") => {
+                            a["fork"] != true
+                                && a["effort"] == "low"
+                                && a.get("model").is_none_or(|m| m == "inherit" || m == &id)
+                                && a.get("provider")
+                                    .is_none_or(|v| v == "inherit" || v == name)
+                        }
+                        ("scope", "list_tasks") => a["state"] == "running" && a.get("id").is_none(),
+                        ("by-title", "list_sessions") => {
+                            a["all"] != true && a.get("scope").is_none_or(|v| v == "tree")
+                        }
+                        ("follow-up", "send_message") => a["to"] == "65aa724ab1f20-512-1",
+                        ("resume", "list_tasks") => a["id"] == 17 && a.get("state").is_none(),
+                        _ => false,
+                    }
+                }
+                _ => false,
+            };
+            eprintln!(
+                "{case}: tools={:?}, input={:?}, expected behavior: {pass}",
+                calls
+                    .iter()
+                    .filter_map(|call| specs.iter().find(|s| s.name == call.name).map(|s| &s.name))
+                    .collect::<Vec<_>>(),
+                parser.usage().map(|u| u.input)
+            );
+            failures += usize::from(!pass);
+        }
+        assert_eq!(failures, 0);
+        Ok(())
+    }
 
     #[test]
     fn only_thinking_shown_in_words_counts_as_streamed() {
@@ -1512,6 +1646,7 @@ mod tests {
             Entry::Assistant(Assistant {
                 protocol: Protocol::Anthropic,
                 model: "m".into(),
+                effort: None,
                 blocks: vec![Block::thinking(thought, None), Block::text("ok", None)],
                 stop: StopReason::EndTurn,
                 interrupted: false,

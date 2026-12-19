@@ -35,13 +35,18 @@ impl Protocol {
 pub enum UserKind {
     Input,
     Steer,
+    /// A recurring schedule firing in its owning session.
+    Cron,
+    /// The first task sent to a new child by its parent session.
+    Delegated,
     Interrupted,
     Notice,
     Summary,
     /// A command the user ran directly, with its output.
     Shell,
-    /// Sent by Iris to keep working toward the user's goal.
-    Goal,
+    /// Read only: converted to ordinary history during replay.
+    #[serde(rename = "goal")]
+    LegacyGoal,
     /// News of background tasks. Not from the user.
     Task,
 }
@@ -63,19 +68,42 @@ pub struct Outgoing {
     pub images: Vec<Image>,
     /// `text` is a command to run, not a message for the model.
     pub shell: bool,
-    /// Sent on the goal's behalf. The user cannot take it back.
-    pub goal: bool,
-    /// Display name when sent by a shared web visitor (None for the host owner).
-    pub sender: Option<String>,
-    /// True when initiated by a shared web visitor (blocks host-only tools).
-    pub from_web: bool,
+    /// Set by the daemon, never inferred from text or accepted from an RPC.
+    pub(crate) source: Source,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Source {
+    #[default]
+    User,
+    Cron,
+    Delegated,
 }
 
 impl Outgoing {
-    pub fn goal(text: String) -> Self {
-        Outgoing {
-            goal: true,
-            ..Outgoing::from(text)
+    pub(crate) fn cron(text: String) -> Self {
+        Self {
+            source: Source::Cron,
+            ..Self::from(text)
+        }
+    }
+
+    pub(crate) fn delegated(text: String) -> Self {
+        Self {
+            source: Source::Delegated,
+            ..Self::from(text)
+        }
+    }
+
+    pub(crate) fn is_user(&self) -> bool {
+        self.source == Source::User
+    }
+
+    pub(crate) fn kind(&self, user_kind: UserKind) -> UserKind {
+        match self.source {
+            Source::User => user_kind,
+            Source::Cron => UserKind::Cron,
+            Source::Delegated => UserKind::Delegated,
         }
     }
 
@@ -194,6 +222,9 @@ pub enum StopReason {
 pub struct Assistant {
     pub protocol: Protocol,
     pub model: String,
+    /// Effective Responses effort at this boundary, for stateless wire replay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     pub blocks: Vec<Block>,
     pub stop: StopReason,
     #[serde(default)]
@@ -255,8 +286,6 @@ pub enum Entry {
         batch: u64,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<Image>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        sender: Option<String>,
     },
     Assistant(Assistant),
     ToolResult {
@@ -284,16 +313,7 @@ impl Entry {
 /// Adjacent tool results always belong together: nothing can be sent between
 /// the results of one reply.
 pub fn groups(history: &[Entry]) -> Vec<&[Entry]> {
-    let mut groups = Vec::new();
-    let mut start = 0;
-    for index in 1..=history.len() {
-        let joins = index < history.len() && joins(&history[index - 1], &history[index]);
-        if !joins {
-            groups.push(&history[start..index]);
-            start = index;
-        }
-    }
-    groups
+    history.chunk_by(joins).collect()
 }
 
 fn joins(previous: &Entry, next: &Entry) -> bool {

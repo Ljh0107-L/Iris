@@ -7,13 +7,15 @@ import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { Daemon } from './daemon.mjs';
+import { Daemon, withTimeout } from './daemon.mjs';
 import { Updater } from './updater.mjs';
 import { resolveShellEnv } from './shell-env.mjs';
 import { MIN_SIZE, openingBounds, readWindowState, rememberWindow } from './window-state.mjs';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 const irisHome = process.env.IRIS_HOME ? resolve(process.env.IRIS_HOME) : join(homedir(), '.iris');
+const appData = join(irisHome, 'app');
+const icon = join(root, 'build/icon.png');
 // Tests drive the app with this set: no native dialog can be answered there.
 const testing = process.env.IRIS_TEST === '1';
 // Tests run behind the user's back: no window on screen, no Dock icon, no
@@ -23,9 +25,9 @@ const hidden = testing && process.env.IRIS_TEST_SHOW !== '1';
 if (hidden) app.setActivationPolicy?.('accessory');
 
 // All of Electron's own data lives under the Iris data directory.
-mkdirSync(join(irisHome, 'app'), { recursive: true, mode: 0o700 });
+mkdirSync(appData, { recursive: true, mode: 0o700 });
 app.setName('Iris');
-app.setPath('userData', join(irisHome, 'app'));
+app.setPath('userData', appData);
 
 function irisdPath() {
   if (process.env.IRIS_IRISD) return process.env.IRIS_IRISD;
@@ -51,35 +53,41 @@ function notify(sessionId, title, body) {
   if (testing) { seenByTests.notifications.push({ sessionId, title, body }); return; }
   if (!Notification.isSupported()) return;
   const notification = new Notification({ title, body });
-  notification.on('click', () => { showWindow(); send('open-session', { id: sessionId }); });
+  notification.on('click', () => sendToWindow('open-session', { id: sessionId }));
   notification.show();
-  if (!app.isInFocus?.()) app.dock?.setBadge('•');
 }
 
-const SESSION_BATCH_MS = 16;
+// First output after a pause goes straight through. Pace sustained bursts
+// against the previous flush, without delaying questions or completion.
+const SESSION_BATCH_MS = 32;
 const SESSION_BATCH_MAX = 64;
 let sessionBatch = [];
 let sessionBatchTimer = null;
+let lastFlush = -Infinity;
 
 function flushSessionBatch() {
   if (sessionBatchTimer) { clearTimeout(sessionBatchTimer); sessionBatchTimer = null; }
   if (!sessionBatch.length) return;
   const batch = sessionBatch;
   sessionBatch = [];
+  lastFlush = performance.now();
   send('daemon-batch', batch);
 }
 
 function onDaemonEvent(message) {
   if (message.event === 'session') {
     sessionBatch.push(message);
-    if (sessionBatch.length >= SESSION_BATCH_MAX) flushSessionBatch();
-    else if (!sessionBatchTimer) sessionBatchTimer = setTimeout(flushSessionBatch, SESSION_BATCH_MS);
+    const remaining = lastFlush + SESSION_BATCH_MS - performance.now();
+    if (remaining <= 0 || sessionBatch.length >= SESSION_BATCH_MAX ||
+        ['asks', 'turn_start', 'turn_end', 'error'].includes(message.data.type)) flushSessionBatch();
+    else if (!sessionBatchTimer) sessionBatchTimer = setTimeout(flushSessionBatch, remaining);
     return;
   }
   flushSessionBatch();
   if (message.event === 'sessions') titles = new Map(message.data.map(s => [s.id, s.title]));
-  if (message.event === 'finished') notify(message.session, titles.get(message.session) || 'Iris', 'The reply is ready.');
-  if (message.event === 'attention') notify(message.session, titles.get(message.session) || 'Iris', message.text);
+  if (message.event === 'finished' || message.event === 'attention') {
+    notify(message.session, titles.get(message.session) || 'Iris', message.event === 'finished' ? 'The reply is ready.' : message.text);
+  }
   send('daemon', message);
 }
 
@@ -114,7 +122,7 @@ const shellMethods = {
     await rename(draft, target);
     return target;
   },
-  'shell.installUpdate': () => installUpdate(),
+  'shell.installUpdate': () => quit(true),
   'shell.appearance': ({ theme }) => { nativeTheme.themeSource = ['light', 'dark'].includes(theme) ? theme : 'system'; },
   'shell.info': () => ({ version: app.getVersion(), irisHome, userHome: homedir(), fullscreen: window?.isFullScreen() ?? false }),
 };
@@ -131,45 +139,60 @@ ipcMain.handle('iris:invoke', async (_event, method, params = {}) => {
 
 // ---------------------------------------------------------------- window & menu
 function createWindow() {
-  const statePath = join(irisHome, 'app', 'window.json');
+  const statePath = join(appData, 'window.json');
   const saved = readWindowState(statePath);
   const displays = screen.getAllDisplays();
   const main = screen.getPrimaryDisplay();
-  window = new BrowserWindow({
+  const win = new BrowserWindow({
     ...openingBounds(saved, [main, ...displays.filter(d => d.id !== main.id)].map(d => d.workArea)),
     minWidth: MIN_SIZE.width,
     minHeight: MIN_SIZE.height,
     ...(saved?.fullscreen === true ? { fullscreen: true } : {}),
     title: 'Iris',
-    backgroundColor: nativeTheme.shouldUseDarkColors ? '#121214' : '#fdfdfd',
+    // The renderer paints the canvas opaquely; only the docked sidebar lets the material through.
+    backgroundColor: '#00000000',
+    vibrancy: 'sidebar',
+    visualEffectState: 'followWindow',
     titleBarStyle: 'hiddenInset',
-    trafficLightPosition: { x: 18, y: 16 },
-    icon: join(root, 'build/icon.png'),
+    trafficLightPosition: { x: 16, y: 14 },
+    icon,
     show: !testing,
     webPreferences: { preload: join(root, 'app/main/preload.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true, backgroundThrottling: !testing },
   });
-  rememberWindow(window, statePath);
-  if (testing && !hidden) window.showInactive();
-  window.on('focus', () => app.dock?.setBadge(''));
-  window.on('enter-full-screen', () => send('fullscreen', true));
-  window.on('leave-full-screen', () => send('fullscreen', false));
-  window.webContents.setWindowOpenHandler(({ url }) => { shellMethods['shell.openExternal']({ url }); return { action: 'deny' }; });
-  window.webContents.on('will-navigate', (event, url) => {
-    if (url !== window.webContents.getURL()) { event.preventDefault(); shellMethods['shell.openExternal']({ url }); }
+  window = win;
+  rememberWindow(win, statePath);
+  if (testing && !hidden) win.showInactive();
+  win.on('enter-full-screen', () => send('fullscreen', true));
+  win.on('leave-full-screen', () => send('fullscreen', false));
+  win.webContents.setWindowOpenHandler(({ url }) => { shellMethods['shell.openExternal']({ url }); return { action: 'deny' }; });
+  win.webContents.on('will-navigate', (event, url) => {
+    if (url !== win.webContents.getURL()) { event.preventDefault(); shellMethods['shell.openExternal']({ url }); }
   });
-  window.on('closed', () => { flushSessionBatch(); window = null; });
-  if (process.env.IRIS_DEV_URL) window.loadURL(process.env.IRIS_DEV_URL);
-  else window.loadFile(join(root, 'dist/renderer/index.html'));
+  win.on('closed', () => {
+    if (window !== win) return;
+    window = null;
+    flushSessionBatch();
+  });
+  if (process.env.IRIS_DEV_URL) win.loadURL(process.env.IRIS_DEV_URL);
+  else win.loadFile(join(root, 'dist/renderer/index.html'));
 }
 
 function showWindow() {
-  if (!window) createWindow();
+  if (!window || window.isDestroyed()) createWindow();
   else if (hidden) return;
   else { if (window.isMinimized()) window.restore(); window.show(); window.focus(); }
 }
 
+// A notification or menu command can reopen a closed window. Wait for its IPC listener.
+function sendToWindow(channel, payload) {
+  showWindow();
+  const contents = window.webContents;
+  if (!contents.getURL() || contents.isLoadingMainFrame()) contents.once('did-finish-load', () => send(channel, payload));
+  else send(channel, payload);
+}
+
 function buildMenu() {
-  const command = name => () => { showWindow(); send('menu', { command: name }); };
+  const command = name => () => sendToWindow('menu', { command: name });
   Menu.setApplicationMenu(Menu.buildFromTemplate([
     { label: 'Iris', submenu: [{ role: 'about' }, ...(updater ? [{ label: 'Check for Updates…', click: () => void checkForUpdatesFromMenu() }] : []), { type: 'separator' }, { label: 'Settings…', accelerator: 'Cmd+,', click: command('settings') }, { type: 'separator' }, { role: 'services' }, { type: 'separator' }, { role: 'hide' }, { role: 'hideOthers' }, { role: 'unhide' }, { type: 'separator' }, { role: 'quit' }] },
     { label: 'File', submenu: [{ label: 'New Conversation', accelerator: 'Cmd+N', click: command('new') }, { type: 'separator' }, { role: 'close' }] },
@@ -189,7 +212,7 @@ function startUpdater() {
     fetch: (url, options) => net.fetch(url, options),
     version: app.getVersion(),
     bundle: exe.slice(0, at + 4),
-    cacheDir: join(irisHome, 'app', 'updates'),
+    cacheDir: join(appData, 'updates'),
     socket: join(irisHome, 'run', 'irisd.sock'),
     send: status => {
       send('update', status);
@@ -201,49 +224,29 @@ function startUpdater() {
 }
 const announced = new Set();
 
-const appIcon = () => ({ icon: join(root, 'build/icon.png') });
-
 // Check for Updates… always ends with a sentence on where things stand, as other Mac apps do.
 async function checkForUpdatesFromMenu() {
   if (!updater) return;
+  const show = (message, detail, options) => dialog.showMessageBox(window ?? undefined, { icon, message, detail, ...options });
   if (updater.status.state === 'downloading') {
-    await dialog.showMessageBox(window ?? undefined, { ...appIcon(), message: 'An update is downloading', detail: `Iris ${updater.status.version} will be ready to install in a moment.` });
-    return;
+    return show('An update is downloading', `Iris ${updater.status.version} will be ready to install in a moment.`);
   }
-  const status = ['ready', 'installing'].includes(updater.status.state) ? updater.status : await updater.check({ manual: true });
+  const status = await updater.check({ manual: true });
   if (status.state === 'current') {
-    await dialog.showMessageBox(window ?? undefined, { ...appIcon(), message: 'Iris is up to date', detail: `You have the latest version, ${app.getVersion()}.` });
+    return show('Iris is up to date', `You have the latest version, ${app.getVersion()}.`);
   } else if (status.state === 'error') {
-    await dialog.showMessageBox(window ?? undefined, { type: 'warning', message: 'Couldn’t check for updates', detail: `${status.message}\n\nCheck your connection and try again.` });
+    return show('Couldn’t check for updates', `${status.message}\n\nCheck your connection and try again.`, { type: 'warning' });
   } else if (status.state === 'ready') {
-    announced.add(status.version);
-    const { response } = await dialog.showMessageBox(window ?? undefined, { ...appIcon(), message: `Iris ${status.version} is ready to install`,
-      detail: `You have ${app.getVersion()}. Iris restarts to update.`, buttons: ['Restart to Update', 'Later'], defaultId: 0, cancelId: 1 });
-    if (response === 0) await installUpdate().catch(error => dialog.showErrorBox('Couldn’t install the update', error.message));
+    const { response } = await show(`Iris ${status.version} is ready to install`, `You have ${app.getVersion()}. Iris restarts to update.`,
+      { buttons: ['Restart to Update', 'Later'], defaultId: 0, cancelId: 1 });
+    if (response === 0) await quit(true).catch(error => dialog.showErrorBox('Couldn’t install the update', error.message));
   }
-}
-
-// The same one question as quitting, then quit for good: the swap waits for Iris and its irisd to be gone.
-async function installUpdate() {
-  if (!updater || updater.status.state !== 'ready' || quitting) return false;
-  if (!updater.writable()) throw new Error(`Iris can’t replace itself in ${dirname(updater.bundle)}. Move it to Applications and try again.`);
-  quitting = true;
-  if (!await confirmQuit({ message: 'Restart to update?', action: 'Restart to Update' })) { quitting = false; return false; }
-  try { await updater.install(); }
-  catch (error) { quitting = false; throw error; }
-  window?.hide();
-  await prepareUpdateResume();
-  await daemon.shutdown(3000, { preserveTasks: true });
-  app.exit(0);
-  return true;
 }
 
 // ---------------------------------------------------------------- quitting
-// Quit means gone: everything on this Mac stops at once, after at most one
-// question. Conversations on SSH hosts keep running there.
-async function confirmQuit({ message = 'Quit Iris?', action = 'Quit Anyway' } = {}) {
+async function confirmQuit(restart) {
   let status;
-  try { status = await Promise.race([daemon.request('daemon.status', {}), new Promise((_, reject) => setTimeout(() => reject(new Error('timeout')), 1000))]); }
+  try { status = await withTimeout(daemon.request('daemon.status', {}), 1000); }
   catch { return true; }
   const working = status.working?.length ?? 0;
   const commands = status.commands ?? 0;
@@ -251,43 +254,41 @@ async function confirmQuit({ message = 'Quit Iris?', action = 'Quit Anyway' } = 
   const parts = [];
   if (working) parts.push(working === 1 ? 'a conversation is still working' : `${working} conversations are still working`);
   if (commands) parts.push(commands === 1 ? 'a command is still running' : `${commands} commands are still running`);
-  const detail = `On this Mac ${parts.join(' and ')}. ${action === 'Quit Anyway' ? 'Quitting' : 'Restarting'} stops them.`;
+  const detail = `On this Mac ${parts.join(' and ')}. ${restart ? 'Restarting' : 'Quitting'} stops them.`;
   if (testing) {
     seenByTests.quitQuestions.push(detail);
     return seenByTests.quitAnswer !== 'cancel';
   }
   const { response } = await dialog.showMessageBox(window ?? undefined, {
-    type: 'warning', message, detail, buttons: [action, 'Cancel'], defaultId: 0, cancelId: 1,
+    type: 'warning', message: restart ? 'Restart to update?' : 'Quit Iris?', detail,
+    buttons: [restart ? 'Restart to Update' : 'Quit Anyway', 'Cancel'], defaultId: 0, cancelId: 1,
   });
   return response === 0;
 }
 
-// Before an update swap quits the daemon, ask it to mark the sessions that are
-// running so the new daemon resumes them with an update-restart prompt. A plain
-// Cmd+Q never calls this, so ordinary quits stay idle.
-async function prepareUpdateResume() {
+// Only an update marks sessions for resumption and preserves background tasks.
+async function quit(restart) {
+  if (quitting || (restart && updater?.status.state !== 'ready')) return false;
+  quitting = true;
   try {
-    const version = updater?.status?.version ?? '';
-    await Promise.race([
-      daemon.request('update.prepareRestart', { version }),
-      new Promise((_, reject) => setTimeout(() => reject(new Error('prepare restart timeout')), 2500)),
-    ]);
-  } catch (error) {
-    // An older daemon or no running sessions: the swap and quit proceed anyway.
-    console.warn('update resume marker was not written:', error?.message ?? error);
-  }
+    if (!await confirmQuit(restart)) return false;
+    if (restart) await updater.install();
+    window?.hide();
+    if (restart) {
+      const { version } = updater.status;
+      await withTimeout(daemon.request('update.prepareRestart', { version }), 2500)
+        .catch(error => console.warn('update resume marker was not written:', error.message));
+    }
+    await daemon.shutdown(3000, { preserveTasks: restart });
+    app.exit(0);
+    return true;
+  } finally { quitting = false; }
 }
 
 app.on('before-quit', event => {
-  if (quitting) return;
+  if (!daemon) return;
   event.preventDefault();
-  quitting = true;
-  void (async () => {
-    if (!await confirmQuit()) { quitting = false; return; }
-    window?.hide();
-    await daemon.shutdown();
-    app.exit(0);
-  })();
+  void quit(false);
 });
 
 if (!app.requestSingleInstanceLock()) app.exit(0);
@@ -298,9 +299,12 @@ else {
   app.whenReady().then(async () => {
     // An app opened from the Dock lacks the PATH the user's shell sets up.
     const environment = testing ? process.env : { ...process.env, ...await resolveShellEnv() };
-    daemon = new Daemon({ command: irisdPath(), env: { ...environment, IRIS_HOME: irisHome, IRIS_WEB_DIR: join(root, 'dist/renderer') } });
+    daemon = new Daemon({ command: irisdPath(), env: { ...environment, IRIS_HOME: irisHome } });
     daemon.on('event', onDaemonEvent);
-    daemon.on('disconnected', message => send('connection', { connected: false, message }));
+    daemon.on('disconnected', message => {
+      flushSessionBatch();
+      send('connection', { connected: false, message });
+    });
     daemon.on('reconnected', () => send('connection', { connected: true }));
     startUpdater();
     buildMenu();

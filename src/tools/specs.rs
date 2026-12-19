@@ -1,11 +1,12 @@
-//! What the model is told about each tool. A conversation keeps the list it
-//! started with.
+//! A session keeps its command dialect. Capabilities follow its role and model.
 
 use serde_json::{Value, json};
 
 use crate::config::Provider;
 use crate::message::Protocol;
 use crate::provider::ToolSpec;
+
+use super::{DEFAULT_COMMAND_WAIT_MS, DEFAULT_POLL_WAIT_MS, DEFAULT_YIELD_MS, MAX_COMMAND_WAIT_MS};
 
 /// Which set of file and command tools a model gets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,6 +55,57 @@ fn spec(name: &str, description: &str, properties: Value, required: &[&str]) -> 
     }
 }
 
+fn exec_command(toolset: Toolset) -> ToolSpec {
+    let (command, wait, default, read) = match toolset {
+        Toolset::Standard => (
+            "command",
+            "wait_ms",
+            DEFAULT_COMMAND_WAIT_MS,
+            "write_command",
+        ),
+        Toolset::Codex => ("cmd", "yield_time_ms", DEFAULT_YIELD_MS, "write_stdin"),
+    };
+    let properties = json!({
+        (command): {"type": "string","minLength":1},
+        "description": {"type": "string", "description": "What the command does, in a few words, in the user's language. The user reads it in place of the command."},
+        "workdir": {"type":"string","description":"Absolute or relative to the session directory (default .). Each call starts fresh."},
+        (wait): wait_field(default),
+        "kind": {"type":"string","enum":["job","service"],"description":"job (default) finishes; service stays up and skips progress checks. Both report exit."},
+        "check_in_ms": {"type":"integer","minimum":0,"maximum":86400000,"description":"Job progress reminder base interval: omit to inherit, 0 to disable, or 1000–86400000 ms. Services only accept 0. Independent of exit notifications."},
+        "wake_on": {"type":"array","items":{"type":"string","minLength":1},"description":"Notify once on the first single-line literal match in new background output. Check initial output too. [] disables."},
+        "interactive": {"type": "boolean", "description": "Keep stdin open for later input. Default false."},
+        "max_output_tokens": output_field(),
+    });
+    spec(
+        "exec_command",
+        &format!(
+            include_str!("../prompt/exec_command.md"),
+            wait = wait,
+            read = read
+        ),
+        properties,
+        &[command],
+    )
+}
+
+fn wait_field(default: u64) -> Value {
+    json!({"type":"integer","minimum":0,"maximum":MAX_COMMAND_WAIT_MS,
+        "description":format!("Maximum time this call waits in ms. 0 returns immediately. Default {default}.")})
+}
+
+fn output_field() -> Value {
+    json!({"type":"integer","minimum":1,"description":"Optional output budget, estimated at 4 characters/token, capped by the session."})
+}
+
+fn stop_command() -> ToolSpec {
+    spec(
+        "stop_command",
+        "Terminate the process group for a command in this session. Use the ID from exec_command or list_tasks. When several jobs have similar titles, check the command line first. Read the termination result before launching a replacement that needs the same port or files.",
+        json!({"id":{"type":"integer","minimum":1,"description":"Numeric command ID from exec_command."}}),
+        &["id"],
+    )
+}
+
 fn standard() -> Vec<ToolSpec> {
     vec![
         spec(
@@ -61,8 +113,8 @@ fn standard() -> Vec<ToolSpec> {
             "Read a text file or an image (PNG, JPEG, GIF, WebP). Text lines are returned with their numbers; images are returned visually.",
             json!({
                 "path": {"type": "string", "description": "Absolute, or relative to the working directory."},
-                "offset": {"type": "integer", "description": "First line, counting from 1 (text files only)."},
-                "limit": {"type": "integer", "description": "How many lines. Default 2000 (text files only)."},
+                "offset": {"type": "integer", "minimum":1,"description": "First line, counting from 1 (text files only)."},
+                "limit": {"type": "integer", "minimum":1,"description": "How many lines. Default 2000 (text files only)."},
             }),
             &["path"],
         ),
@@ -72,6 +124,7 @@ fn standard() -> Vec<ToolSpec> {
             json!({
                 "path": {"type": "string"},
                 "content": {"type": "string"},
+                "mode": {"type":"string","enum":["create","replace"],"description":"Choose explicitly. create requires absence; replace requires a full, unchanged read. Omit for legacy auto-detection."},
             }),
             &["path", "content"],
         ),
@@ -83,73 +136,43 @@ fn standard() -> Vec<ToolSpec> {
                 "old_string": {"type": "string"},
                 "new_string": {"type": "string"},
                 "replace_all": {"type": "boolean"},
+                "expected_matches": {"type":"integer","minimum":1,"description":"Require this exact match count. For multiple matches also set replace_all=true."},
             }),
             &["path", "old_string", "new_string"],
         ),
-        spec(
-            "exec_command",
-            "Run a shell command, in the foreground or, with background set, as a background task. Its input is empty unless interactive is set. If it has not ended after wait_ms, or the user sends a message or interrupts, it moves to the background and you get its id. When a command left in the background ends you are told, in a new turn if you have ended yours, so never poll or sleep to wait for it: do other work, or end your turn.",
-            json!({
-                "command": {"type": "string"},
-                "description": {"type": "string", "description": "What the command does, in a few words, in the user's language. The user reads it in place of the command."},
-                "workdir": {"type": "string", "description": "Default: the working directory."},
-                "wait_ms": {"type": "integer", "description": "How long to wait before it moves to the background. Default 30000, at most 120000."},
-                "background": {"type": "boolean", "description": "Run it as a background task: you get its id at once instead of waiting."},
-                "keeps_running": {"type": "boolean", "description": "Set for a server, watcher or anything else meant to stay up. You are still told if it ends, but not woken to check on it."},
-                "wake_on": {"type": "string", "description": "Text to watch the background output for, such as \"Listening on\". Separate alternatives with |. You are told the first time one appears."},
-                "interactive": {"type": "boolean", "description": "Keep standard input open so you can type into it. Without this its input is empty."},
-            }),
-            &["command"],
-        ),
+        exec_command(Toolset::Standard),
         spec(
             "write_command",
-            "Read new output from a running command, and optionally send input to an interactive one first. Not for waiting: you are told when a command ends.",
+            "Read new output from a command by id. Omit input for a read. For a command started with interactive=true, send input including a newline to submit a line, or set close_input=true for EOF. Use this when the next step depends on specific output. Iris delivers completion automatically.",
             json!({
-                "id": {"type": "integer"},
+                "id": {"type": "integer","minimum":1},
                 "input": {"type": "string", "description": "Text for the command's standard input. Include newlines."},
                 "close_input": {"type": "boolean", "description": "Close standard input after writing."},
-                "wait_ms": {"type": "integer", "description": "How long to wait for more output. Default 5000, at most 120000."},
+                "wait_ms": wait_field(DEFAULT_POLL_WAIT_MS),
+                "max_output_tokens": output_field(),
             }),
             &["id"],
         ),
-        spec(
-            "stop_command",
-            "Stop a running command and everything it started.",
-            json!({"id": {"type": "integer"}}),
-            &["id"],
-        ),
+        stop_command(),
     ]
 }
 
 fn codex() -> Vec<ToolSpec> {
     vec![
-        spec(
-            "exec_command",
-            "Run a shell command, in the foreground or, with background set, as a background task. Its input is empty unless interactive is set. If it has not ended after yield_time_ms, or the user sends a message or interrupts, it moves to the background and you get a session ID. When a command left in the background ends you are told, in a new turn if you have ended yours, so never poll or sleep to wait for it: do other work, or end your turn.",
-            json!({
-                "cmd": {"type": "string", "description": "The shell command."},
-                "description": {"type": "string", "description": "What the command does, in a few words, in the user's language. The user reads it in place of the command."},
-                "workdir": {"type": "string", "description": "Default: the working directory."},
-                "yield_time_ms": {"type": "integer", "description": "How long to wait before it moves to the background. Default 10000, at most 120000."},
-                "background": {"type": "boolean", "description": "Run it as a background task: you get its id at once instead of waiting."},
-                "keeps_running": {"type": "boolean", "description": "Set for a server, watcher or anything else meant to stay up. You are still told if it ends, but not woken to check on it."},
-                "wake_on": {"type": "string", "description": "Text to watch the background output for, such as \"Listening on\". Separate alternatives with |. You are told the first time one appears."},
-                "interactive": {"type": "boolean", "description": "Keep standard input open so you can type into it. Without this its input is empty."},
-                "max_output_tokens": {"type": "integer", "description": "Longer output is cut in the middle."},
-            }),
-            &["cmd"],
-        ),
+        exec_command(Toolset::Codex),
         spec(
             "write_stdin",
-            "Send characters to a running command and read its new output. With no characters, only read. Send \\u0003 to interrupt it.",
+            "Read new output from a command. Use the numeric command ID as session_id. Omit chars for a read. For a command started with interactive=true, include a newline to submit a line, or set close_input=true for EOF. Send \\u0003 to interrupt the process. Iris delivers completion automatically.",
             json!({
-                "session_id": {"type": "integer"},
+                "session_id": {"type": "integer","minimum":1},
                 "chars": {"type": "string"},
-                "yield_time_ms": {"type": "integer", "description": "How long to wait. Default 5000."},
-                "max_output_tokens": {"type": "integer"},
+                "yield_time_ms": wait_field(DEFAULT_POLL_WAIT_MS),
+                "close_input": {"type":"boolean","description":"Close stdin after writing."},
+                "max_output_tokens": output_field(),
             }),
             &["session_id"],
         ),
+        stop_command(),
         spec(
             "apply_patch",
             "Edit files with a patch.\nThe patch starts with `*** Begin Patch` and ends with `*** End Patch`. Between them, one section per file: `*** Add File: path` followed by lines starting with `+`; `*** Delete File: path`; or `*** Update File: path`, optionally followed by `*** Move to: new path`, then chunks. A chunk starts with `@@`, optionally followed by a line that comes before the change (such as a function header), then lines starting with a space (unchanged), `-` (removed) or `+` (added). Give about three unchanged lines around each change. `*** End of File` marks a change at the end of the file. Paths are relative to the working directory.",
@@ -164,14 +187,14 @@ fn common() -> Vec<ToolSpec> {
     vec![
         spec(
             "update_plan",
-            "Keep the task list the user sees. Use it for work with several steps: send the whole list each time, with at most one step in progress.",
+            "Track meaningful milestones. Send the full list each time, with at most one step in progress.",
             json!({
                 "explanation": {"type": "string"},
                 "plan": {"type": "array", "items": {
-                    "type": "object",
+                    "type": "object", "additionalProperties":false,
                     "properties": {
-                        "step": {"type": "string"},
-                        "status": {"type": "string", "enum": ["pending", "in_progress", "completed"]},
+                        "step": {"type": "string","minLength":1},
+                        "status": {"type": "string", "enum": super::dialog::PLAN_STATUSES},
                     },
                     "required": ["step", "status"],
                 }},
@@ -182,14 +205,14 @@ fn common() -> Vec<ToolSpec> {
             "ask_user",
             "Ask the user when you cannot go on without a decision that is theirs to make. Offer options when you can; they may also type their own answer.",
             json!({
-                "questions": {"type": "array", "description": "One to four questions.", "items": {
-                    "type": "object",
+                "questions": {"type": "array", "minItems":1,"maxItems":4, "items": {
+                    "type": "object","additionalProperties":false,
                     "properties": {
-                        "question": {"type": "string"},
+                        "question": {"type": "string","minLength":1},
                         "header": {"type": "string", "description": "A word or two."},
                         "options": {"type": "array", "items": {
-                            "type": "object",
-                            "properties": {"label": {"type": "string"}, "description": {"type": "string"}},
+                            "type": "object","additionalProperties":false,
+                            "properties": {"label": {"type": "string","minLength":1}, "description": {"type": "string"}},
                             "required": ["label"],
                         }},
                         "multi_select": {"type": "boolean"},
@@ -200,18 +223,9 @@ fn common() -> Vec<ToolSpec> {
             &["questions"],
         ),
         spec(
-            "update_goal",
-            "Only while working toward a goal: say that it is reached, or that you cannot go on without the user.",
-            json!({
-                "status": {"type": "string", "enum": ["complete", "blocked"]},
-                "summary": {"type": "string", "description": "What was done and how you checked it, or what is in the way."},
-            }),
-            &["status", "summary"],
-        ),
-        spec(
             "list_tasks",
-            "List this session's background commands, with their ids and status.",
-            json!({}),
+            "Inspect background commands in this session. Use state=\"running\" to see what's still active, id for one command, or omit filters for active and recently finished tasks. After an interruption or compaction, match the command line and ID to the work you plan to resume. Reuse an existing process when it's doing the requested work. Check the recorded status and log before retrying a failed command. For ordinary waiting, rely on the exit notification.",
+            json!({"id":{"type":"integer","minimum":1},"state":{"type":"string","enum":["running","done","failed","stopped"]}}),
             &[],
         ),
         spec(
@@ -223,88 +237,98 @@ fn common() -> Vec<ToolSpec> {
                 "glob": {"type": "string", "description": "Only search files whose relative path or name matches this glob, e.g. `*.rs` or `**/*.ts`."},
                 "ignore_case": {"type": "boolean", "description": "Case-insensitive matching. Default false."},
                 "hidden": {"type": "boolean", "description": "Include hidden files and directories. Default false."},
-                "max_results": {"type": "integer", "description": "Maximum matches. Default 200, at most 1000."},
+                "max_results": {"type": "integer","minimum":1,"maximum":1000,"description": "Maximum matches. Default 200."},
             }),
             &["pattern"],
         ),
         spec(
             "glob_files",
-            "Find files by a glob pattern, e.g. `**/*.rs`, `*.toml` or `src/**`. Returns sorted paths relative to the working directory. Skips hidden files and dependency/build directories unless hidden is set.",
+            "Find files by glob. Hidden entries are optional; .git, node_modules, target, __pycache__, .venv and venv are always skipped during traversal.",
             json!({
                 "pattern": {"type": "string", "description": "Glob: `*` matches within a name, `?` matches one character, `**` matches across directories."},
                 "path": {"type": "string", "description": "Directory to search in. Default: the working directory."},
                 "hidden": {"type": "boolean", "description": "Include hidden files and directories. Default false."},
-                "max_results": {"type": "integer", "description": "Maximum files returned. Default 500, at most 2000."},
+                "max_results": {"type": "integer","minimum":1,"maximum":2000,"description": "Maximum files returned. Default 500."},
             }),
             &["pattern"],
         ),
         spec(
             "view_image",
-            "View one or more local image files (PNG, JPEG, GIF, WebP) visually. Pass `path` for one image or `paths` to inspect multiple images together (at most 8 per call). Use this to inspect screenshots, plots, diagrams, or rendered captures on disk.",
+            "Inspect 1–8 local images (PNG, JPEG, GIF, WebP). Use an array even for one image.",
             json!({
-                "path": {"type": "string", "description": "Path to a single image file, absolute or relative to the working directory."},
-                "paths": {"type": "array", "items": {"type": "string"}, "description": "Multiple image paths to view together (at most 8)."},
+                "paths": {"type": "array","minItems":1,"maxItems":8,"items":{"type":"string","minLength":1}},
             }),
-            &[],
+            &["paths"],
         ),
         spec(
             "web_search",
-            "Search the web.",
-            json!({"query": {"type": "string"}}),
+            "Search through the current model service and return sources. Write a standalone query using public terms only. Two consecutive failures pause search for this turn.",
+            json!({"query": {"type": "string","minLength":1},"max_output_tokens":output_field()}),
             &["query"],
         ),
         spec(
             "web_fetch",
             "Fetch a web page and read it as text.",
-            json!({"url": {"type": "string"}}),
+            json!({"url": {"type": "string","minLength":1},"max_output_tokens":output_field()}),
             &["url"],
         ),
         spec(
             "spawn_session",
-            SPAWN_SESSION,
+            include_str!("../prompt/spawn_session.md"),
             json!({
-                "title": {"type": "string", "description": "Short name for the child session (a few words, in the user's language)."},
-                "prompt": {"type": "string", "description": "The full task message to send to the child session, including what to report back."},
-                "fork": {"type": "boolean", "description": "When true, copies this session's conversation history so the child starts with your context and shares prompt cache. Default false."},
-                "provider": {"type": "string", "description": "Optional provider name from Available models; defaults to this session's provider."},
-                "model": {"type": "string", "description": "Optional model id (from the chosen provider or any configured provider); defaults to this session's model."},
-                "effort": {"type": "string", "enum": ["low", "medium", "high", "xhigh", "max"], "description": "Optional thinking effort level for the child session."},
+                "title": {"type":"string","minLength":1,"maxLength":120,"description":"Short name in the user's language."},
+                "prompt": {"type": "string", "description": "The full task message for the child session, including what you want reported back to you with send_message."},
+                "fork": {"type":"boolean","description":"true copies conversation history up to this request. false (default) starts with only your assignment. Both share the project."},
+                "provider": {"type":"string","minLength":1,"description":"Configured provider or inherit. Omit to resolve by model."},
+                "model": {"type":"string","minLength":1,"description":"Configured model ID or inherit. Omit for parent's model or the new provider's default."},
+                "effort": {"type":"string","enum":["inherit","default","low","medium","high","xhigh","max"],"description":"Omit to inherit on the same model or use the target default."},
+                "speed": {"type":"string","enum":["inherit","default","fast","ultrafast"],"description":"Cannot exceed the parent's paid tier. Omit to inherit on the same model or use the target default."},
             }),
             &["title", "prompt"],
         ),
         spec(
-            "send_session",
-            "Send a follow-up message to a child session. If it has finished, it resumes with its full history; if it is still running, it receives your message before its next step.",
+            "send_message",
+            include_str!("../prompt/send_message.md"),
             json!({
-                "id": {"type": "string", "description": "The child session id."},
-                "message": {"type": "string", "description": "The message to send."},
+                "to": {"type": "string", "description": "Use the exact session ID supplied by the user, spawn_session or list_sessions. Use `parent` for the session that started this one."},
+                "message": {"type": "string", "description": "The whole message. The recipient sees only this text, so include every detail it needs."},
             }),
-            &["id", "message"],
+            &["to", "message"],
+        ),
+        spec(
+            "view_chat",
+            "Read a session in your tree when its work is relevant, or another local session the user asks about. The other session continues undisturbed. Returns the latest messages and tool calls in chronological order. To read earlier entries, pass the first entry number as `before`.",
+            json!({
+                "id": {"type": "string", "description": "The session id."},
+                "limit": {"type": "integer","minimum":1,"maximum":200,"description": "How many entries at most. Default 30."},
+                "before": {"type": "integer", "description": "Only entries before this entry number."},
+            }),
+            &["id"],
         ),
         spec(
             "stop_session",
-            "Stop a running child session and the commands it started.",
+            "Interrupt a running descendant's current turn. Its commands and descendants keep running. To stop a command owned by a child, ask that session to stop it by ID and report the result.",
             json!({"id": {"type": "string", "description": "The child session id."}}),
             &["id"],
         ),
         spec(
             "list_sessions",
-            "List the sessions in the current session tree (ids, parent_ids, titles, models and states).",
-            json!({}),
+            "Look up a session by title or check the session tree. For a child named 'Parser review', call list_sessions with {\"scope\":\"tree\"} and match its title. If several match, use the parent and task to identify the right one. With a known ID, go straight to send_message.",
+            json!({"scope":{"type":"string","enum":["tree","all"],"description":"tree (default) covers this session's entire tree, including children and siblings. Choose all only when the user asks to search beyond this tree; it includes archived sessions."},"all":{"type":"boolean","description":"Legacy alias; prefer scope."}}),
             &[],
         ),
         spec(
             "update_session_meta",
-            "Rename a session. With no `id` it renames THIS session; with an `id` it renames that session, which must be this session or a descendant in your tree. Safe to call on a session that is currently running: it only changes the title shown in the sidebar and Map and never interrupts the turn. Keep titles short (a few words, readable on a Map card). Use it when a spawned session's work becomes clear, including the running children you delegated.",
+            "Rename this session or a descendant without interrupting it. Keep titles short.",
             json!({
-                "id": {"type": "string", "description": "Session id to update; omit for the current session."},
-                "title": {"type": "string", "description": "New short title (at most 120 characters)."},
+                "id": {"type": "string","minLength":1,"description": "Descendant ID or self (default)."},
+                "title": {"type": "string","minLength":1,"maxLength":120},
             }),
             &["title"],
         ),
         spec(
             "delete_session",
-            "Stop and permanently delete a child or descendant session (and any descendants under it) from your session tree, removing its history and any cron schedules it owned. Cannot delete this session itself or sessions outside your tree. Use this to clean up finished or obsolete child sessions from the Map.",
+            "Permanently delete a descendant subtree including its history and schedules. Use only when the user explicitly requests deletion of that subtree. Check the target and its descendants with list_sessions first.",
             json!({
                 "id": {"type": "string", "description": "Descendant session id to delete (from list_sessions or spawn_session)."},
             }),
@@ -312,17 +336,16 @@ fn common() -> Vec<ToolSpec> {
         ),
         spec(
             "reparent_session",
-            "Root session only: move an existing descendant session under a new parent within your tree without stopping or interrupting it. Subsequent reports from the moved session automatically route to its new parent. The resulting tree must stay within 5 levels (depth 0 root through depth 4; max depth 4).",
+            "Root session only: move an existing descendant session under a new parent within your tree without stopping or interrupting it. Nobody is told by itself: send_message the new parent and the moved session if they need to know. The resulting tree must stay within 5 levels (depth 0 root through depth 4; max depth 4).",
             json!({
                 "id": {"type": "string", "description": "Descendant session id to move."},
                 "new_parent_id": {"type": "string", "description": "Target parent session id within this tree (may be the root or a descendant within the 5-level limit)."},
-                "note": {"type": "string", "description": "Optional one-line handoff note delivered to the new parent."},
             }),
             &["id", "new_parent_id"],
         ),
         spec(
             "cron_create",
-            "Create a scheduled wake-up for THIS session (a self-scheduled cron). At each fire the session receives the prompt as a new turn and carries out the task (you may call any CLI or tool, e.g. send a status webhook every 4 hours). The schedule persists in the daemon and fires while Iris's daemon runs (on SSH hosts it keeps running there). `schedule` is a 5-field local cron expression (`minute hour day-of-month month day-of-week`, e.g. `0 */4 * * *` for every 4 hours, `30 9 * * 1-5` for weekdays 9:30) or an interval (`30s`, `30m`, `4h`, `1d`; a leading `every ` is accepted). Returns the schedule id and next local run time.",
+            "Create a recurring wake-up in this session while Iris is running. Use for requests like 'every weekday at 9' (0 9 * * 1-5, local time) or 'every 30 minutes' (30m). For 'once in 30 minutes', explain that Iris schedules support recurrence only. Check cron_list if a matching schedule may already exist. Write a self-contained prompt with the action, target and reporting condition for one run. Return the schedule ID and next local run time to the user.",
             json!({
                 "name": {"type": "string", "description": "Short label for the schedule, in the user's language (e.g. \"Morning status report\")."},
                 "schedule": {"type": "string", "description": "5-field cron expression or interval such as `0 */4 * * *`, `30m`, `4h`, `1d`."},
@@ -333,12 +356,12 @@ fn common() -> Vec<ToolSpec> {
         spec(
             "cron_list",
             "List this session's scheduled wake-ups (ids, name, schedule, next run, run count and last status).",
-            json!({}),
+            json!({"id":{"type":"string","minLength":1,"description":"Show details including prompt for this schedule only."}}),
             &[],
         ),
         spec(
             "cron_delete",
-            "Delete one of this session's scheduled wake-ups by its id from cron_list.",
+            "Cancel future runs of one schedule in this session by ID. Work already started continues independently.",
             json!({"id": {"type": "string", "description": "The schedule id."}}),
             &["id"],
         ),
@@ -351,17 +374,34 @@ fn common() -> Vec<ToolSpec> {
     ]
 }
 
-/// Tools a child session running in standalone fallback mode does not get.
-/// In daemon mode, child sessions are full first-class sessions that can nest.
-pub const NOT_FOR_SUBAGENTS: [&str; 2] = ["ask_user", "update_goal"];
+/// Tools a child session does not get: the user is at its root's side.
+pub const NOT_FOR_CHILDREN: [&str; 2] = ["ask_user", "reparent_session"];
 
-const SPAWN_SESSION: &str = "Create and start a child session in the background. Every child is a full first-class session (there are no agent types): it has its own persistent history, full tool access, can spawn further child sessions up to 5 levels total (depth 0 root through depth 4), and can run on any configured provider/model.
+/// Tools the daemon serves: the command-line client has no other sessions
+/// and no schedules, and does not offer them.
+pub const NEED_THE_APP: [&str; 11] = [
+    "spawn_session",
+    "send_message",
+    "view_chat",
+    "stop_session",
+    "list_sessions",
+    "update_session_meta",
+    "delete_session",
+    "reparent_session",
+    "cron_create",
+    "cron_list",
+    "cron_delete",
+];
 
-You get its session id immediately; its final reply arrives later as a session report (starting a new turn if you have ended yours). Never poll or wait with sleep: carry on with independent work, or end your turn.
-
-Set `fork: true` when the child needs your current conversation context (and to share prompt cache). Otherwise give it a complete, self-contained `prompt` (objective, paths, constraints, and what to report). Split work by independent scope; child sessions share the working directory, so do not run two at once that edit the same files.
-
-Use `provider`, `model`, and `effort` when a task benefits from a different model (e.g. a faster model for narrow checks or a stronger model for deep analysis).";
+/// Built-in tools of earlier versions, taken out of a conversation that still
+/// lists them when it is opened.
+pub const REMOVED: [&str; 5] = [
+    "update_goal",
+    "send_session",
+    "share_status",
+    "share_start",
+    "share_manage",
+];
 
 /// The built-in tools of a set.
 pub fn specs_for(toolset: Toolset) -> Vec<ToolSpec> {
@@ -370,10 +410,62 @@ pub fn specs_for(toolset: Toolset) -> Vec<ToolSpec> {
         Toolset::Codex => codex(),
     };
     specs.extend(common());
-    specs.extend(super::share::specs());
     specs
 }
 
 pub fn specs() -> Vec<ToolSpec> {
     specs_for(Toolset::Standard)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Role {
+    Standalone,
+    Root,
+    Child,
+}
+
+pub(crate) fn available(
+    set: Toolset,
+    role: Role,
+    provider: &Provider,
+    has_skills: bool,
+) -> Vec<ToolSpec> {
+    let mut specs = specs_for(set);
+    specs.retain_mut(|tool| {
+        let name = tool.name.as_str();
+        if (role == Role::Standalone && NEED_THE_APP.contains(&name))
+            || (role == Role::Child && NOT_FOR_CHILDREN.contains(&name))
+        {
+            return false;
+        }
+        match name {
+            "web_search" => provider.protocol != Protocol::OpenaiChat,
+            "view_image" => provider.supports_images(),
+            "skill" => has_skills,
+            "read_file" if !provider.supports_images() => {
+                tool.description =
+                    "Read a text file with line numbers. This model cannot read images.".into();
+                true
+            }
+            _ => true,
+        }
+    });
+    specs
+}
+
+#[test]
+fn command_schemas_keep_each_protocols_argument_names() {
+    for (set, command, wait) in [
+        (Toolset::Standard, "command", "wait_ms"),
+        (Toolset::Codex, "cmd", "yield_time_ms"),
+    ] {
+        let schema = exec_command(set).parameters;
+        assert_eq!(schema["required"], json!([command]));
+        let fields = &schema["properties"];
+        assert_eq!(fields[command]["type"], "string");
+        assert_eq!(fields[wait]["type"], "integer");
+        assert!(fields.get("max_output_tokens").is_some());
+        assert_eq!(fields[wait]["minimum"], 0);
+        assert!(fields.get("background").is_none());
+    }
 }

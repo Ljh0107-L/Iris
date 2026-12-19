@@ -12,6 +12,8 @@ pub struct Screen {
     interactive: bool,
     /// The unfinished output line.
     partial: Vec<(String, Style)>,
+    /// In a pipe, only whether a line is open matters.
+    pipe_open: bool,
     /// Terminal rows the live area occupies below the first one.
     live_rows: u16,
     pub input: String,
@@ -28,15 +30,12 @@ fn columns(c: char) -> usize {
     }
 }
 
-fn width(text: &str) -> usize {
-    text.chars().map(columns).sum()
-}
-
 impl Screen {
     pub fn new(interactive: bool) -> Self {
         Screen {
             interactive,
             partial: Vec::new(),
+            pipe_open: false,
             live_rows: 0,
             input: String::new(),
             cursor: 0,
@@ -53,12 +52,14 @@ impl Screen {
                 match piece {
                     Piece::Inline(text, _) => {
                         write!(out, "{text}")?;
-                        self.track(&text);
+                        if !text.is_empty() {
+                            self.pipe_open = !text.ends_with('\n');
+                        }
                     }
                     Piece::Line(text, _) => {
-                        if !self.partial.is_empty() {
+                        if self.pipe_open {
                             writeln!(out)?;
-                            self.partial.clear();
+                            self.pipe_open = false;
                         }
                         if !text.is_empty() {
                             writeln!(out, "{text}")?;
@@ -86,16 +87,12 @@ impl Screen {
                         self.finish_partial(&mut out)?;
                     }
                     if !text.is_empty() {
-                        for segment in text.split('\n') {
-                            paint(&mut out, segment, kind)?;
-                            write!(out, "\r\n")?;
-                        }
+                        paint_lines(&mut out, &text, kind)?;
                     }
                 }
             }
         }
-        self.draw(&mut out)?;
-        out.flush()
+        self.draw(&mut out)
     }
 
     /// A remark from the interface itself. In a terminal it goes above a
@@ -106,21 +103,8 @@ impl Screen {
         }
         let mut out = io::stdout().lock();
         self.erase(&mut out)?;
-        for segment in text.split('\n') {
-            paint(&mut out, segment, Style::Dim)?;
-            write!(out, "\r\n")?;
-        }
-        self.draw(&mut out)?;
-        out.flush()
-    }
-
-    /// In a pipe, only whether a line is open matters.
-    fn track(&mut self, text: &str) {
-        if text.ends_with('\n') {
-            self.partial.clear();
-        } else if !text.is_empty() {
-            self.partial = vec![(String::new(), Style::Plain)];
-        }
+        paint_lines(&mut out, text, Style::Dim)?;
+        self.draw(&mut out)
     }
 
     fn finish_partial(&mut self, out: &mut impl Write) -> io::Result<()> {
@@ -147,25 +131,28 @@ impl Screen {
             .max(20);
         let mut rows = 0;
         if !self.partial.is_empty() {
-            let length: usize = self.partial.iter().map(|(text, _)| width(text)).sum();
+            let mut length = 0usize;
             for (text, kind) in &self.partial {
                 paint(out, text, *kind)?;
+                length += text.chars().map(columns).sum::<usize>();
             }
             write!(out, "\r\n")?;
-            rows += length.saturating_sub(1) / cols + 1;
+            rows = length.div_ceil(cols);
         }
         // Only the end of a long input is shown, on one row.
-        let before: Vec<char> = self.input.chars().take(self.cursor).collect();
         let room = cols - 3;
-        let mut start = before.len();
+        let mut start = self.byte_index(self.cursor);
         let mut used = 0;
-        while start > 0 && used + columns(before[start - 1]) <= room {
-            start -= 1;
-            used += columns(before[start]);
+        for (index, c) in self.input[..start].char_indices().rev() {
+            if used + columns(c) > room {
+                break;
+            }
+            start = index;
+            used += columns(c);
         }
         let mut shown = String::new();
         let mut shown_width = 0;
-        for c in self.input.chars().skip(start) {
+        for c in self.input[start..].chars() {
             if shown_width + columns(c) > room {
                 break;
             }
@@ -175,7 +162,7 @@ impl Screen {
         write!(out, "› {shown}")?;
         queue!(out, MoveToColumn(2 + used as u16))?;
         self.live_rows = rows as u16;
-        Ok(())
+        out.flush()
     }
 
     pub fn refresh(&mut self) -> io::Result<()> {
@@ -184,8 +171,7 @@ impl Screen {
         }
         let mut out = io::stdout().lock();
         self.erase(&mut out)?;
-        self.draw(&mut out)?;
-        out.flush()
+        self.draw(&mut out)
     }
 
     /// Leaves the terminal with the output complete and no input line.
@@ -196,7 +182,7 @@ impl Screen {
             if !self.partial.is_empty() {
                 self.finish_partial(&mut out)?;
             }
-        } else if !self.partial.is_empty() {
+        } else if self.pipe_open {
             writeln!(out)?;
         }
         out.flush()
@@ -240,6 +226,14 @@ impl Screen {
             .nth(character)
             .map_or(self.input.len(), |(index, _)| index)
     }
+}
+
+fn paint_lines(out: &mut impl Write, text: &str, kind: Style) -> io::Result<()> {
+    for segment in text.split('\n') {
+        paint(out, segment, kind)?;
+        write!(out, "\r\n")?;
+    }
+    Ok(())
 }
 
 fn paint(out: &mut impl Write, text: &str, kind: Style) -> io::Result<()> {

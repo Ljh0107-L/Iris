@@ -1,7 +1,7 @@
 //! Editing the model providers in `config.toml` from the app. The user's own
 //! comments and settings are left as they are.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use serde_json::{Value, json};
 use toml_edit::{ArrayOfTables, DocumentMut, InlineTable, Item, Table, value};
@@ -68,17 +68,13 @@ fn key_for(hub: &Hub, params: &Value) -> (Option<String>, BTreeMap<String, Strin
     let known = params["previous_name"]
         .as_str()
         .or_else(|| params["name"].as_str())
-        .and_then(|name| {
-            let config = hub.config().ok()?;
-            let provider = config.providers.get(name)?.clone();
-            Some((name.to_string(), provider))
-        });
+        .and_then(|name| Some((name, hub.config().ok()?.providers.remove(name)?)));
     let typed = params["api_key"].as_str().filter(|key| !key.is_empty());
     match known {
         Some((name, provider)) => {
             let key = typed
                 .map(str::to_string)
-                .or_else(|| hub.key(&name, &provider).ok().flatten());
+                .or_else(|| hub.key(name, &provider).ok().flatten());
             (key, provider.headers)
         }
         None => (typed.map(str::to_string), BTreeMap::new()),
@@ -112,16 +108,18 @@ pub async fn discover(hub: &Hub, params: &Value) -> Result<Value, String> {
 }
 
 fn wanted_models(params: &Value) -> Result<Vec<Model>, String> {
-    let models: Vec<Model> = serde_json::from_value(params["models"].clone())
+    let mut models: Vec<Model> = serde_json::from_value(params["models"].clone())
         .map_err(|error| format!("invalid `models`: {error}"))?;
     if models.is_empty() {
         return Err("add at least one model".into());
     }
-    for (index, model) in models.iter().enumerate() {
-        if model.id.trim().is_empty() {
+    let mut ids = HashSet::new();
+    for model in &mut models {
+        model.id = model.id.trim().into();
+        if model.id.is_empty() {
             return Err("every model needs its ID".into());
         }
-        if models[..index].iter().any(|other| other.id == model.id) {
+        if !ids.insert(&model.id) {
             return Err(format!("{} is listed twice: remove one of them", model.id));
         }
     }
@@ -130,7 +128,10 @@ fn wanted_models(params: &Value) -> Result<Vec<Model>, String> {
 
 fn model_table(model: &Model) -> Table {
     let mut table = Table::new();
-    table["id"] = value(model.id.trim());
+    table["id"] = value(&model.id);
+    if let Some(protocol) = model.protocol {
+        table["protocol"] = value(protocol.name());
+    }
     if let Some(name) = model.name.as_deref().filter(|n| !n.trim().is_empty()) {
         table["name"] = value(name.trim());
     }
@@ -145,11 +146,7 @@ fn model_table(model: &Model) -> Table {
     if !model.images {
         table["images"] = value(false);
     }
-    for (key, on) in [
-        ("fast", model.fast),
-        ("ultrafast", model.ultrafast),
-        ("local_only", model.local_only),
-    ] {
+    for (key, on) in [("fast", model.fast), ("ultrafast", model.ultrafast)] {
         if on {
             table[key] = value(true);
         }
@@ -166,12 +163,8 @@ fn model_table(model: &Model) -> Table {
 
 /// Adds or changes a provider. `api_key`, when given, goes to the Keychain.
 pub fn save(hub: &Hub, params: &Value) -> Result<(), String> {
-    let name = params["name"]
-        .as_str()
-        .unwrap_or_default()
-        .trim()
-        .to_string();
-    if !valid_name(&name) {
+    let name = params["name"].as_str().unwrap_or_default().trim();
+    if !valid_name(name) {
         return Err("give the model service a short name (letters, digits, - _ .)".into());
     }
     let previous = params["previous_name"].as_str().filter(|p| *p != name);
@@ -181,16 +174,13 @@ pub fn save(hub: &Hub, params: &Value) -> Result<(), String> {
 
     let mut document = read(hub)?;
     let table = providers(&mut document)?;
-    if previous.is_some() && table.contains_key(&name) {
-        return Err(format!("`{name}` already exists"));
-    }
-    if previous.is_none() && params["previous_name"].is_null() && table.contains_key(&name) {
+    if params["previous_name"].as_str() != Some(name) && table.contains_key(name) {
         return Err(format!("`{name}` already exists"));
     }
     let mut entry = match previous.and_then(|old| table.remove(old)) {
         Some(Item::Table(table)) => table,
         _ => table
-            .get(&name)
+            .get(name)
             .and_then(Item::as_table)
             .cloned()
             .unwrap_or_default(),
@@ -198,13 +188,11 @@ pub fn save(hub: &Hub, params: &Value) -> Result<(), String> {
     entry["protocol"] = value(protocol.name());
     entry["base_url"] = value(base_url);
     // The model new conversations use stays if it is still listed.
-    let current = entry
+    let default = entry
         .get("model")
         .and_then(Item::as_str)
-        .map(str::to_string);
-    let default = current
-        .filter(|current| models.iter().any(|m| &m.id == current))
-        .unwrap_or_else(|| models[0].id.clone());
+        .filter(|current| models.iter().any(|m| m.id == *current))
+        .unwrap_or(&models[0].id);
     entry["model"] = value(default);
     // Each model now carries its own limits.
     entry.remove("context_window");
@@ -216,25 +204,25 @@ pub fn save(hub: &Hub, params: &Value) -> Result<(), String> {
     entry.insert("models", Item::ArrayOfTables(list));
     let new_key = params["api_key"].as_str().filter(|key| !key.is_empty());
     if let Some(key) = new_key {
-        hub.secrets.set(&name, key)?;
+        hub.secrets.set(name, key)?;
         // The Keychain copy replaces any other way of finding the key.
         entry.remove("api_key");
         entry.remove("api_key_env");
     }
-    table.insert(&name, Item::Table(entry));
+    table.insert(name, Item::Table(entry));
     if let Some(old) = previous {
         if new_key.is_none()
             && let Some(key) = hub.secrets.get(old)
         {
-            hub.secrets.set(&name, &key)?;
+            hub.secrets.set(name, &key)?;
         }
         hub.secrets.delete(old)?;
         if document.get("default").and_then(Item::as_str) == Some(old) {
-            document["default"] = value(name.as_str());
+            document["default"] = value(name);
         }
     }
     if document.get("default").and_then(Item::as_str).is_none() {
-        document["default"] = value(name.as_str());
+        document["default"] = value(name);
     }
     write(hub, &document)
 }
@@ -266,20 +254,61 @@ fn without_chatgpt_plan(document: &mut DocumentMut) -> bool {
     !gone.is_empty()
 }
 
-/// Signing in with ChatGPT was removed in 1.5.4. What it left behind would
-/// keep the configuration from being read: its service is taken out, and the
-/// sign-in it kept is deleted.
-pub fn forget_chatgpt_plan(hub: &Hub) {
-    for file in ["chatgpt.json", "chatgpt.json.tmp", "chatgpt.lock"] {
+/// Takes the Local only switch of 1.5.0 to 1.5.6 out of every model in
+/// `document`. True if any model carried it.
+fn without_local_only(document: &mut DocumentMut) -> bool {
+    let Some(table) = document.get_mut("providers").and_then(Item::as_table_mut) else {
+        return false;
+    };
+    let mut found = false;
+    for (_, service) in table.iter_mut() {
+        match service.get_mut("models") {
+            Some(Item::ArrayOfTables(models)) => {
+                for model in models.iter_mut() {
+                    found |= model.remove("local_only").is_some();
+                }
+            }
+            Some(Item::Value(toml_edit::Value::Array(models))) => {
+                for model in models.iter_mut() {
+                    if let Some(model) = model.as_inline_table_mut() {
+                        found |= model.remove("local_only").is_some();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
+/// What earlier versions left behind that this one cannot read or has no use
+/// for. Signing in with ChatGPT was removed in 1.5.4; SSH hosts, Web Share
+/// and the Team chat in 2.0.0, and with them the Local only switch of a
+/// model. Their files are deleted and their settings taken out of
+/// `config.toml` in one write: either alone would keep it from being read.
+pub fn forget_removed_features(hub: &Hub) {
+    for file in [
+        "chatgpt.json",
+        "chatgpt.json.tmp",
+        "chatgpt.lock",
+        "hosts.json",
+        "share.json",
+        "team-chat.json",
+    ] {
         let _ = std::fs::remove_file(hub.home.root().join(file));
+    }
+    for file in ["share-cert.pem", "share-key.pem", "share-openssl.cnf"] {
+        let _ = std::fs::remove_file(hub.home.run().join(file));
     }
     let Ok(mut document) = read(hub) else {
         return;
     };
-    if without_chatgpt_plan(&mut document)
+    let plan = without_chatgpt_plan(&mut document);
+    let local_only = without_local_only(&mut document);
+    if (plan || local_only)
         && let Err(error) = write(hub, &document)
     {
-        eprintln!("irisd: cannot take the ChatGPT service out of config.toml: {error}");
+        eprintln!("irisd: cannot take what earlier versions left out of config.toml: {error}");
     }
 }
 
@@ -322,6 +351,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn model_ids_match_their_persisted_form_before_duplicate_checks() {
+        let models = wanted_models(&json!({"models": [{"id":" m "}]})).unwrap();
+        assert_eq!(models[0].id, "m");
+        assert!(wanted_models(&json!({"models": [{"id":"m"}, {"id":" m "}]})).is_err());
+    }
+
+    #[test]
     fn what_signing_in_with_chatgpt_left_behind_is_taken_out() {
         let text = r#"default = "ChatGPT"
 
@@ -354,6 +390,46 @@ id = "gpt-plan"
         );
         // Nothing to do the second time, nor for a configuration without it.
         assert!(!without_chatgpt_plan(&mut document));
+        assert_eq!(document.to_string(), cleaned);
+    }
+
+    #[test]
+    fn the_local_only_switch_is_taken_out_of_every_model() {
+        let text = r#"default = "relay"
+
+[providers.relay]
+protocol = "openai-chat"
+base_url = "https://example.com/v1"
+model = "one"
+
+# kept at home
+[[providers.relay.models]]
+id = "one"
+local_only = true
+fast = true
+
+[[providers.relay.models]]
+id = "two"
+
+[providers.inline]
+protocol = "anthropic"
+base_url = "https://example.com/v1"
+model = "a"
+models = [{ id = "a", local_only = true }, { id = "b" }]
+"#;
+        // As it stands, this version cannot read it.
+        assert!(Config::parse(text).is_err());
+        let mut document: DocumentMut = text.parse().unwrap();
+        assert!(without_local_only(&mut document));
+        let cleaned = document.to_string();
+        let config = Config::parse(&cleaned).unwrap();
+        assert!(config.providers["relay"].models[0].fast);
+        assert_eq!(config.providers["inline"].models.len(), 2);
+        assert!(
+            cleaned.contains("# kept at home") && !cleaned.contains("local_only"),
+            "{cleaned}"
+        );
+        assert!(!without_local_only(&mut document));
         assert_eq!(document.to_string(), cleaned);
     }
 }

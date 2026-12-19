@@ -21,7 +21,7 @@ pub struct Skill {
 }
 
 /// The `key: value` lines between `---` fences, and the rest.
-pub fn front_matter(text: &str) -> (BTreeMap<String, String>, &str) {
+fn front_matter(text: &str) -> (BTreeMap<String, String>, &str) {
     let mut fields = BTreeMap::new();
     let Some(rest) = text.strip_prefix("---\n") else {
         return (fields, text);
@@ -108,46 +108,21 @@ pub fn prompt_section(skills: &[Skill]) -> String {
 /// ASCII words (identifiers, English) and CJK bigrams from a message, used to
 /// surface the few skills most likely to matter for the current turn.
 fn keywords(text: &str) -> Vec<String> {
-    let mut words: Vec<String> = Vec::new();
-    let mut ascii = String::new();
-    let mut cjk_run = String::new();
-    let flush_cjk = |run: &str, out: &mut Vec<String>| {
-        let chars: Vec<char> = run.chars().collect();
-        for pair in chars.windows(2) {
-            out.push(pair.iter().collect::<String>());
+    let mut words: Vec<String> = text
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .filter(|word| word.len() >= 2)
+        .map(str::to_ascii_lowercase)
+        .collect();
+    for run in text.split(|ch| !('\u{4e00}'..='\u{9fff}').contains(&ch)) {
+        if run.is_empty() {
+            continue;
         }
+        let chars: Vec<_> = run.chars().collect();
         if chars.len() == 1 {
-            out.push(chars.iter().collect());
-        }
-    };
-    for ch in text.chars() {
-        if ch.is_ascii_alphanumeric() {
-            if !cjk_run.is_empty() {
-                flush_cjk(&cjk_run, &mut words);
-                cjk_run.clear();
-            }
-            ascii.push(ch.to_ascii_lowercase());
+            words.push(run.to_string());
         } else {
-            if !ascii.is_empty() {
-                if ascii.len() >= 2 {
-                    words.push(std::mem::take(&mut ascii));
-                } else {
-                    ascii.clear();
-                }
-            }
-            if ('\u{4e00}'..='\u{9fff}').contains(&ch) {
-                cjk_run.push(ch);
-            } else if !cjk_run.is_empty() {
-                flush_cjk(&cjk_run, &mut words);
-                cjk_run.clear();
-            }
+            words.extend(chars.windows(2).map(|pair| pair.iter().collect::<String>()));
         }
-    }
-    if !ascii.is_empty() && ascii.len() >= 2 {
-        words.push(ascii);
-    }
-    if !cjk_run.is_empty() {
-        flush_cjk(&cjk_run, &mut words);
     }
     words.sort();
     words.dedup();
@@ -165,12 +140,12 @@ pub fn relevant<'a>(skills: &'a [Skill], text: &str, limit: usize) -> Vec<&'a Sk
         .iter()
         .map(|skill| {
             let name = skill.name.to_lowercase();
-            let hay = format!("{name} {}", skill.description.to_lowercase());
+            let description = skill.description.to_lowercase();
             let mut score = 0usize;
             for word in &keywords {
                 if name.contains(word) {
                     score += 3;
-                } else if hay.contains(word) {
+                } else if description.contains(word) {
                     score += 1;
                 }
             }
@@ -235,6 +210,14 @@ mod tests {
         let hit = relevant(&skills, "帮我做一下代码审查", 3);
         assert_eq!(hit.len(), 1);
         assert_eq!(hit[0].name, "code-review");
+    }
+
+    #[test]
+    fn mixed_keywords_keep_boundaries_single_cjk_and_overlapping_pairs() {
+        assert_eq!(
+            keywords("Ab代码审X-查9z_ab"),
+            ["9z", "ab", "代码", "查", "码审"]
+        );
     }
 
     #[test]

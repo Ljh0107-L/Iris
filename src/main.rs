@@ -8,23 +8,22 @@ mod screen;
 use std::io::{BufRead, IsTerminal};
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::Arc;
 
 use crossterm::event::{
     DisableBracketedPaste, EnableBracketedPaste, Event as TermEvent, KeyCode, KeyEventKind,
     KeyModifiers,
 };
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::mpsc::{self, UnboundedSender};
+use tokio::sync::mpsc;
 
-use iris::agent::{Agent, AgentOptions, CompactError};
+use iris::agent::{Agent, AgentOptions};
 use iris::ask::{AskKind, Reply};
 use iris::config::Config;
 use iris::control::Control;
 use iris::event::Event;
 use iris::home::Home;
 use iris::store::{NewSession, Session};
-use iris::tools::{self, Toolbox};
+use iris::tools;
 
 use render::{Piece, Renderer, Style};
 use screen::Screen;
@@ -42,8 +41,6 @@ Usage: iris [options]
 
 Keys: Enter sends (steers a running turn), Tab queues, Esc stops,
 Up on an empty line takes back an unsent message, Ctrl+C stops or quits.
-Commands: /compact  /status  /stop  /queue <text>  /back  /help  /quit
-Any other message is sent instead of an answer.
 
 Data lives in $IRIS_HOME, or ~/.iris. Configure providers in config.toml:
 
@@ -55,6 +52,8 @@ Data lives in $IRIS_HOME, or ~/.iris. Configure providers in config.toml:
   model = \"<model id>\"
   api_key_env = \"ANTHROPIC_API_KEY\"
 ";
+
+const ONLY_ONE_SESSION: &str = "\n# Command-line client\n\nWork in this single session. There is no scheduler or delegation service.\n";
 
 #[derive(Default)]
 struct Args {
@@ -95,36 +94,14 @@ fn parse_args(mut list: impl Iterator<Item = String>) -> Result<Option<Args>, St
     Ok(Some(args))
 }
 
-enum Work {
-    Run,
-    Compact,
-}
-
-async fn work(mut agent: Agent, control: Control, mut queue: mpsc::UnboundedReceiver<Work>) {
+async fn work(mut agent: Agent, control: Control, mut queue: mpsc::UnboundedReceiver<()>) {
     let mut changes = control.watch_pending();
     loop {
-        let item = tokio::select! {
-            item = queue.recv() => match item {
-                Some(item) => item,
-                None => break,
-            },
-            // News of a background task starts a turn by itself.
-            changed = changes.changed() => {
-                if changed.is_err() {
-                    break;
-                }
-                Work::Run
-            }
-        };
-        match item {
-            Work::Run => {}
-            Work::Compact => {
-                if let Err(CompactError::Failed(reason)) = agent.compact_now().await {
-                    eprintln!("compaction failed: {reason}\r");
-                }
-            }
+        tokio::select! {
+            item = queue.recv() => if item.is_none() { break; },
+            _ = changes.changed() => {}
         }
-        if control.has_pending() || control.wake_due() || matches!(item, Work::Compact) {
+        if control.has_pending() || control.wake_due() {
             agent.run_pending().await;
         }
     }
@@ -133,9 +110,7 @@ async fn work(mut agent: Agent, control: Control, mut queue: mpsc::UnboundedRece
 /// What the input side needs.
 struct Input {
     control: Control,
-    work: UnboundedSender<Work>,
-    toolbox: Arc<Toolbox>,
-    status: String,
+    work: mpsc::UnboundedSender<()>,
 }
 
 enum After {
@@ -145,38 +120,12 @@ enum After {
 
 impl Input {
     fn submit(&self, text: String, screen: &mut Screen) -> std::io::Result<After> {
-        let say = |screen: &mut Screen, text: String| screen.remark(&text);
-        match text.trim() {
-            "" => {}
-            answer if self.answer(answer) => {}
-            "/quit" | "/exit" => return Ok(After::Quit),
-            "/help" => say(screen, HELP.into())?,
-            "/stop" => self.control.stop(),
-            "/compact" => {
-                let _ = self.work.send(Work::Compact);
+        if !text.trim().is_empty() && !self.answer(text.trim()) {
+            if self.control.is_running() {
+                screen.remark(&format!("[steering: {text}]"))?;
             }
-            "/back" => match self.control.take_back() {
-                Some(message) => say(screen, format!("[took back: {}]", message.shown()))?,
-                None => say(screen, "[nothing to take back]".into())?,
-            },
-            "/status" => {
-                let mut status = self.status.clone();
-                for line in self.toolbox.tasks.running_lines() {
-                    status.push_str(&format!("\nrunning {line}"));
-                }
-                say(screen, status)?;
-            }
-            other => {
-                if let Some(queued) = other.strip_prefix("/queue ") {
-                    self.queue(queued.to_string(), screen)?;
-                } else {
-                    if self.control.is_running() {
-                        say(screen, format!("[steering: {text}]"))?;
-                    }
-                    self.control.steer(text);
-                    let _ = self.work.send(Work::Run);
-                }
-            }
+            self.control.steer(text);
+            let _ = self.work.send(());
         }
         Ok(After::Continue)
     }
@@ -187,22 +136,20 @@ impl Input {
         let Some(ask) = gate.pending().into_iter().next() else {
             return false;
         };
-        let reply = match (&ask.kind, text) {
-            (AskKind::Question { questions }, text) if !text.starts_with('/') => {
-                // A number picks an option; anything else is the answer.
-                let chosen = text
-                    .parse::<usize>()
-                    .ok()
-                    .and_then(|n| n.checked_sub(1))
-                    .and_then(|n| questions.first()?.options.get(n))
-                    .map_or_else(|| text.to_string(), |option| option.label.clone());
-                Reply::Answers {
-                    answers: vec![vec![chosen]],
-                }
-            }
-            _ => return false,
-        };
-        gate.reply(&ask.id, reply)
+        let AskKind::Question { questions } = ask.kind;
+        // A number picks an option; anything else is the answer.
+        let chosen = text
+            .parse::<usize>()
+            .ok()
+            .and_then(|n| n.checked_sub(1))
+            .and_then(|n| questions.first()?.options.get(n))
+            .map_or(text, |option| &option.label);
+        gate.reply(
+            &ask.id,
+            Reply::Answers {
+                answers: vec![vec![chosen.into()]],
+            },
+        )
     }
 
     fn queue(&self, text: String, screen: &mut Screen) -> std::io::Result<()> {
@@ -210,7 +157,7 @@ impl Input {
             screen.remark(&format!("[queued: {text}]"))?;
         }
         self.control.queue(text);
-        let _ = self.work.send(Work::Run);
+        let _ = self.work.send(());
         Ok(())
     }
 
@@ -266,7 +213,6 @@ impl Input {
 enum Source {
     Key(TermEvent),
     Line(String),
-    Closed,
 }
 
 fn read_input(interactive: bool) -> mpsc::UnboundedReceiver<Source> {
@@ -279,14 +225,12 @@ fn read_input(interactive: bool) -> mpsc::UnboundedReceiver<Source> {
                 }
             }
         } else {
-            for line in std::io::stdin().lock().lines() {
-                let Ok(line) = line else { break };
+            for line in std::io::stdin().lock().lines().map_while(Result::ok) {
                 if sender.send(Source::Line(line)).is_err() {
                     return;
                 }
             }
         }
-        let _ = sender.send(Source::Closed);
     });
     receiver
 }
@@ -309,18 +253,17 @@ impl Drop for RawMode {
     }
 }
 
-async fn run(args: Args) -> Result<(), String> {
-    let home = Home::from_env().map_err(|error| error.to_string())?;
+async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+    let home = Home::from_env()?;
     let config = Config::load(&home.config_file())?;
-    let (name, mut provider) = config.provider(args.provider.as_deref()).map_err(|error| {
-        format!(
-            "{error}\nConfiguration file: {} (see --help)",
-            home.config_file().display()
-        )
-    })?;
-    if let Some(model) = args.model {
-        provider.select(&model);
-    }
+    let (name, provider) = config
+        .provider_for(args.provider.as_deref(), args.model.as_deref())
+        .map_err(|error| {
+            format!(
+                "{error}\nConfiguration file: {} (see --help)",
+                home.config_file().display()
+            )
+        })?;
     let api_key = provider.key()?;
 
     let session = match args.resume.as_deref() {
@@ -335,14 +278,18 @@ async fn run(args: Args) -> Result<(), String> {
             let cwd = match (args.no_folder, args.cwd) {
                 (true, _) => None,
                 (false, Some(dir)) => Some(dir),
-                (false, None) => Some(std::env::current_dir().map_err(|e| e.to_string())?),
+                (false, None) => Some(std::env::current_dir()?),
             };
-            Session::create(
+            Session::create_with_extra(
                 &home,
                 NewSession {
                     cwd,
-                    tools: tools::specs(),
+                    tools: tools::specs()
+                        .into_iter()
+                        .filter(|tool| !tools::NEED_THE_APP.contains(&tool.name.as_str()))
+                        .collect(),
                 },
+                Some(ONLY_ONE_SESSION),
             )
             .map_err(|error| format!("cannot start a session: {error}"))?
         }
@@ -361,48 +308,41 @@ async fn run(args: Args) -> Result<(), String> {
     let mut questions = control.gate().watch();
     let mut asked: Option<String> = None;
     let (events, mut incoming) = mpsc::unbounded_channel::<Event>();
+    let hidden_env = config.secret_env_names();
     let agent = Agent::new(
         session,
         AgentOptions {
             provider,
             api_key,
-            limits: config.limits.clone(),
-            hidden_env: config.secret_env_names(),
+            limits: config.limits,
+            hidden_env: hidden_env.clone(),
         },
         control.clone(),
         events,
     )?
-    .with_mcp(config.mcp_servers.clone(), config.secret_env_names());
+    .with_mcp(config.mcp_servers, hidden_env);
     let toolbox = agent.toolbox();
     let (work_sender, work_receiver) = mpsc::unbounded_channel();
     let worker = tokio::spawn(work(agent, control.clone(), work_receiver));
     let input = Input {
         control: control.clone(),
         work: work_sender,
-        toolbox: toolbox.clone(),
-        status: status.clone(),
     };
 
     let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
-    let _raw = interactive
-        .then(RawMode::enter)
-        .transpose()
-        .map_err(|error| error.to_string())?;
+    let _raw = interactive.then(RawMode::enter).transpose()?;
     let mut screen = Screen::new(interactive);
     let mut renderer = Renderer::default();
     let mut banner = format!("Iris · {status}");
     if resumed > 0 {
         banner.push_str(&format!("\nresumed with {resumed} history entries"));
     }
-    let io = |error: std::io::Error| error.to_string();
-    screen
-        .print(vec![Piece::Line(banner, Style::Dim)])
-        .map_err(io)?;
+    screen.print(vec![Piece::Line(banner, Style::Dim)])?;
 
     let mut source = read_input(interactive);
-    let mut interrupt = signal(SignalKind::interrupt()).map_err(io)?;
-    let mut terminate = signal(SignalKind::terminate()).map_err(io)?;
-    let mut hangup = signal(SignalKind::hangup()).map_err(io)?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut hangup = signal(SignalKind::hangup())?;
     let mut input_closed = false;
     // Set when work has been handed over and `Idle` has not come back.
     let mut busy = false;
@@ -431,14 +371,14 @@ async fn run(args: Args) -> Result<(), String> {
                         continue;
                     }
                 }
-                screen.print(renderer.render(event)).map_err(io)?;
+                screen.print(renderer.render(event))?;
             }
             Ok(()) = questions.changed() => {
                 let next = control.gate().pending().into_iter().next();
                 if next.as_ref().map(|ask| &ask.id) != asked.as_ref() {
                     asked = next.as_ref().map(|ask| ask.id.clone());
                     if let Some(ask) = next {
-                        screen.print(render::ask(&ask)).map_err(io)?;
+                        screen.print(render::ask(&ask))?;
                         // Nobody can answer once the input has ended.
                         if input_closed {
                             control.gate().reply(&ask.id, Reply::Skip);
@@ -449,27 +389,23 @@ async fn run(args: Args) -> Result<(), String> {
             item = source.recv(), if !input_closed => {
                 let after = match item {
                     Some(Source::Line(line)) => {
-                        let starts_work = !line.trim().is_empty()
-                            && (!line.starts_with('/')
-                                || line.starts_with("/queue ")
-                                || line.trim() == "/compact");
-                        busy |= starts_work;
-                        input.submit(line, &mut screen).map_err(io)?
+                        busy |= !line.trim().is_empty();
+                        input.submit(line, &mut screen)?
                     }
                     Some(Source::Key(TermEvent::Key(key))) if key.kind != KeyEventKind::Release => {
-                        input.key(key.code, key.modifiers, &mut screen).map_err(io)?
+                        input.key(key.code, key.modifiers, &mut screen)?
                     }
                     Some(Source::Key(TermEvent::Paste(text))) => {
                         screen.insert(&text.replace('\r', "\n"));
-                        screen.refresh().map_err(io)?;
+                        screen.refresh()?;
                         After::Continue
                     }
                     Some(Source::Key(TermEvent::Resize(..))) => {
-                        screen.refresh().map_err(io)?;
+                        screen.refresh()?;
                         After::Continue
                     }
                     Some(Source::Key(_)) => After::Continue,
-                    Some(Source::Closed) | None => {
+                    None => {
                         input_closed = true;
                         if let Some(ask) = control.gate().pending().first() {
                             control.gate().reply(&ask.id, Reply::Skip);
@@ -491,9 +427,9 @@ async fn run(args: Args) -> Result<(), String> {
     let _ = tokio::time::timeout(std::time::Duration::from_secs(3), worker).await;
     toolbox.processes.kill_all();
     while let Ok(event) = incoming.try_recv() {
-        screen.print(renderer.render(event)).map_err(io)?;
+        screen.print(renderer.render(event))?;
     }
-    screen.close().map_err(io)?;
+    screen.close()?;
     Ok(())
 }
 

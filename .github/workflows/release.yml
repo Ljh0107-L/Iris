@@ -10,13 +10,17 @@ on:
     tags: ['v*']
 
 permissions:
-  contents: write
+  contents: read
   actions: read
 
 jobs:
   # For a tag: whether CI passed on the commit, and the build of it that main already made.
   earlier:
     if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: read
+      actions: read
+      checks: read
     runs-on: ubuntu-latest
     timeout-minutes: 20
     outputs:
@@ -28,19 +32,22 @@ jobs:
         run: |
           # The newest run of a workflow on this commit, waited for if it is still going.
           latest() {
-            id=$(gh run list -R "$GITHUB_REPOSITORY" --workflow "$1" --branch main --commit "$GITHUB_SHA" --json databaseId --jq '.[0].databaseId // ""')
+            read -r id status result < <(gh run list -R "$GITHUB_REPOSITORY" --workflow "$1" --event push --branch main --commit "$GITHUB_SHA" --limit 1 --json databaseId,status,conclusion --jq '.[] | [.databaseId,.status,.conclusion] | @tsv') || return 1
             [ -n "$id" ] || return 0
-            gh run watch "$id" -R "$GITHUB_REPOSITORY" --interval 15 > /dev/null || true
-            [ "$(gh run view "$id" -R "$GITHUB_REPOSITORY" --json conclusion --jq .conclusion)" = success ] && echo "$id"
+            if [ "$status" != completed ]; then
+              gh run watch "$id" -R "$GITHUB_REPOSITORY" --interval 5 --exit-status >/dev/null || return 1
+              result=$(gh run view "$id" -R "$GITHUB_REPOSITORY" --json conclusion --jq .conclusion)
+            fi
+            [ "$result" = success ] && echo "$id"
           }
           [ -n "$(latest ci.yml)" ] || { echo "CI has not passed on $GITHUB_SHA: push it to main and wait for CI first."; exit 1; }
-          run=$(latest release.yml)
+          run=$(latest release.yml) || run=
           # Its build is kept for 7 days: after that, build again.
           if [ -n "$run" ] && [ -z "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run/artifacts" --jq '.artifacts[] | select(.name == "iris-mac" and .expired == false) | .id')" ]; then run=; fi
           echo "run=$run" >> "$GITHUB_OUTPUT"
           echo "build from main: ${run:-none, building now}"
 
-  irisd-mac:
+  app:
     needs: earlier
     if: ${{ !cancelled() && needs.earlier.result != 'failure' && needs.earlier.outputs.run == '' }}
     runs-on: macos-latest
@@ -49,44 +56,6 @@ jobs:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/rust
         with: { cache: release }
-      - run: cargo build --release --bin irisd
-      - uses: actions/upload-artifact@v7
-        with: { name: irisd-mac, path: target/release/irisd, retention-days: 1 }
-
-  # irisd for the Linux hosts Iris installs it on over SSH: static (musl), each on a runner of its own
-  # architecture, at the same time as the Mac build.
-  irisd-linux:
-    needs: earlier
-    if: ${{ !cancelled() && needs.earlier.result != 'failure' && needs.earlier.outputs.run == '' }}
-    strategy:
-      matrix:
-        include:
-          - { runner: ubuntu-latest, target: x86_64-unknown-linux-musl, name: irisd-linux-x86_64 }
-          - { runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, name: irisd-linux-aarch64 }
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/rust
-        with: { cache: "release-${{ matrix.target }}", target: "${{ matrix.target }}" }
-      # Prebuilt, so nothing is compiled to get it: zig links against musl.
-      - name: cargo-zigbuild
-        run: |
-          python3 -m venv "$RUNNER_TEMP/zig"
-          "$RUNNER_TEMP/zig/bin/pip" install --quiet cargo-zigbuild
-          echo "$RUNNER_TEMP/zig/bin" >> "$GITHUB_PATH"
-      - run: cargo zigbuild --release --bin irisd --target ${{ matrix.target }}
-      - run: mv target/${{ matrix.target }}/release/irisd ${{ matrix.name }}
-      - uses: actions/upload-artifact@v7
-        with: { name: "${{ matrix.name }}", path: "${{ matrix.name }}", retention-days: 1 }
-
-  app:
-    needs: [irisd-mac, irisd-linux]
-    if: ${{ !cancelled() && needs.irisd-mac.result == 'success' && needs.irisd-linux.result == 'success' }}
-    runs-on: macos-latest # Apple Silicon
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
         with: { node-version: 24, cache: npm }
       - uses: actions/cache@v6
@@ -94,19 +63,20 @@ jobs:
           path: |
             ~/Library/Caches/electron
             ~/Library/Caches/electron-builder
-          key: electron-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
-      - run: npm ci --no-audit --no-fund
-      - uses: actions/download-artifact@v7
-        with: { name: irisd-mac, path: target/release }
-      - uses: actions/download-artifact@v7
-        with: { pattern: irisd-linux-*, path: target/remote, merge-multiple: true }
-      - run: chmod +x target/release/irisd target/remote/*
-      - run: npx vite build
-      - run: npx electron-builder --mac --arm64 --publish never
+          key: electron-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('package-lock.json') }}
+          restore-keys: electron-${{ runner.os }}-${{ runner.arch }}-
+      - name: Build irisd alongside npm ci, then package once
+        run: |
+          npm run build:daemon &
+          daemon=$!
+          npm ci --prefer-offline --no-audit --no-fund
+          wait "$daemon"
+          npm run bundle
       - run: node build/release-manifest.mjs
       - uses: actions/upload-artifact@v7
         with:
           name: iris-mac
+          if-no-files-found: error
           compression-level: 0 # DMGs and ZIPs are already compressed
           retention-days: 7
           path: |
@@ -115,6 +85,9 @@ jobs:
             release/latest-mac.yml
 
   publish:
+    permissions:
+      contents: write
+      actions: read
     needs: [earlier, app]
     if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') && needs.earlier.result == 'success' && (needs.earlier.outputs.run != '' || needs.app.result == 'success') }}
     runs-on: ubuntu-latest
@@ -125,23 +98,19 @@ jobs:
         run: |
           tag="${GITHUB_REF_NAME#v}"
           node -e 'const v=require("./package.json").version; if (v!==process.argv[1]) { console.error(`package.json says ${v}`); process.exit(1) }' "$tag"
-          grep -q "^version = \"$tag\"$" Cargo.toml || { echo "Cargo.toml does not say $tag"; exit 1; }
+          grep -Fxq "version = \"$tag\"" Cargo.toml || { echo "Cargo.toml does not say $tag"; exit 1; }
           node build/release-notes.mjs "$tag" > release-notes.md
-      - name: The build made on main
-        if: needs.earlier.outputs.run != ''
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh run download "${{ needs.earlier.outputs.run }}" -R "$GITHUB_REPOSITORY" -n iris-mac -D release
-      - name: The build made just now
-        if: needs.earlier.outputs.run == ''
-        uses: actions/download-artifact@v7
-        with: { name: iris-mac, path: release }
+      - uses: actions/download-artifact@v7
+        with:
+          name: iris-mac
+          path: release
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.earlier.outputs.run || github.run_id }}
       - name: Publish
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           tag="${GITHUB_REF_NAME#v}"
-          ls release
-          grep -q "^version: $tag$" release/latest-mac.yml || { echo "The build is not of $tag"; exit 1; }
-          gh release create "$GITHUB_REF_NAME" release/*.dmg release/*.zip release/latest-mac.yml \
+          grep -Fxq "version: $tag" release/latest-mac.yml || { echo "The build is not of $tag"; exit 1; }
+          gh release create "$GITHUB_REF_NAME" "release/Iris-$tag-arm64-mac.dmg" "release/Iris-$tag-arm64-mac.zip" release/latest-mac.yml \
             --title "Iris $tag" --notes-file release-notes.md

@@ -85,17 +85,17 @@ async fn download(address: &str) -> Result<String, String> {
             .get(name)
             .and_then(|value| value.to_str().ok())
             .unwrap_or_default()
-            .to_string()
     };
     if status.is_redirection() {
+        let location = header("location");
         let target = url
-            .join(&header("location"))
-            .map_or_else(|_| header("location"), |target| target.to_string());
+            .join(location)
+            .map_or_else(|_| location.to_string(), |target| target.to_string());
         return Err(format!(
             "{address} redirects to another site: {target}\nCall web_fetch with that address if you want it."
         ));
     }
-    let content_type = header("content-type");
+    let content_type = header("content-type").to_owned();
     let mut body = Vec::new();
     let mut cut = false;
     let mut stream = response.bytes_stream();
@@ -118,8 +118,8 @@ async fn download(address: &str) -> Result<String, String> {
 }
 
 /// Long text is cut in the middle; the whole of it is kept in a file.
-fn limit(text: String, context: &CallContext) -> String {
-    match util::truncate_middle(&text, context.toolbox.max_output_chars) {
+fn limit(text: String, arguments: &Value, context: &CallContext) -> String {
+    match util::truncate_middle(&text, super::output_limit(arguments, context)) {
         Some(cut) => {
             let path = context
                 .toolbox
@@ -142,8 +142,8 @@ pub async fn fetch(arguments: &Value, context: &CallContext) -> ToolOutput {
     tokio::select! {
         _ = context.stop.cancelled() => ToolOutput::error(NOT_RUN),
         result = work => match result {
-            Ok(Ok(text)) => ToolOutput::ok(limit(text, context)),
-            Ok(Err(error)) => ToolOutput::error(limit(error, context)),
+            Ok(Ok(text)) => ToolOutput::ok(limit(text, arguments, context)),
+            Ok(Err(error)) => ToolOutput::error(limit(error, arguments, context)),
             Err(_) => ToolOutput::error(format!("{address} took too long")),
         },
     }
@@ -162,7 +162,6 @@ fn search_request(
         kind: UserKind::Input,
         batch: 0,
         images: Vec::new(),
-        sender: None,
     }];
     let tool = match provider.protocol {
         Protocol::Anthropic => {
@@ -220,79 +219,56 @@ fn search_request(
 
 /// The text, sources and token use of a search reply.
 fn search_result(protocol: Protocol, reply: &Value) -> (String, Vec<(String, String)>, Usage) {
+    fn list(value: &Value) -> &[Value] {
+        value.as_array().map_or(&[], Vec::as_slice)
+    }
     let mut text = String::new();
     let mut sources: Vec<(String, String)> = Vec::new();
-    let mut add = |title: &Value, url: &Value| {
-        if let Some(url) = url.as_str()
+    let mut add = |source: &Value, key: &str| {
+        if let Some(url) = source[key].as_str()
             && !sources.iter().any(|(_, known)| known == url)
         {
-            sources.push((title.as_str().unwrap_or(url).to_string(), url.to_string()));
+            let title = source["title"].as_str().unwrap_or(url);
+            sources.push((title.to_string(), url.to_string()));
         }
     };
-    let list = |value: &Value| value.as_array().cloned().unwrap_or_default();
-    let count = |value: &Value| value.as_u64().unwrap_or_default();
     let usage = match protocol {
         Protocol::Anthropic => {
             for block in list(&reply["content"]) {
-                if let Some(part) = block["text"].as_str() {
-                    text.push_str(part);
-                }
+                text.push_str(block["text"].as_str().unwrap_or_default());
                 for citation in list(&block["citations"]) {
-                    add(&citation["title"], &citation["url"]);
+                    add(citation, "url");
                 }
                 if block["type"] == "web_search_tool_result" {
                     for result in list(&block["content"]) {
-                        add(&result["title"], &result["url"]);
+                        add(result, "url");
                     }
                 }
             }
-            let usage = &reply["usage"];
-            Usage {
-                input: count(&usage["input_tokens"])
-                    + count(&usage["cache_read_input_tokens"])
-                    + count(&usage["cache_creation_input_tokens"]),
-                cached: count(&usage["cache_read_input_tokens"]),
-                output: count(&usage["output_tokens"]),
-                ..Usage::default()
-            }
+            Usage::default().anthropic(&reply["usage"])
         }
         Protocol::OpenaiResponses | Protocol::OpenaiChat => {
             for item in list(&reply["output"]) {
                 for part in list(&item["content"]) {
-                    if let Some(piece) = part["text"].as_str() {
-                        text.push_str(piece);
-                    }
+                    text.push_str(part["text"].as_str().unwrap_or_default());
                     for note in list(&part["annotations"]) {
-                        add(&note["title"], &note["url"]);
+                        add(note, "url");
                     }
                 }
             }
-            Usage {
-                input: count(&reply["usage"]["input_tokens"]),
-                cached: count(&reply["usage"]["input_tokens_details"]["cached_tokens"]),
-                output: count(&reply["usage"]["output_tokens"]),
-                reasoning: count(&reply["usage"]["output_tokens_details"]["reasoning_tokens"]),
-            }
+            Usage::responses(reply)
         }
         Protocol::Gemini => {
             let candidate = &reply["candidates"][0];
             for part in list(&candidate["content"]["parts"]) {
-                if part["thought"] != true
-                    && let Some(piece) = part["text"].as_str()
-                {
-                    text.push_str(piece);
+                if part["thought"] != true {
+                    text.push_str(part["text"].as_str().unwrap_or_default());
                 }
             }
             for chunk in list(&candidate["groundingMetadata"]["groundingChunks"]) {
-                add(&chunk["web"]["title"], &chunk["web"]["uri"]);
+                add(&chunk["web"], "uri");
             }
-            let usage = &reply["usageMetadata"];
-            Usage {
-                input: count(&usage["promptTokenCount"]),
-                cached: count(&usage["cachedContentTokenCount"]),
-                output: count(&usage["candidatesTokenCount"]) + count(&usage["thoughtsTokenCount"]),
-                reasoning: count(&usage["thoughtsTokenCount"]),
-            }
+            Usage::gemini(&reply["usageMetadata"])
         }
     };
     (text, sources, usage)
@@ -304,9 +280,6 @@ async fn run_search(
     provider: crate::config::Provider,
     key: Option<String>,
 ) -> Result<String, String> {
-    if let Some(why) = context.control.refused() {
-        return Err(why);
-    }
     let request = search_request(&provider, key.as_deref(), query)?;
     let client = crate::transport::client(&provider.base_url)?;
     let mut builder = client
@@ -382,7 +355,7 @@ pub async fn search(arguments: &Value, context: &CallContext) -> ToolOutput {
     match result {
         Ok(text) => {
             context.toolbox.reset_search_failures();
-            ToolOutput::ok(limit(text, context))
+            ToolOutput::ok(limit(text, arguments, context))
         }
         Err(error) => {
             let failures = context
@@ -390,7 +363,7 @@ pub async fn search(arguments: &Value, context: &CallContext) -> ToolOutput {
                 .search_failures
                 .fetch_add(1, Ordering::Relaxed)
                 + 1;
-            let mut message = limit(error, context);
+            let mut message = limit(error, arguments, context);
             if failures >= MAX_SEARCH_FAILURES {
                 message.push('\n');
                 message.push_str(SEARCH_PAUSED);

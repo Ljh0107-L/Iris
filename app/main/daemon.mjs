@@ -7,12 +7,17 @@ import { createInterface } from 'node:readline';
 export const PROTOCOL = 1;
 const RETRY_MS = [200, 500, 1000, 2000, 5000];
 
+export async function withTimeout(request, ms) {
+  let timer;
+  const timeout = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('timeout')), ms); });
+  try { return await Promise.race([request, timeout]); }
+  finally { clearTimeout(timer); }
+}
+
 export class Daemon extends EventEmitter {
   constructor({ command, args = ['attach'], env = process.env }) {
     super();
-    this.command = command;
-    this.args = args;
-    this.env = env;
+    Object.assign(this, { command, args, env });
     this.child = null;
     this.pending = new Map();
     this.nextId = 0;
@@ -25,7 +30,8 @@ export class Daemon extends EventEmitter {
   connect() {
     if (this.closed) return Promise.reject(new Error('Iris is quitting.'));
     if (this.ready) return this.ready;
-    const child = spawn(this.command, this.args, { env: this.env, stdio: ['pipe', 'pipe', 'pipe'] });
+    clearTimeout(this.timer);
+    const child = spawn(this.command, this.args, { env: this.env });
     this.child = child;
     let errors = '';
     child.stderr.on('data', chunk => { errors = (errors + chunk).slice(-2000); });
@@ -39,24 +45,21 @@ export class Daemon extends EventEmitter {
       for (const { reject } of this.pending.values()) reject(error);
       this.pending.clear();
       if (!this.closed) {
+        const wait = RETRY_MS[Math.min(this.failures++, RETRY_MS.length - 1)];
+        this.timer = setTimeout(() => this.connect().catch(() => {}), wait);
         this.emit('disconnected', error.message);
-        this.retry();
       }
     };
     child.on('error', error => gone(`Could not start irisd: ${error.message}`));
     child.on('close', () => gone());
-    this.ready = this.send('hello', { protocol: PROTOCOL }).then(hello => { this.failures = 0; return hello; });
-    this.ready.catch(() => {});
+    this.ready = this.send('hello', { protocol: PROTOCOL }).then(hello => {
+      // A request may have beaten the retry timer. Both paths need a fresh snapshot.
+      const reconnecting = this.failures > 0;
+      this.failures = 0;
+      if (reconnecting && !this.closed) this.emit('reconnected');
+      return hello;
+    });
     return this.ready;
-  }
-
-  retry() {
-    const wait = RETRY_MS[Math.min(this.failures++, RETRY_MS.length - 1)];
-    clearTimeout(this.timer);
-    this.timer = setTimeout(() => {
-      if (this.closed || this.child) return;
-      this.connect().then(() => this.emit('reconnected')).catch(() => {});
-    }, wait);
   }
 
   receive(line) {
@@ -74,8 +77,8 @@ export class Daemon extends EventEmitter {
     return new Promise((resolve, reject) => {
       if (!this.child) { reject(new Error('Not connected to the Iris background process.')); return; }
       const id = ++this.nextId;
-      this.pending.set(id, { resolve, reject });
       this.child.stdin.write(`${JSON.stringify({ id, method, params })}\n`);
+      this.pending.set(id, { resolve, reject });
     });
   }
 
@@ -86,13 +89,13 @@ export class Daemon extends EventEmitter {
 
   /** Stops the daemon and (unless `preserveTasks` is set) everything it runs. */
   async shutdown(timeoutMs = 3000, { preserveTasks = false } = {}) {
-    if (!this.child) { this.closed = true; return; }
-    const child = this.child;
-    const ended = new Promise(resolve => child.once('close', resolve));
-    const asked = this.send('shutdown', preserveTasks ? { preserve_tasks: true } : {}).catch(() => {});
     this.closed = true;
     clearTimeout(this.timer);
-    await Promise.race([Promise.all([asked, ended]), new Promise(resolve => setTimeout(resolve, timeoutMs))]);
+    const child = this.child;
+    if (!child) return;
+    const ended = new Promise(resolve => child.once('close', resolve));
+    const asked = this.send('shutdown', preserveTasks ? { preserve_tasks: true } : {}).catch(() => {});
+    await withTimeout(Promise.all([asked, ended]), timeoutMs).catch(() => {});
     child.kill();
   }
 

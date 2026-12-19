@@ -1,10 +1,11 @@
 //! Where API keys saved from the app are kept.
 //!
-//! On this Mac they live in the Keychain. On an SSH host they stay in memory:
-//! the app sends them when it connects and they are never written there.
+//! They live in the Keychain.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+
+use crate::util::lock;
 
 /// Environment variable that picks another store, for tests:
 /// `memory`, or the path of a keychain file to create and use.
@@ -23,26 +24,16 @@ pub struct Memory {
 
 impl Store for Memory {
     fn get(&self, name: &str) -> Option<String> {
-        self.values
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .get(name)
-            .cloned()
+        lock(&self.values).get(name).cloned()
     }
 
     fn set(&self, name: &str, value: &str) -> Result<(), String> {
-        self.values
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(name.into(), value.into());
+        lock(&self.values).insert(name.into(), value.into());
         Ok(())
     }
 
     fn delete(&self, name: &str) -> Result<(), String> {
-        self.values
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(name);
+        lock(&self.values).remove(name);
         Ok(())
     }
 }
@@ -58,6 +49,8 @@ mod keychain {
     use std::sync::Mutex;
 
     use security_framework::os::macos::keychain::{CreateOptions, SecKeychain};
+
+    use crate::util::lock;
 
     const SERVICE: &str = "dev.iris.provider-key";
     /// `errSecItemNotFound` (Security.framework C API).
@@ -120,14 +113,11 @@ mod keychain {
     }
 
     pub struct Keychain {
-        /// Opened upfront only for test keychain files. Production login
-        /// keychain operations go through `/usr/bin/security`.
+        /// `Some` for a test-only keychain file opened upfront (Rust API, no ACL work);
+        /// `None` for the user's login keychain (`/usr/bin/security` + open ACL).
         keychain: Option<SecKeychain>,
         /// Keeps data directories apart: one account per directory and name.
         scope: String,
-        /// `Some` for a test-only keychain file (Rust API, no ACL work);
-        /// `None` for the user's login keychain (stable CLI + open ACL).
-        file: Option<PathBuf>,
         /// Process-lifetime cache for production login keychain lookups so
         /// saving providers, listing settings, and starting turns do not
         /// repeatedly shell out or prompt the Keychain.
@@ -135,13 +125,12 @@ mod keychain {
     }
 
     impl Keychain {
-        pub fn login(scope: String) -> Result<Keychain, String> {
-            Ok(Keychain {
-                keychain: None,
+        pub fn new(scope: String, keychain: Option<SecKeychain>) -> Keychain {
+            Keychain {
+                keychain,
                 scope,
-                file: None,
                 cache: Mutex::default(),
-            })
+            }
         }
 
         /// A keychain file of its own, so tests never touch the user's.
@@ -157,12 +146,7 @@ mod keychain {
                     .create(path)
                     .map_err(|e| e.to_string())?
             };
-            Ok(Keychain {
-                keychain: Some(keychain),
-                scope,
-                file: Some(path.to_path_buf()),
-                cache: Mutex::default(),
-            })
+            Ok(Self::new(scope, Some(keychain)))
         }
 
         fn account(&self, name: &str) -> String {
@@ -185,11 +169,10 @@ mod keychain {
             String::from_utf8(password.as_ref().to_vec()).ok()
         }
 
-        fn run_security(&self, args: &[&str]) -> Option<std::process::Output> {
-            std::process::Command::new(SECURITY_CLI)
-                .args(args)
+        fn delete_item(account: &str) -> std::io::Result<std::process::Output> {
+            Command::new(SECURITY_CLI)
+                .args(["delete-generic-password", "-s", SERVICE, "-a", account])
                 .output()
-                .ok()
         }
 
         /// Marker file for the one-time open-ACL migration of an account.
@@ -219,7 +202,7 @@ mod keychain {
         /// is written immediately so subsequent reads never recreate it again.
         fn write_open_acl(&self, name: &str, value: &str) -> Result<(), String> {
             let account = self.account(name);
-            let _ = self.run_security(&["delete-generic-password", "-s", SERVICE, "-a", &account]);
+            let _ = Self::delete_item(&account);
             run_with_secret(&[
                 "add-generic-password",
                 "-s",
@@ -238,9 +221,7 @@ mod keychain {
         /// provider never calls `SecKeychain::find_generic_password` as irisd.
         fn delete_cli(&self, name: &str) -> Result<(), String> {
             let account = self.account(name);
-            let output = std::process::Command::new(SECURITY_CLI)
-                .args(["delete-generic-password", "-s", SERVICE, "-a", &account])
-                .output()
+            let output = Self::delete_item(&account)
                 .map_err(|error| format!("could not run {SECURITY_CLI}: {error}"))?;
             if output.status.success() || output.status.code() == Some(CLI_NOT_FOUND) {
                 self.remove_marker(&account);
@@ -254,9 +235,6 @@ mod keychain {
 
         /// Recreate a legacy item with a genuinely open ACL, once per account.
         fn migrate_open_acl(&self, name: &str, password: &str) {
-            if self.file.is_some() {
-                return;
-            }
             let account = self.account(name);
             if self.acl_marker(&account).exists() {
                 return;
@@ -269,14 +247,17 @@ mod keychain {
         /// CLI read through Apple's stable, code-signed `security` binary. Its
         /// ACL trust survives Iris updates (unlike the ad-hoc irisd CDHash).
         fn read_cli(&self, name: &str) -> CliRead {
-            let Some(output) = self.run_security(&[
-                "find-generic-password",
-                "-s",
-                SERVICE,
-                "-a",
-                &self.account(name),
-                "-w",
-            ]) else {
+            let Ok(output) = Command::new(SECURITY_CLI)
+                .args([
+                    "find-generic-password",
+                    "-s",
+                    SERVICE,
+                    "-a",
+                    &self.account(name),
+                    "-w",
+                ])
+                .output()
+            else {
                 return CliRead::Error;
             };
             if output.status.success() {
@@ -296,53 +277,34 @@ mod keychain {
             }
         }
 
-        fn cached(&self, name: &str) -> Option<Option<String>> {
-            self.cache
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .get(name)
-                .cloned()
-        }
-
         fn remember(&self, name: &str, value: Option<String>) {
-            self.cache
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .insert(name.to_string(), value);
+            lock(&self.cache).insert(name.to_string(), value);
         }
     }
 
     impl super::Store for Keychain {
         fn get(&self, name: &str) -> Option<String> {
             // Test keychain files keep the in-process API and its ACL behavior.
-            if self.file.is_some() {
+            if self.keychain.is_some() {
                 return self.read_api(name);
             }
-            if let Some(hit) = self.cached(name) {
+            if let Some(hit) = lock(&self.cache).get(name).cloned() {
                 return hit;
             }
             // Production login keychain: go through the stable system CLI so
             // the keychain trusts a binary that never changes with Iris builds.
             let found = match self.read_cli(name) {
-                CliRead::Found(password) => {
-                    self.migrate_open_acl(name, &password);
-                    Some(password)
+                CliRead::Found(password) => Some(password),
+                // One-time fallback for a pre-migration legacy item whose
+                // ACL only trusts irisd; never called again once migrated.
+                CliRead::Error if !self.acl_marker(&self.account(name)).exists() => {
+                    self.read_api(name)
                 }
-                CliRead::NotFound => None,
-                CliRead::Error => {
-                    // One-time fallback for a pre-migration legacy item whose
-                    // ACL only trusts irisd; never called again once migrated.
-                    let account = self.account(name);
-                    if !self.acl_marker(&account).exists()
-                        && let Some(password) = self.read_api(name)
-                    {
-                        self.migrate_open_acl(name, &password);
-                        Some(password)
-                    } else {
-                        None
-                    }
-                }
+                CliRead::NotFound | CliRead::Error => None,
             };
+            if let Some(password) = &found {
+                self.migrate_open_acl(name, password);
+            }
             self.remember(name, found.clone());
             found
         }
@@ -385,12 +347,10 @@ pub fn open(scope: &std::path::Path) -> Arc<dyn Store> {
     #[cfg(target_os = "macos")]
     {
         let scope = scope.display().to_string();
-        let opened = if wanted.is_empty() {
-            keychain::Keychain::login(scope)
-        } else {
-            keychain::Keychain::file(std::path::Path::new(&wanted), scope)
-        };
-        match opened {
+        if wanted.is_empty() {
+            return Arc::new(keychain::Keychain::new(scope, None));
+        }
+        match keychain::Keychain::file(std::path::Path::new(&wanted), scope) {
             Ok(store) => return Arc::new(store),
             Err(error) => {
                 eprintln!("irisd: cannot use the Keychain ({error}); keys stay in memory")

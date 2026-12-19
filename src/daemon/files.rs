@@ -1,9 +1,11 @@
 //! Browsing the files of a conversation's folder.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use serde_json::{Value, json};
+
+use super::git;
 
 const TEXT_PREVIEW_BYTES: usize = 1024 * 1024;
 const IMAGE_PREVIEW_BYTES: u64 = 20 * 1024 * 1024;
@@ -49,14 +51,10 @@ pub fn list(cwd: &Path, path: &str) -> Result<Value, String> {
                 return None;
             }
             // Follows links, so a linked folder opens like a folder.
-            let is_dir = std::fs::metadata(entry.path()).is_ok_and(|m| m.is_dir());
-            Some((is_dir, name))
+            Some((entry.path().is_dir(), name))
         })
         .collect();
-    entries.sort_by(|a, b| {
-        b.0.cmp(&a.0)
-            .then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase()))
-    });
+    entries.sort_by_cached_key(|(dir, name)| (!*dir, name.to_lowercase()));
     Ok(json!({
         "path": dir,
         "entries": entries
@@ -72,44 +70,47 @@ pub fn image_type(path: &Path) -> Option<&'static str> {
         "jpg" | "jpeg" => Some("image/jpeg"),
         "gif" => Some("image/gif"),
         "webp" => Some("image/webp"),
+        "svg" => Some("image/svg+xml"),
+        "bmp" => Some("image/bmp"),
+        "ico" => Some("image/x-icon"),
         _ => None,
     }
 }
 
-pub fn read(cwd: &Path, path: &str) -> Result<Value, String> {
+fn regular_file(cwd: &Path, path: &str) -> Result<(PathBuf, u64), String> {
     let file = resolve(cwd, path);
     let metadata = std::fs::metadata(&file).map_err(|e| format!("{}: {e}", file.display()))?;
     if !metadata.is_file() {
         return Err(format!("{} is not a regular file", file.display()));
     }
-    let size = metadata.len();
-    let data_url = |media: &str, limit: u64| -> Result<Value, String> {
-        if size > limit {
-            return Ok(Value::Null);
+    Ok((file, metadata.len()))
+}
+
+pub fn read(cwd: &Path, path: &str) -> Result<Value, String> {
+    let (file, size) = regular_file(cwd, path)?;
+    let preview = |kind: &str, media: &str, limit: u64| {
+        let mut result = json!({"path": file, "size": size, "kind": kind, "dataUrl": null});
+        if size <= limit {
+            let bytes = std::fs::read(&file).map_err(|e| e.to_string())?;
+            result["dataUrl"] = Value::String(format!("data:{media};base64,{}", base64(&bytes)));
         }
-        let bytes = std::fs::read(&file).map_err(|e| e.to_string())?;
-        Ok(json!(format!("data:{media};base64,{}", base64(&bytes))))
+        Ok(result)
     };
     if let Some(media) = image_type(&file) {
-        return Ok(json!({"path": file, "size": size, "kind": "image",
-                         "dataUrl": data_url(media, IMAGE_PREVIEW_BYTES)?}));
+        return preview("image", media, IMAGE_PREVIEW_BYTES);
     }
     if file
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
     {
-        return Ok(json!({"path": file, "size": size, "kind": "pdf",
-                         "dataUrl": data_url("application/pdf", PDF_PREVIEW_BYTES)?}));
+        return preview("pdf", "application/pdf", PDF_PREVIEW_BYTES);
     }
     let mut bytes = Vec::new();
-    std::io::Read::read_to_end(
-        &mut std::io::Read::take(
-            std::fs::File::open(&file).map_err(|e| e.to_string())?,
-            TEXT_PREVIEW_BYTES as u64 + 1,
-        ),
-        &mut bytes,
-    )
-    .map_err(|e| e.to_string())?;
+    std::fs::File::open(&file)
+        .map_err(|e| e.to_string())?
+        .take(TEXT_PREVIEW_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
     if bytes.contains(&0) {
         return Ok(json!({"path": file, "size": size, "kind": "binary"}));
     }
@@ -126,36 +127,26 @@ pub fn read(cwd: &Path, path: &str) -> Result<Value, String> {
 
 /// The whole file, to save somewhere else.
 pub fn bytes(cwd: &Path, path: &str) -> Result<Value, String> {
-    let file = resolve(cwd, path);
-    let metadata = std::fs::metadata(&file).map_err(|e| format!("{}: {e}", file.display()))?;
-    if !metadata.is_file() {
-        return Err(format!("{} is not a regular file", file.display()));
-    }
-    if metadata.len() > DOWNLOAD_BYTES {
+    let (file, size) = regular_file(cwd, path)?;
+    if size > DOWNLOAD_BYTES {
         return Err("files larger than 64 MB cannot be downloaded here".into());
     }
     let content = std::fs::read(&file).map_err(|e| e.to_string())?;
-    let name = file.file_name().map(|n| n.to_string_lossy().into_owned());
+    let name = file.file_name().map(|n| n.to_string_lossy());
     Ok(json!({"name": name, "data": base64(&content)}))
 }
 
 /// Every file git knows or would add; outside a repository, a bounded walk.
 fn all_files(root: &Path) -> Vec<String> {
-    let git = Command::new("git")
-        .args([
-            "ls-files",
-            "-z",
-            "--cached",
-            "--others",
-            "--exclude-standard",
-        ])
-        .current_dir(root)
-        .output();
-    if let Ok(output) = git
-        && output.status.success()
-    {
+    let args = [
+        "ls-files",
+        "-z",
+        "--cached",
+        "--others",
+        "--exclude-standard",
+    ];
+    if let Some(output) = git::output(root, &args) {
         return output
-            .stdout
             .split(|b| *b == 0)
             .filter(|p| !p.is_empty())
             .take(SEARCH_SCANNED)
@@ -193,16 +184,17 @@ fn all_files(root: &Path) -> Vec<String> {
 /// Files and folders whose path matches `query`: names that start with it
 /// first, then names that contain it, then paths that do.
 pub fn search(root: &Path, query: &str) -> Value {
+    ranked_matches(all_files(root), query)
+}
+
+fn ranked_matches(files: Vec<String>, query: &str) -> Value {
     let query = query.trim().trim_start_matches("./").to_lowercase();
-    let files = all_files(root);
     let mut folders = std::collections::BTreeSet::new();
     for file in &files {
-        let mut parent = Path::new(file).parent();
-        while let Some(dir) = parent.filter(|d| !d.as_os_str().is_empty()) {
-            if !folders.insert(format!("{}/", dir.display())) {
+        for dir in Path::new(file).ancestors().skip(1) {
+            if dir.as_os_str().is_empty() || !folders.insert(format!("{}/", dir.display())) {
                 break;
             }
-            parent = dir.parent();
         }
     }
     let mut ranked: Vec<(u8, usize, String)> = files
@@ -210,8 +202,8 @@ pub fn search(root: &Path, query: &str) -> Value {
         .chain(folders)
         .filter_map(|path| {
             let lower = path.to_lowercase();
-            let name = lower.trim_end_matches('/').rsplit('/').next()?.to_string();
-            let rank = if query.is_empty() || name.starts_with(&query) {
+            let name = lower.trim_end_matches('/').rsplit('/').next()?;
+            let rank = if name.starts_with(&query) {
                 0
             } else if name.contains(&query) {
                 1
@@ -224,11 +216,14 @@ pub fn search(root: &Path, query: &str) -> Value {
             Some((rank, depth, path))
         })
         .collect();
-    ranked.sort();
-    json!(
+    if ranked.len() > SEARCH_RESULTS {
+        ranked.select_nth_unstable(SEARCH_RESULTS);
+        ranked.truncate(SEARCH_RESULTS);
+    }
+    ranked.sort_unstable();
+    Value::Array(
         ranked
             .into_iter()
-            .take(SEARCH_RESULTS)
             .map(|(_, _, path)| {
                 let dir = path.ends_with('/');
                 let name = path
@@ -238,7 +233,7 @@ pub fn search(root: &Path, query: &str) -> Value {
                     .unwrap_or(&path);
                 json!({"path": path, "name": name, "dir": dir})
             })
-            .collect::<Vec<_>>()
+            .collect(),
     )
 }
 
@@ -247,6 +242,37 @@ pub use crate::util::{base64, decode_base64};
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diagrams_are_previewed_as_images_and_downloaded_unchanged() {
+        let folder = tempfile::tempdir().unwrap();
+        let name = "指标 plot.SVG";
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg"><text>指标</text></svg>"#;
+        std::fs::write(folder.path().join(name), svg).unwrap();
+        let preview = read(folder.path(), name).unwrap();
+        assert_eq!(preview["kind"], "image");
+        let saved = bytes(folder.path(), name).unwrap();
+        assert_eq!(saved["name"], name);
+        let encoded = base64(svg.as_bytes());
+        assert_eq!(saved["data"], encoded);
+        assert_eq!(
+            preview["dataUrl"],
+            format!("data:image/svg+xml;base64,{encoded}")
+        );
+    }
+
+    #[test]
+    fn search_limits_after_ranking_and_includes_each_folder_once() {
+        let mut files: Vec<_> = (0..60).rev().map(|i| format!("src/xhit{i:02}")).collect();
+        files.extend(["Hit/b".into(), "Hit/a".into(), "src/hit.rs".into()]);
+        let results = ranked_matches(files, " ./HIT ");
+        let hits = results.as_array().unwrap();
+        assert_eq!(hits.len(), SEARCH_RESULTS);
+        assert_eq!(hits[0], json!({"path": "Hit/", "name": "Hit", "dir": true}));
+        assert_eq!(hits[1]["path"], "src/hit.rs");
+        assert_eq!(hits[2]["path"], "src/xhit00");
+        assert_eq!(hits.last().unwrap()["path"], "src/xhit47");
+    }
 
     #[test]
     fn base64_round_trips() {

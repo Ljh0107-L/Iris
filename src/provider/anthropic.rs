@@ -38,12 +38,18 @@ pub fn request(
             "cache_control": {"type": "ephemeral"},
             "system": context.system,
             "tools": tools,
-            "messages": messages(context.history, provider.supports_images()),
+            "messages": messages(context.history),
         }),
     }
 }
 
-fn messages(history: &[Entry], allow_images: bool) -> Vec<Value> {
+fn image_part(image: &Image) -> Value {
+    json!({"type": "image", "source": {
+        "type": "base64", "media_type": image.media_type, "data": image.data,
+    }})
+}
+
+fn messages(history: &[Entry]) -> Vec<Value> {
     let mut out = Vec::new();
     for group in groups(history) {
         if let [Entry::Assistant(reply)] = group {
@@ -64,44 +70,17 @@ fn messages(history: &[Entry], allow_images: bool) -> Vec<Value> {
                 ..
             } = entry
             {
-                let tool_content = if images.is_empty() || !allow_images {
-                    json!(output)
-                } else {
-                    let multi = images.len() > 1;
-                    let mut blocks = Vec::with_capacity(images.len() * 2 + 1);
-                    if !output.is_empty() {
-                        blocks.push(json!({"type": "text", "text": output}));
-                    }
-                    for image in images {
-                        if multi && let Some(label) = &image.label {
-                            blocks
-                                .push(json!({"type": "text", "text": format!("[Image: {label}]")}));
-                        }
-                        blocks.push(json!({"type": "image", "source": {
-                            "type": "base64",
-                            "media_type": image.media_type,
-                            "data": image.data,
-                        }}));
-                    }
-                    Value::Array(blocks)
-                };
                 content.push(json!({
                     "type": "tool_result",
                     "tool_use_id": portable_id(call_id),
-                    "content": tool_content,
+                    "content": tool_output(output, images, "text", image_part),
                     "is_error": is_error,
                 }));
             }
         }
         for entry in group {
             if let Entry::User { text, images, .. } = entry {
-                for image in images {
-                    content.push(json!({"type": "image", "source": {
-                        "type": "base64",
-                        "media_type": image.media_type,
-                        "data": image.data,
-                    }}));
-                }
+                content.extend(images.iter().map(image_part));
                 // Empty text blocks are refused.
                 if !text.is_empty() {
                     content.push(json!({"type": "text", "text": text}));
@@ -148,22 +127,31 @@ pub struct AnthropicParser {
     complete: bool,
 }
 
+impl Usage {
+    // Anthropic reports uncached input separately. Later deltas may omit counters.
+    pub(crate) fn anthropic(mut self, usage: &Value) -> Self {
+        let uncached = self.input - self.cached - self.cache_write.unwrap_or_default();
+        if let Some(read) = usage["cache_read_input_tokens"].as_u64() {
+            self.cached = self.cached.max(read);
+            self.cache_read_reported = true;
+        }
+        self.cache_write = self
+            .cache_write
+            .max(usage["cache_creation_input_tokens"].as_u64());
+        self.input = uncached.max(number(usage, "input_tokens"))
+            + self.cached
+            + self.cache_write.unwrap_or_default();
+        self.output = self.output.max(number(usage, "output_tokens"));
+        self
+    }
+}
+
 impl AnthropicParser {
     fn read_usage(&mut self, usage: &Value) {
-        let input = number(usage, "input_tokens")
-            + number(usage, "cache_creation_input_tokens")
-            + number(usage, "cache_read_input_tokens");
-        let cached = number(usage, "cache_read_input_tokens");
-        let output = number(usage, "output_tokens");
-        if input == 0 && cached == 0 && output == 0 {
-            return;
+        let current = self.usage.unwrap_or_default().anthropic(usage);
+        if current.input > 0 || current.output > 0 {
+            self.usage = Some(current);
         }
-        let current = self.usage.get_or_insert_default();
-        if input > 0 {
-            current.input = input;
-        }
-        current.cached = current.cached.max(cached);
-        current.output = current.output.max(output);
     }
 
     fn start(&mut self, index: u64, raw: &Value, out: &mut Vec<Update>) {
@@ -214,13 +202,7 @@ impl AnthropicParser {
             }
             ("signature_delta", _) => append_field(raw, "signature", string(delta, "signature")),
             ("input_json_delta", BlockBody::ToolCall(call)) => {
-                let more = string(delta, "partial_json");
-                call.arguments.push_str(more);
-                out.push(Update::ToolArgs {
-                    index: slot,
-                    name: call.name.clone(),
-                    delta: more.into(),
-                });
+                append_args(call, slot, string(delta, "partial_json"), out);
             }
             ("citations_delta", _) => {
                 if let Some(citation) = delta.get("citation") {

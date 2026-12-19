@@ -1,11 +1,13 @@
 //! What the daemon's sessions share: the data directory, the configuration
 //! and the connected clients.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
-use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio_util::sync::CancellationToken;
@@ -18,37 +20,51 @@ use crate::message::Outgoing;
 use crate::prompt;
 use crate::secrets;
 use crate::store::{NewSession, Session};
-use crate::tools::subagent::{
+use crate::thinking;
+use crate::tools::sessions::{
     BoxFuture, CHILD_ROLE, MAX_DEPTH, MAX_RUNNING, SessionTree, SpawnRequest, SpawnedSession,
     fork_task,
 };
-use crate::tools::{self, NOT_FOR_SUBAGENTS, Toolset};
+use crate::tools::{self, Role, Toolset};
 
 use super::cron::CronStore;
 use super::host::{Host, lock};
 use super::info::{self, Info};
-use super::remote::Remotes;
-use super::share::{ShareManager, WebVisitor};
-use super::side_chat::SideChatStore;
 use super::terminal;
+use super::tree::{self, Infos, is_descendant, root_and_depth};
+
+fn unknown_session(id: &str) -> String {
+    format!(
+        "there is no session with id `{id}`. Check the ID in this tree with list_sessions(scope=\"tree\")."
+    )
+}
 
 struct Client {
     out: UnboundedSender<String>,
-    watching: HashSet<String>,
-    /// Monotonic per-session epoch bumped on every open/close so an async cold
-    /// `session.open` cannot re-subscribe after a subsequent `session.close`.
-    open_epoch: HashMap<String, u64>,
-    /// Present when this client came in over the built-in Web Share WebSocket.
-    visitor: Option<WebVisitor>,
-    /// Cancelling kicks a web visitor off immediately (Revoke / Stop).
-    kick: Option<CancellationToken>,
+    subscriptions: HashMap<String, Subscription>,
 }
 
 #[derive(Default)]
+struct Subscription {
+    watching: bool,
+    /// Monotonic per-session epoch bumped on every open/close so an async cold
+    /// `session.open` cannot re-subscribe after a subsequent `session.close`.
+    epoch: u64,
+}
+
+impl Client {
+    fn subscription(&mut self, session: &str) -> &mut Subscription {
+        self.subscriptions.entry(session.to_owned()).or_default()
+    }
+
+    fn watches(&self, session: &str) -> bool {
+        self.subscriptions.get(session).is_some_and(|s| s.watching)
+    }
+}
+
 struct InfosCache {
-    initialized: bool,
     dir_mtime: Option<SystemTime>,
-    by_id: HashMap<String, Info>,
+    by_id: Infos,
 }
 
 fn sessions_dir_mtime(home: &Home) -> Option<SystemTime> {
@@ -56,6 +72,15 @@ fn sessions_dir_mtime(home: &Home) -> Option<SystemTime> {
         .and_then(|meta| meta.modified())
         .ok()
 }
+
+/// How long changes to the list of sessions are gathered before clients are told.
+const SESSIONS_SETTLE: std::time::Duration = std::time::Duration::from_millis(40);
+
+// Keep fast switches warm, but never reset a session's automatic wake budget
+// while it could still count towards the sliding window.
+const WARM_HOSTS: usize = 8;
+const IDLE_TTL: Duration = Duration::from_secs(300);
+const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Everything an agent needs to talk to a model.
 pub struct Target {
@@ -66,33 +91,27 @@ pub struct Target {
     pub hidden_env: Vec<String>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
-pub struct Pushed {
-    pub providers: BTreeMap<String, Provider>,
-    pub default: Option<String>,
-    /// By service, the models that computer keeps to itself.
-    #[serde(default)]
-    pub local_only: BTreeMap<String, Vec<String>>,
+/// The interface and the prompt share a catalog. A service that names one
+/// model without listing it has that one.
+fn models(provider: &Provider) -> Cow<'_, [Model]> {
+    if provider.models.is_empty() && !provider.model.is_empty() {
+        Cow::Owned(vec![Model {
+            id: provider.model.clone(),
+            images: true,
+            ..Model::default()
+        }])
+    } else {
+        Cow::Borrowed(&provider.models)
+    }
 }
 
-/// A service's models as an interface shows and edits them. A service that
-/// names one model without listing it has that one.
 fn model_list(provider: &Provider) -> Vec<Value> {
-    let single = [Model {
-        id: provider.model.clone(),
-        images: true,
-        ..Model::default()
-    }];
-    let models: &[Model] = if provider.models.is_empty() {
-        &single
-    } else {
-        &provider.models
-    };
-    models
+    models(provider)
         .iter()
         .map(|model| {
             json!({
                 "id": model.id,
+                "protocol": model.protocol,
                 "name": model.name,
                 "context_window": model.context_window.unwrap_or(provider.context_window),
                 "max_output_tokens": model.max_output_tokens.unwrap_or(provider.max_output_tokens),
@@ -101,8 +120,7 @@ fn model_list(provider: &Provider) -> Vec<Value> {
                 "levels": crate::thinking::offered(Some(model)),
                 "fast": model.fast,
                 "ultrafast": model.ultrafast,
-                "local_only": model.local_only,
-                "speeds": crate::thinking::speeds(provider.protocol, model),
+                "speeds": crate::thinking::speeds(model.protocol.unwrap_or(provider.protocol), model),
             })
         })
         .collect()
@@ -116,25 +134,16 @@ pub struct Hub {
     pub secrets: Arc<dyn secrets::Store>,
     clients: Mutex<HashMap<u64, Client>>,
     pub hosts: Mutex<HashMap<String, Arc<Host>>>,
+    /// High-water mark across host lifetimes, not a per-session tombstone map.
+    next_seq: AtomicU64,
     /// In-memory cache of local session `.info.json` files keyed by directory mtime.
-    infos: Mutex<InfosCache>,
-    /// Hosts reached over SSH.
-    pub remotes: Remotes,
-    /// Model services given by an app connected from another computer. Kept
-    /// in memory only: their keys never touch this disk.
-    pub pushed: Mutex<Option<Pushed>>,
+    infos: Mutex<Option<InfosCache>>,
     /// Persistent Agent-created cron schedules.
     pub crons: Arc<CronStore>,
-    /// Whole-host Web Share state, auth, rate-limiting and live presence.
-    pub share: Arc<ShareManager>,
-    /// Side Chat (Team chat persistence & read-only Ask aside).
-    pub side_chat: Arc<SideChatStore>,
+    /// Set when the list of sessions changed and the clients have not been told.
+    sessions_dirty: tokio::sync::Notify,
     /// The update-resume marker consumed by this daemon at startup (for the UI toast).
     last_resume: Mutex<Option<super::update_resume::ResumeMarker>>,
-    /// Flips to true once `remote.configure` has delivered pushed settings.
-    configured: tokio::sync::watch::Sender<bool>,
-    /// The checksum of the program this daemon started from.
-    pub build: String,
     /// Set by `shutdown(preserve_tasks: true)` so detached background commands survive exit.
     pub preserve_tasks: std::sync::atomic::AtomicBool,
     /// Cancelled when the daemon should exit.
@@ -144,41 +153,20 @@ pub struct Hub {
 impl Hub {
     pub fn new(home: Home) -> Arc<Hub> {
         let crons = CronStore::load(&home);
-        let share = ShareManager::load(&home);
-        let (configured, _) = tokio::sync::watch::channel(false);
         Arc::new(Hub {
             secrets: secrets::open(home.root()),
             terminals: terminal::Terminals::default(),
             home,
             clients: Mutex::default(),
             hosts: Mutex::default(),
+            next_seq: AtomicU64::new(0),
             infos: Mutex::default(),
-            remotes: Remotes::default(),
-            pushed: Mutex::default(),
             crons,
-            share,
-            side_chat: Arc::new(SideChatStore::default()),
+            sessions_dirty: tokio::sync::Notify::new(),
             last_resume: Mutex::default(),
-            configured,
-            build: std::env::current_exe()
-                .and_then(std::fs::read)
-                .map(|bytes| super::remote::checksum(&bytes))
-                .unwrap_or_default(),
             preserve_tasks: std::sync::atomic::AtomicBool::new(false),
             shutdown: CancellationToken::new(),
         })
-    }
-
-    /// Marks that `remote.configure` has delivered provider settings from the
-    /// connecting app.
-    pub fn mark_configured(&self) {
-        self.configured.send_replace(true);
-    }
-
-    /// Waits until `remote.configure` has run (immediately returns if it already did).
-    pub async fn wait_configured(&self) {
-        let mut rx = self.configured.subscribe();
-        let _ = rx.wait_for(|done| *done).await;
     }
 
     pub fn connect(&self, client: u64, out: UnboundedSender<String>) {
@@ -186,130 +174,74 @@ impl Hub {
             client,
             Client {
                 out,
-                watching: HashSet::new(),
-                open_epoch: HashMap::new(),
-                visitor: None,
-                kick: None,
+                subscriptions: HashMap::new(),
             },
         );
-    }
-
-    pub fn connect_visitor(
-        &self,
-        client: u64,
-        out: UnboundedSender<String>,
-        visitor: WebVisitor,
-        kick: CancellationToken,
-    ) {
-        lock(&self.clients).insert(
-            client,
-            Client {
-                out,
-                watching: HashSet::new(),
-                open_epoch: HashMap::new(),
-                visitor: Some(visitor),
-                kick: Some(kick),
-            },
-        );
-    }
-
-    pub fn is_web_client(client: u64) -> bool {
-        client >= super::web::WEB_CLIENT_BASE
-    }
-
-    pub fn is_connected(&self, client: u64) -> bool {
-        lock(&self.clients).contains_key(&client)
-    }
-
-    /// Returns `None` if `client` is disconnected (or a web client without visitor metadata),
-    /// `Some(None)` for a connected host owner, and `Some(Some(visitor))` for a connected web visitor.
-    pub fn client_role(&self, client: u64) -> Option<Option<WebVisitor>> {
-        let visitor = lock(&self.clients).get(&client)?.visitor.clone();
-        if Self::is_web_client(client) && visitor.is_none() {
-            return None;
-        }
-        Some(visitor)
-    }
-
-    pub fn web_visitor(&self, client: u64) -> Option<WebVisitor> {
-        lock(&self.clients)
-            .get(&client)
-            .and_then(|c| c.visitor.clone())
     }
 
     pub fn disconnect(&self, client: u64) {
-        lock(&self.clients).remove(&client);
-    }
-
-    pub fn disconnect_visitor(&self, visitor_id: &str) {
-        let kicks: Vec<CancellationToken> = lock(&self.clients)
-            .values()
-            .filter(|c| c.visitor.as_ref().is_some_and(|v| v.id == visitor_id))
-            .filter_map(|c| c.kick.clone())
-            .collect();
-        for token in kicks {
-            token.cancel();
+        let removed = lock(&self.clients).remove(&client);
+        if let Some(client) = removed {
+            for (id, sub) in client.subscriptions {
+                if sub.watching
+                    && let Some(host) = self.loaded(&id)
+                {
+                    host.touch();
+                }
+            }
         }
     }
 
-    pub fn disconnect_all_visitors(&self) {
-        let kicks: Vec<CancellationToken> = lock(&self.clients)
-            .values()
-            .filter(|c| c.visitor.is_some())
-            .filter_map(|c| c.kick.clone())
-            .collect();
-        for token in kicks {
-            token.cancel();
+    fn advance_watch(&self, client: u64, session: &str, watching: Option<bool>) -> u64 {
+        let mut clients = lock(&self.clients);
+        let Some(client) = clients.get_mut(&client) else {
+            return 0;
+        };
+        let sub = client.subscription(session);
+        sub.epoch += 1;
+        if let Some(watching) = watching {
+            sub.watching = watching;
         }
+        sub.epoch
     }
 
     pub fn watch(&self, client: u64, session: &str) {
-        if let Some(client) = lock(&self.clients).get_mut(&client) {
-            client.watching.insert(session.to_string());
-        }
+        self.advance_watch(client, session, Some(true));
     }
 
     /// Bumps and returns the per-session open epoch before spawning an async cold open.
     pub fn begin_open(&self, client: u64, session: &str) -> u64 {
-        if let Some(client) = lock(&self.clients).get_mut(&client) {
-            let entry = client.open_epoch.entry(session.to_string()).or_insert(0);
-            *entry += 1;
-            *entry
-        } else {
-            0
-        }
+        self.advance_watch(client, session, None)
     }
 
     /// Subscribes only if no newer open/close occurred for `(client, session)`.
     pub fn watch_if_epoch(&self, client: u64, session: &str, epoch: u64) -> bool {
-        if let Some(client) = lock(&self.clients).get_mut(&client) {
-            let current = client.open_epoch.get(session).copied().unwrap_or(0);
-            if current == epoch {
-                client.watching.insert(session.to_string());
-                return true;
-            }
+        if let Some(sub) = lock(&self.clients)
+            .get_mut(&client)
+            .map(|client| client.subscription(session))
+            && sub.epoch == epoch
+        {
+            sub.watching = true;
+            return true;
         }
         false
     }
 
     pub fn unwatch(&self, client: u64, session: &str) {
-        if let Some(client) = lock(&self.clients).get_mut(&client) {
-            client.watching.remove(session);
-            let entry = client.open_epoch.entry(session.to_string()).or_insert(0);
-            *entry += 1;
+        if let Some(host) = self.loaded(session) {
+            host.touch();
         }
+        self.advance_watch(client, session, Some(false));
     }
 
     pub fn has_watchers(&self, session: &str) -> bool {
         lock(&self.clients)
             .values()
-            .any(|client| client.watching.contains(session))
+            .any(|client| client.watches(session))
     }
 
     pub fn send_to(&self, client: u64, message: &Value) {
-        if let Some(client) = lock(&self.clients).get(&client) {
-            let _ = client.out.send(message.to_string());
-        }
+        self.send_raw_to(client, message.to_string());
     }
 
     pub fn send_raw_to(&self, client: u64, text: String) {
@@ -319,22 +251,18 @@ impl Hub {
     }
 
     pub fn send_to_watchers(&self, session: &str, message: &Value) {
-        let clients = lock(&self.clients);
-        if !clients.values().any(|c| c.watching.contains(session)) {
-            return;
-        }
-        let text = message.to_string();
-        for client in clients.values() {
-            if client.watching.contains(session) {
-                let _ = client.out.send(text.clone());
-            }
-        }
+        self.send_watching(session, || message.to_string());
     }
 
     pub fn send_raw_to_watchers(&self, session: &str, text: String) {
+        self.send_watching(session, || text);
+    }
+
+    fn send_watching(&self, session: &str, serialize: impl FnOnce() -> String) {
+        let text = std::cell::LazyCell::new(serialize);
         for client in lock(&self.clients).values() {
-            if client.watching.contains(session) {
-                let _ = client.out.send(text.clone());
+            if client.watches(session) {
+                let _ = client.out.send((*text).clone());
             }
         }
     }
@@ -346,30 +274,11 @@ impl Hub {
         }
     }
 
-    /// Broadcasts only to host-owner clients (Unix socket / SSH attach), never to web visitors.
-    pub fn broadcast_owners(&self, message: &Value) {
-        let text = message.to_string();
-        for client in lock(&self.clients).values() {
-            if client.visitor.is_none() {
-                let _ = client.out.send(text.clone());
-            }
-        }
-    }
-
-    /// Broadcasts only to connected web visitors, never to desktop owner clients.
-    pub fn broadcast_visitors(&self, message: &Value) {
-        let text = message.to_string();
-        for client in lock(&self.clients).values() {
-            if client.visitor.is_some() {
-                let _ = client.out.send(text.clone());
-            }
-        }
-    }
-
     /// The host of a session, loading it on first use.
     pub fn host(self: &Arc<Self>, id: &str) -> Result<Arc<Host>, String> {
         let mut hosts = lock(&self.hosts);
         if let Some(host) = hosts.get(id) {
+            host.touch();
             return Ok(host.clone());
         }
         let host = Host::load(self.clone(), id)?;
@@ -381,48 +290,127 @@ impl Hub {
         lock(&self.hosts).get(id).cloned()
     }
 
+    /// Release the registry lock before taking any individual host's locks.
+    pub(super) fn loaded_hosts(&self) -> Vec<Arc<Host>> {
+        lock(&self.hosts).values().cloned().collect()
+    }
+
+    // In-session events must stay contiguous; on reload start strictly above
+    // all previous snapshots/events so a stale since_seq can never hit again.
+    pub(super) fn next_snapshot_seq(&self) -> u64 {
+        self.next_seq.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub(super) fn observe_seq(&self, seq: u64) {
+        self.next_seq.fetch_max(seq + 1, Ordering::Relaxed);
+    }
+
+    pub(super) async fn sweep_idle(self: Arc<Self>) {
+        loop {
+            tokio::select! {
+                _ = self.shutdown.cancelled() => return,
+                _ = tokio::time::sleep(SWEEP_INTERVAL) => {}
+            }
+            let hub = self.clone();
+            if let Err(error) =
+                tokio::task::spawn_blocking(move || hub.reclaim_idle(Instant::now())).await
+            {
+                eprintln!("irisd: idle sweep failed: {error}");
+            }
+        }
+    }
+
+    /// Also covers unwatched children and sessions that finished after close.
+    pub(super) fn reclaim_idle(&self, now: Instant) {
+        let mut candidates: Vec<_> = self
+            .loaded_hosts()
+            .into_iter()
+            .map(|host| (host.last_use(), host))
+            .collect();
+        candidates.sort_unstable_by_key(|(last, _)| std::cmp::Reverse(*last));
+        let mut warm = 0;
+        for (last, host) in candidates {
+            if Arc::strong_count(&host) != 2 || self.has_watchers(&host.id) {
+                continue;
+            }
+            warm += 1;
+            let age = now.saturating_duration_since(last);
+            if age < crate::control::WAKE_WINDOW
+                || (warm <= WARM_HOSTS && age < IDLE_TTL)
+                || !host.reclaimable()
+            {
+                continue;
+            }
+
+            // A lookup pins the host for the entire operation. Check identity,
+            // recent uses and subscriptions again under their registry locks;
+            // try_unwrap atomically excludes a racing weak watcher upgrade.
+            let mut hosts = lock(&self.hosts);
+            let clients = lock(&self.clients);
+            if !hosts.get(&host.id).is_some_and(|h| Arc::ptr_eq(h, &host))
+                || clients.values().any(|c| c.watches(&host.id))
+                || host.last_use() != last
+                || Arc::strong_count(&host) != 2
+            {
+                continue;
+            }
+            let (id, registered) = hosts.remove_entry(&host.id).unwrap();
+            drop(host);
+            match Arc::try_unwrap(registered) {
+                Err(busy) => {
+                    hosts.insert(id, busy);
+                }
+                Ok(retired) => {
+                    drop(clients);
+                    // Release the Agent's session file lock before a concurrent
+                    // host() can reload. Never quit, cancel or forget news here.
+                    drop(retired);
+                }
+            }
+        }
+    }
+
     pub fn cache_info(&self, info: Info) {
-        let mut cache = lock(&self.infos);
-        if cache.initialized {
+        if let Some(cache) = lock(&self.infos).as_mut() {
             cache.by_id.insert(info.id.clone(), info);
             cache.dir_mtime = sessions_dir_mtime(&self.home);
         }
     }
 
     pub fn uncache_info(&self, id: &str) {
-        let mut cache = lock(&self.infos);
-        if cache.initialized {
+        if let Some(cache) = lock(&self.infos).as_mut() {
             cache.by_id.remove(id);
             cache.dir_mtime = sessions_dir_mtime(&self.home);
         }
     }
 
-    fn local_infos(&self) -> Vec<Info> {
+    fn local_infos(&self) -> Infos {
+        // Serialize a cache miss with cache_info/uncache_info. Otherwise a scan
+        // started before an archive can publish the old flag with the new mtime.
+        let mut slot = lock(&self.infos);
         let current_mtime = sessions_dir_mtime(&self.home);
+        if let Some(cache) = slot.as_ref()
+            && cache.dir_mtime == current_mtime
         {
-            let cache = lock(&self.infos);
-            if cache.initialized && cache.dir_mtime == current_mtime {
-                let mut list: Vec<Info> = cache.by_id.values().cloned().collect();
-                list.sort_by(|a, b| b.updated.cmp(&a.updated).then_with(|| b.id.cmp(&a.id)));
-                return list;
-            }
+            return cache.by_id.clone();
         }
-        let fresh = info::list(&self.home);
-        let refreshed_mtime = sessions_dir_mtime(&self.home);
-        let mut cache = lock(&self.infos);
-        cache.by_id = fresh
-            .iter()
-            .map(|item| (item.id.clone(), item.clone()))
+        let fresh: Infos = info::scan(&self.home)
+            .into_iter()
+            .map(|item| (item.id.clone(), item))
             .collect();
-        cache.dir_mtime = refreshed_mtime;
-        cache.initialized = true;
+        *slot = Some(InfosCache {
+            dir_mtime: current_mtime,
+            by_id: fresh.clone(),
+        });
         fresh
     }
 
     /// Every session with what is happening in it.
     pub fn session_list(&self) -> Value {
-        let list: Vec<Value> = self
-            .local_infos()
+        // Tree operations and cron checks need the map, not a sorted list.
+        let mut infos: Vec<_> = self.local_infos().into_values().collect();
+        info::sort_recent(&mut infos);
+        let list: Vec<Value> = infos
             .into_iter()
             .map(|info| {
                 let host = self.loaded(&info.id);
@@ -435,9 +423,6 @@ impl Hub {
                 value
             })
             .collect();
-        let mut list = list;
-        list.extend(self.remotes.sessions());
-        list.sort_by_key(|info| std::cmp::Reverse(info["updated"].as_u64()));
         Value::Array(list)
     }
 
@@ -453,297 +438,200 @@ impl Hub {
     fn models_from_config(config: &Config) -> Vec<(String, String, Option<String>)> {
         let mut out = Vec::new();
         for (provider_name, provider) in &config.providers {
-            if provider.models.is_empty() {
-                if !provider.model.is_empty() {
-                    out.push((provider_name.clone(), provider.model.clone(), None));
-                }
-            } else {
-                for model in &provider.models {
-                    out.push((
-                        provider_name.clone(),
-                        model.id.clone(),
-                        model
-                            .name
-                            .clone()
-                            .filter(|n| !n.is_empty() && n != &model.id),
-                    ));
-                }
+            for model in models(provider).iter() {
+                let name = model
+                    .name
+                    .as_ref()
+                    .filter(|n| !n.is_empty() && *n != &model.id);
+                out.push((provider_name.clone(), model.id.clone(), name.cloned()));
             }
         }
         out
     }
 
     /// The latest info map for all local sessions (preferring loaded hosts).
-    pub(crate) fn all_infos(&self) -> HashMap<String, Info> {
-        self.local_infos()
-            .into_iter()
-            .map(|item| {
-                let info = self.loaded(&item.id).map_or(item, |host| host.info());
-                (info.id.clone(), info)
-            })
-            .collect()
-    }
-
-    /// Walks up `parent_id` to find `(root_id, depth)` of `session_id`.
-    fn root_and_depth(infos: &HashMap<String, Info>, session_id: &str) -> (String, usize) {
-        let mut current = session_id.to_string();
-        let mut depth = 0usize;
-        let mut seen = HashSet::new();
-        seen.insert(current.clone());
-        while let Some(parent) = infos.get(&current).and_then(|i| i.parent_id.as_ref()) {
-            if !infos.contains_key(parent) || !seen.insert(parent.clone()) {
-                break;
+    pub(crate) fn all_infos(&self) -> Infos {
+        let mut infos = self.local_infos();
+        for host in self.loaded_hosts() {
+            if let Some(info) = infos.get_mut(&host.id) {
+                *info = host.info();
             }
-            current = parent.clone();
-            depth += 1;
         }
-        (current, depth)
-    }
-
-    /// Whether `candidate` is a strict descendant of `ancestor`.
-    fn is_descendant(infos: &HashMap<String, Info>, ancestor: &str, candidate: &str) -> bool {
-        let mut current = candidate;
-        let mut seen = HashSet::new();
-        seen.insert(current.to_string());
-        while let Some(parent) = infos.get(current).and_then(|i| i.parent_id.as_deref()) {
-            if parent == ancestor {
-                return true;
-            }
-            if !seen.insert(parent.to_string()) {
-                break;
-            }
-            current = parent;
-        }
-        false
+        infos
     }
 
     /// Returns `id` and all its descendants in post-order (leaves first, `id` last).
     pub fn subtree_postorder(&self, id: &str) -> Vec<String> {
-        let infos = self.all_infos();
-        let mut children_map: HashMap<String, Vec<String>> = HashMap::new();
-        for info in infos.values() {
-            if let Some(parent) = &info.parent_id {
-                children_map
-                    .entry(parent.clone())
-                    .or_default()
-                    .push(info.id.clone());
-            }
-        }
-        fn visit(
-            node: &str,
-            children_map: &HashMap<String, Vec<String>>,
-            seen: &mut HashSet<String>,
-            out: &mut Vec<String>,
-        ) {
-            if !seen.insert(node.to_string()) {
-                return;
-            }
-            if let Some(children) = children_map.get(node) {
-                for child in children {
-                    visit(child, children_map, seen, out);
-                }
-            }
-            out.push(node.to_string());
-        }
-        let mut out = Vec::new();
-        let mut seen = HashSet::new();
-        visit(id, &children_map, &mut seen, &mut out);
-        out
+        tree::postorder(&self.all_infos(), id)
     }
 
-    /// Whether any direct child session of `parent_id` is currently running or
-    /// waiting on a question.
-    pub fn has_running_children(&self, parent_id: &str) -> bool {
-        let hosts: Vec<Arc<Host>> = lock(&self.hosts).values().cloned().collect();
-        hosts.into_iter().any(|host| {
-            host.info().parent_id.as_deref() == Some(parent_id)
-                && (host.is_running() || host.is_waiting())
-        })
-    }
-
-    /// Delivers a structured `<session_event>` notice to a parent session.
-    pub fn notify_parent(self: &Arc<Self>, parent_id: &str, notice: TaskNotice) {
-        let wake = notice.wake;
-        let Ok(parent) = self.host(parent_id) else {
-            return;
-        };
-        parent.control.notify(notice);
-        if wake && parent.control.wake_due() {
-            parent.schedule_wake();
-        }
-    }
-
-    /// Resolves `(provider, model, thinking, speed)` for spawning a child session,
-    /// allowing cross-provider and cross-model delegation with case-insensitive
-    /// matching and full configured model hints on mismatch.
-    fn resolve_spawn_target(
-        &self,
+    /// Resolve child models against the same catalog shown in the prompt.
+    fn child_model(
+        config: &Config,
         parent: &Info,
         asked_provider: Option<&str>,
         asked_model: Option<&str>,
-        asked_effort: Option<&str>,
-    ) -> Result<(Target, String, String), String> {
-        let config = self.config()?;
-        let all_models = Self::models_from_config(&config);
-        let all_models_hint = || {
+    ) -> Result<(String, String), String> {
+        let all_models = std::cell::LazyCell::new(|| Self::models_from_config(config));
+        let error = |reason: String| {
             let lines = prompt::models_list_lines(&all_models);
-            if lines.is_empty() {
-                "(none configured)".to_string()
+            let hint = if lines.is_empty() {
+                "(none configured)"
             } else {
-                lines.trim_end().to_string()
-            }
+                lines.trim_end()
+            };
+            format!("{reason}. All configured models:\n{hint}")
         };
-
-        let (provider_name, resolved_model) = match (asked_provider, asked_model) {
-            (Some(p), asked_model) => {
-                let matched_provider = if config.providers.contains_key(p) {
-                    p.to_string()
-                } else {
-                    let ci: Vec<&String> = config
-                        .providers
-                        .keys()
-                        .filter(|k| k.eq_ignore_ascii_case(p))
-                        .collect();
-                    if ci.len() == 1 {
-                        ci[0].clone()
-                    } else {
-                        return Err(format!(
-                            "unknown provider `{p}`. All configured models:\n{}",
-                            all_models_hint()
-                        ));
-                    }
-                };
-                let (_, found) = config.provider(Some(&matched_provider))?;
-                let model = match asked_model {
-                    Some(m) => {
-                        let provider_models: Vec<(String, Option<String>)> = if found
-                            .models
-                            .is_empty()
-                        {
-                            if found.model.is_empty() {
-                                Vec::new()
-                            } else {
-                                vec![(found.model.clone(), None)]
-                            }
-                        } else {
-                            found
-                                .models
-                                .iter()
-                                .map(|item| {
-                                    (item.id.clone(), item.name.clone().filter(|n| !n.is_empty()))
-                                })
-                                .collect()
-                        };
-                        let exact: Vec<&str> = provider_models
-                            .iter()
-                            .filter(|(id, name)| id == m || name.as_deref() == Some(m))
-                            .map(|(id, _)| id.as_str())
-                            .collect();
-                        if exact.len() == 1 {
-                            exact[0].to_string()
-                        } else if !exact.is_empty() {
-                            return Err(format!(
-                                "model `{m}` is ambiguous in provider `{matched_provider}`. All configured models:\n{}",
-                                all_models_hint()
-                            ));
-                        } else {
-                            let ci: Vec<&str> = provider_models
-                                .iter()
-                                .filter(|(id, name)| {
-                                    id.eq_ignore_ascii_case(m)
-                                        || name
-                                            .as_deref()
-                                            .is_some_and(|n| n.eq_ignore_ascii_case(m))
-                                })
-                                .map(|(id, _)| id.as_str())
-                                .collect();
-                            if ci.len() == 1 {
-                                ci[0].to_string()
-                            } else if provider_models.is_empty() {
-                                m.to_string()
-                            } else {
-                                return Err(format!(
-                                    "provider `{matched_provider}` has no model `{m}`. All configured models:\n{}",
-                                    all_models_hint()
-                                ));
-                            }
-                        }
-                    }
-                    None if matched_provider != parent.provider => found.model.clone(),
-                    None => parent.model.clone(),
-                };
-                (matched_provider, model)
-            }
-            (None, Some(m)) => {
-                // First look for exact matches across all configured providers, then
-                // fall back to case-insensitive matching on model ID or display name.
-                let exact: Vec<&(String, String, Option<String>)> = all_models
-                    .iter()
-                    .filter(|(_, id, name)| id == m || name.as_deref() == Some(m))
-                    .collect();
-                let candidates = if !exact.is_empty() {
-                    exact
-                } else {
-                    all_models
-                        .iter()
-                        .filter(|(_, id, name)| {
-                            id.eq_ignore_ascii_case(m)
-                                || name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(m))
-                        })
-                        .collect()
-                };
-                if candidates.len() == 1 {
-                    (candidates[0].0.clone(), candidates[0].1.clone())
-                } else if candidates.len() > 1 {
-                    let parent_matches: Vec<_> = candidates
-                        .iter()
-                        .filter(|(p, _, _)| p == &parent.provider)
-                        .collect();
-                    if parent_matches.len() == 1 {
-                        (parent_matches[0].0.clone(), parent_matches[0].1.clone())
-                    } else {
-                        let matched_providers: Vec<&str> =
-                            candidates.iter().map(|(p, _, _)| p.as_str()).collect();
-                        return Err(format!(
-                            "model `{m}` matches multiple providers ({}). Pass `provider` explicitly. All configured models:\n{}",
-                            matched_providers.join(", "),
-                            all_models_hint()
-                        ));
-                    }
-                } else {
-                    return Err(format!(
-                        "unknown model `{m}`. All configured models:\n{}",
-                        all_models_hint()
-                    ));
+        let provider = match asked_provider {
+            Some("inherit") => Some(parent.provider.as_str()),
+            Some(p) if !config.providers.contains_key(p) => {
+                let mut found = config
+                    .providers
+                    .keys()
+                    .filter(|k| k.eq_ignore_ascii_case(p));
+                match (found.next(), found.next()) {
+                    (Some(name), None) => Some(name.as_str()),
+                    _ => return Err(error(format!("unknown provider `{p}`"))),
                 }
             }
-            (None, None) => (parent.provider.clone(), parent.model.clone()),
+            other => other,
         };
-
-        let (_, mut found) = config.provider(Some(&provider_name))?;
-        let switching_provider = provider_name != parent.provider;
-        if !resolved_model.is_empty() {
-            found.select(&resolved_model);
+        if asked_model == Some("inherit") {
+            // Inherit the id, not a display name that could select some other model.
+            let p = provider.unwrap_or(&parent.provider);
+            let id = if parent.model.is_empty() {
+                &config.provider(Some(&parent.provider))?.1.model
+            } else {
+                &parent.model
+            };
+            if p != parent.provider && !all_models.iter().any(|(name, m, _)| name == p && m == id) {
+                return Err(error(format!("provider `{p}` has no model `{id}`")));
+            }
+            return Ok((p.into(), id.clone()));
         }
-        let same_model = !switching_provider && found.model == parent.model;
-        let thinking = match asked_effort {
-            Some(level) => level.to_string(),
-            None if same_model => parent.thinking.clone(),
-            None => String::new(),
+        let Some(model) = asked_model else {
+            let p = provider.unwrap_or(&parent.provider);
+            let selected = config
+                .providers
+                .get(p)
+                .ok_or_else(|| format!("provider `{p}` is not in config.toml"))?;
+            // Resolve a legacy parent's blank model before inheriting model-specific settings.
+            let model = if p == parent.provider && !parent.model.is_empty() {
+                &parent.model
+            } else {
+                &selected.model
+            };
+            return Ok((p.into(), model.clone()));
         };
-        let speed = if same_model {
-            parent.speed.clone()
+        // Exact IDs and display names take priority, even over a case-insensitive
+        // match in the parent's provider.
+        let candidates = |matches: fn(&str, &str) -> bool| {
+            all_models
+                .iter()
+                .filter(|(p, id, name)| {
+                    provider.is_none_or(|wanted| p == wanted)
+                        && (matches(id, model)
+                            || name.as_deref().is_some_and(|n| matches(n, model)))
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut found = candidates(str::eq);
+        let exact = !found.is_empty();
+        if !exact {
+            found = candidates(str::eq_ignore_ascii_case);
+        }
+        if let [(p, id, _)] = found.as_slice() {
+            return Ok((p.clone(), id.clone()));
+        }
+        if let Some(p) = provider {
+            return Err(error(if exact {
+                format!("model `{model}` is ambiguous in provider `{p}`")
+            } else {
+                format!("provider `{p}` has no model `{model}`")
+            }));
+        }
+        if found.is_empty() {
+            return Err(error(format!("unknown model `{model}`")));
+        }
+        let mut local = found.iter().filter(|(p, _, _)| p == &parent.provider);
+        if let (Some((p, id, _)), None) = (local.next(), local.next()) {
+            return Ok((p.clone(), id.clone()));
+        }
+        let names = found.iter().map(|(p, _, _)| p.as_str()).collect::<Vec<_>>();
+        Err(error(format!(
+            "model `{model}` matches multiple providers ({}). Pass `provider` explicitly",
+            names.join(", ")
+        )))
+    }
+
+    /// Only fresh sessions discover MCP tools. Re-evaluate built-ins for each role.
+    pub(super) async fn create_record(
+        &self,
+        config: &Config,
+        target: &Target,
+        cwd: Option<PathBuf>,
+        child: bool,
+    ) -> Result<(Session, Vec<String>), String> {
+        let role = if child { Role::Child } else { Role::Root };
+        let mut tools = tools::available(
+            Toolset::for_provider(&target.provider),
+            role,
+            &target.provider,
+            true,
+        );
+        let mut warnings = Vec::new();
+        if !config.mcp_servers.is_empty() {
+            let servers = mcp::Servers::new(
+                config.mcp_servers.clone(),
+                cwd.clone()
+                    .unwrap_or_else(|| self.home.root().to_path_buf()),
+                target.hidden_env.clone(),
+            );
+            let mut names: HashSet<_> = tools.iter().map(|t| t.name.clone()).collect();
+            for offer in servers.offers().await {
+                match offer.tools {
+                    Ok(offered) => {
+                        tools.extend(offered.into_iter().filter(|t| names.insert(t.name.clone())))
+                    }
+                    Err(error) => warnings.push(format!(
+                        "MCP server {} is not available in this conversation: {error}",
+                        offer.server
+                    )),
+                }
+            }
+        }
+        let mut extra = prompt::models_section(&Self::models_from_config(config));
+        let kind = if child {
+            extra.push_str(CHILD_ROLE);
+            "child session"
         } else {
-            String::new()
+            "a conversation"
         };
-        let target = self.target(&provider_name, &found.model, &thinking, &speed)?;
-        Ok((target, thinking, speed))
+        let session =
+            Session::create_with_extra(&self.home, NewSession { cwd, tools }, Some(&extra))
+                .map_err(|error| format!("cannot start {kind}: {error}"))?;
+        Ok((session, warnings))
+    }
+
+    pub(super) fn persist(&self, info: &Info) -> Result<(), String> {
+        info::save(&self.home, info).map_err(|error| error.to_string())?;
+        self.cache_info(info.clone());
+        Ok(())
+    }
+
+    pub(super) fn register(&self, info: &Info) -> Result<(), String> {
+        self.persist(info)?;
+        self.sessions_changed();
+        Ok(())
     }
 
     /// Creates a first-class persistent child session under `req.parent_id`,
     /// optionally forking context and/or switching provider/model, and starts it
     /// if `req.prompt` is non-empty.
-    pub async fn spawn_session(self: &Arc<Self>, req: SpawnRequest) -> Result<Info, String> {
+    pub async fn spawn_session(
+        self: &Arc<Self>,
+        req: SpawnRequest,
+    ) -> Result<SpawnedSession, String> {
         let parent_host = self.host(&req.parent_id)?;
         let parent_info = parent_host.info();
         if !parent_info.cwd.is_dir() {
@@ -754,36 +642,73 @@ impl Hub {
         }
 
         let infos = self.all_infos();
-        let (root_id, parent_depth) = Self::root_and_depth(&infos, &parent_info.id);
+        let (root_id, parent_depth) = root_and_depth(&infos, &parent_info.id);
         if parent_depth >= MAX_DEPTH {
             return Err(format!(
                 "maximum session nesting depth ({MAX_DEPTH}) reached"
             ));
         }
 
-        let running_in_tree = {
-            let hosts: Vec<Arc<Host>> = lock(&self.hosts).values().cloned().collect();
-            hosts
-                .into_iter()
-                .filter(|host| {
-                    host.is_running()
-                        && host.info().parent_id.is_some()
-                        && Self::root_and_depth(&infos, &host.id).0 == root_id
-                })
-                .count()
-        };
+        let running_in_tree = self
+            .loaded_hosts()
+            .iter()
+            .filter(|host| {
+                host.is_running()
+                    && host.info().parent_id.is_some()
+                    && root_and_depth(&infos, &host.id).0 == root_id
+            })
+            .count();
         if running_in_tree >= MAX_RUNNING {
             return Err(format!(
                 "{running_in_tree} child sessions are already running in this tree (limit {MAX_RUNNING}): wait for one to finish"
             ));
         }
 
-        let (target, thinking, speed) = self.resolve_spawn_target(
+        drop(infos);
+        let config = self.config()?;
+        let (provider, model) = Self::child_model(
+            &config,
             &parent_info,
             req.provider.as_deref(),
             req.model.as_deref(),
-            req.effort.as_deref(),
         )?;
+        let same = provider == parent_info.provider && model == parent_info.model;
+        // Same-model inheritance copies saved preferences (including any
+        // fallback). On a different model an inherited level must be supported.
+        let choice = |asked: Option<&str>, parent: &str| match asked {
+            Some("inherit") => (parent.to_owned(), !same && !parent.is_empty()),
+            None if same => (parent.to_owned(), false),
+            Some("default") | None => (String::new(), false),
+            Some(value) => (value.to_owned(), true),
+        };
+        let (thinking, check_effort) = choice(req.effort.as_deref(), &parent_info.thinking);
+        let (speed, check_speed) = choice(req.speed.as_deref(), &parent_info.speed);
+        let target = self.target_from(&config, &provider, &model, &thinking, &speed)?;
+        if check_effort {
+            thinking::check_effort(&target.provider, &thinking)?;
+        }
+        if check_speed {
+            thinking::check_speed(&target.provider, &speed)?;
+        }
+        let sent_effort = thinking::request_effort(&target.provider)
+            .unwrap_or("default")
+            .to_owned();
+        let sent_speed = thinking::request_speed(&target.provider)
+            .unwrap_or("default")
+            .to_owned();
+        // Availability is not authorization to buy a faster tier. Compare
+        // actual requests: the parent's saved speed can be stale or overridden.
+        let tier = |speed: &str| thinking::SPEEDS.iter().position(|s| *s == speed);
+        if let Some(child_tier) = tier(&sent_speed) {
+            let (_, mut parent) =
+                config.provider_for(Some(&parent_info.provider), Some(&parent_info.model))?;
+            thinking::apply_speed(&mut parent, &parent_info.speed);
+            if Some(child_tier) > thinking::request_speed(&parent).and_then(tier) {
+                return Err(format!(
+                    "speed `{sent_speed}` would increase the parent's paid speed; use `default` or choose a slower tier"
+                ));
+            }
+        }
 
         let prompt_trimmed = req.prompt.trim();
         let title_trimmed = req.title.trim();
@@ -797,180 +722,160 @@ impl Hub {
             ("Child session".to_string(), false)
         };
         let (child_id, created_ms) = if req.fork {
-            let snapshot = parent_host.sent_snapshot();
-            let id = match snapshot {
-                Some((history, instructions)) if !history.is_empty() => {
-                    Session::fork_with_history(&self.home, &parent_info.id, history, instructions)
-                }
-                _ => Session::fork(&self.home, &parent_info.id, None),
-            }
-            .map_err(|error| format!("cannot fork child session: {error}"))?;
+            // Up to the reply that asked for it: what its request was sent.
+            let id = Session::fork(&self.home, &parent_info.id, req.before)
+                .map_err(|error| format!("cannot fork child session: {error}"))?;
             (id, crate::util::unix_millis())
         } else {
-            let mut tools: Vec<_> = tools::specs_for(Toolset::for_provider(&target.provider))
-                .into_iter()
-                .filter(|tool| !NOT_FOR_SUBAGENTS.contains(&tool.name.as_str()))
-                .collect();
-            let config = self.config()?;
-            if !config.mcp_servers.is_empty() {
-                let servers = mcp::Servers::new(
-                    config.mcp_servers.clone(),
-                    parent_info.cwd.clone(),
-                    config.secret_env_names(),
-                );
-                for offer in servers.offers().await {
-                    if let Ok(offered) = offer.tools {
-                        for tool in offered {
-                            if tools.iter().all(|known| known.name != tool.name) {
-                                tools.push(tool);
-                            }
-                        }
-                    }
-                }
-            }
-            let models_text = prompt::models_section(&self.configured_models());
-            let extra_system = format!("{models_text}{CHILD_ROLE}");
-            let session = Session::create_with_extra(
-                &self.home,
-                NewSession {
-                    cwd: Some(parent_info.cwd.clone()),
-                    tools,
-                },
-                Some(&extra_system),
-            )
-            .map_err(|error| format!("cannot start child session: {error}"))?;
-            let id = session.id().to_string();
-            let created = session.meta.created * 1000;
-            drop(session);
-            (id, created)
+            let (session, _) = self
+                .create_record(&config, &target, Some(parent_info.cwd.clone()), true)
+                .await?;
+            (session.id().to_string(), session.meta.created * 1000)
         };
 
         let now = crate::util::unix_millis();
+        let cache_group = (parent_info.provider == target.name).then(|| parent_info.cache_group());
         let info = Info {
-            id: child_id.clone(),
+            id: child_id,
             parent_id: Some(parent_info.id.clone()),
-            title: title.clone(),
-            description: String::new(),
+            cache_group,
+            title,
             renamed,
             created: created_ms,
             updated: now,
-            cwd: parent_info.cwd.clone(),
+            cwd: parent_info.cwd,
             no_folder: parent_info.no_folder,
-            provider: target.name.clone(),
-            model: target.provider.model.clone(),
+            provider: target.name,
+            model: target.provider.model,
             thinking,
             speed,
-            archived: false,
-            forked_from: req.fork.then(|| parent_info.id.clone()),
-            goal: None,
+            forked_from: req.fork.then_some(parent_info.id),
+            ..Info::default()
         };
-        info::save(&self.home, &info).map_err(|error| error.to_string())?;
-        self.cache_info(info.clone());
-        self.sessions_changed();
-
-        if req.by_user {
-            let summary = if prompt_trimmed.is_empty() {
-                format!(
-                    "The user manually created a child session \"{}\" ({}, {}/{}) under you.",
-                    info.title, info.id, info.provider, info.model
-                )
-            } else {
-                format!(
-                    "The user manually spawned a child session \"{}\" ({}, {}/{}) under you. It is running now; its report will arrive automatically when it finishes.",
-                    info.title, info.id, info.provider, info.model
-                )
-            };
-            let notice_text = format_session_event(
-                &info,
-                "spawned",
-                "user",
-                &summary,
-                None,
-                (!prompt_trimmed.is_empty()).then_some(prompt_trimmed),
-            );
-            self.notify_parent(
-                &parent_info.id,
-                TaskNotice {
-                    task: format!("session:{}", info.id),
-                    text: notice_text,
-                    wake: false,
-                },
-            );
-        }
+        self.register(&info)?;
 
         if !prompt_trimmed.is_empty() {
-            let child_host = self.host(&child_id)?;
-            let first = if req.fork && !req.by_user {
+            let child_host = self.host(&info.id)?;
+            let first = if req.fork {
                 fork_task(prompt_trimmed)
             } else {
                 prompt_trimmed.to_string()
             };
-            child_host
-                .send_internal(Outgoing::from(first), false)
-                .await?;
+            child_host.send(Outgoing::delegated(first), false).await?;
         }
 
-        Ok(info)
+        Ok(SpawnedSession {
+            id: info.id,
+            title: info.title,
+            provider: info.provider,
+            model: info.model,
+            effort: sent_effort,
+            speed: sent_speed,
+        })
     }
 
-    /// Sends a follow-up message from a parent/ancestor session to a descendant session.
-    pub async fn send_child(
+    /// Leaves `message` from the session `from` for the session `to` (an id,
+    /// or `parent`). A recipient at rest starts a turn to read it.
+    pub async fn send_message(
         self: &Arc<Self>,
-        parent_id: &str,
-        id: &str,
+        from: &str,
+        to: &str,
         message: &str,
     ) -> Result<String, String> {
         let infos = self.all_infos();
-        if !infos.contains_key(id) {
-            return Err(format!("there is no session with id `{id}`"));
-        }
-        if !Self::is_descendant(&infos, parent_id, id) {
-            return Err(format!(
-                "session `{id}` is not a child or descendant of this session"
-            ));
-        }
-        let child = self.host(id)?;
-        let was_running = child.is_running();
-        if let Some(parent) = self.loaded(parent_id) {
-            parent.control.drop_notice(&format!("session:{id}"));
-        }
-        child
-            .send_internal(Outgoing::from(message.to_string()), false)
-            .await?;
-        if was_running {
-            Ok(format!(
-                "Child session {id} is still working. It gets your message before its next step."
-            ))
+        let sender = tree::require(&infos, from)?;
+        let to = if to == "parent" {
+            sender.parent_id.as_deref().ok_or(
+                "this session has no parent. Use list_sessions(scope=\"tree\") to find a recipient in this tree.",
+            )?
         } else {
-            Ok(format!(
-                "Child session {id} is working again, with everything it did before. Its next report will arrive automatically."
-            ))
+            to
+        };
+        if to == from {
+            return Err("a session cannot send a message to itself".into());
+        }
+        let recipient = infos.get(to).ok_or_else(|| unknown_session(to))?;
+        if recipient.archived {
+            return Err(format!("session `{to}` is archived and takes no messages"));
+        }
+        let host = self.host(to)?;
+        let notice = TaskNotice {
+            // Each message is news of its own: none replaces another.
+            task: format!("message:{}", crate::util::new_id()),
+            text: format!(
+                "<session_message from=\"{}\" title=\"{}\">\n{}\n</session_message>",
+                attr_clean(&sender.id),
+                attr_clean(sender.display_title()),
+                body_clean(message.trim()),
+            ),
+            wake: true,
+        };
+        // On disk until it is read, so quitting does not lose it.
+        crate::inbox::keep(&self.home.sessions().join(to), &notice)
+            .map_err(|error| format!("cannot leave the message: {error}"))?;
+        host.control.message(notice);
+        let state = if host.is_running() {
+            "It is working and reads it before its next step."
+        } else if host.control.is_held() {
+            "The user stopped it: it reads your message when the user next has it work."
+        } else {
+            "It was at rest and starts a turn to read it."
+        };
+        Ok(format!(
+            "Sent to {to} (\"{}\"). {state} It answers only if it decides to, with a message of its own.",
+            recipient.display_title()
+        ))
+    }
+
+    /// The conversation of any session on this computer, as text.
+    pub async fn view_chat(
+        self: &Arc<Self>,
+        id: &str,
+        limit: Option<usize>,
+        before: Option<u64>,
+    ) -> Result<String, String> {
+        let info = self
+            .all_infos()
+            .remove(id)
+            .ok_or_else(|| unknown_session(id))?;
+        let state = self.state_of(id);
+        let (home, wanted) = (self.home.clone(), id.to_string());
+        // The record on disk is what was said, whether the session is loaded or not.
+        let history =
+            tokio::task::spawn_blocking(move || crate::store::read_history(&home, &wanted))
+                .await
+                .map_err(|error| error.to_string())?
+                .map_err(|error| format!("cannot read session `{id}`: {error}"))?
+                .1;
+        Ok(super::view::render(&info, state, &history, limit, before))
+    }
+
+    fn state_of(&self, id: &str) -> &'static str {
+        match self.loaded(id) {
+            Some(host) if host.is_waiting() => "waiting",
+            Some(host) if host.is_running() => "running",
+            Some(host) if host.is_failed() => "failed",
+            _ => "idle",
         }
     }
 
-    /// Stops a running descendant session on behalf of its parent/ancestor agent.
+    /// Interrupts only the current turn; commands have their own lifetime.
     pub async fn stop_child(self: &Arc<Self>, parent_id: &str, id: &str) -> Result<String, String> {
-        let infos = self.all_infos();
-        if !infos.contains_key(id) {
-            return Err(format!("there is no session with id `{id}`"));
-        }
-        if !Self::is_descendant(&infos, parent_id, id) {
-            return Err(format!(
-                "session `{id}` is not a child or descendant of this session"
-            ));
-        }
+        tree::require_descendant(&self.all_infos(), parent_id, id)?;
         let Some(child) = self.loaded(id) else {
             return Err(format!("child session `{id}` is not running"));
         };
         if !child.is_running() {
-            return Err(format!("child session `{id}` is not running"));
+            return Err(format!(
+                "child session `{id}` is not running. Commands still running: {}.",
+                child.running_commands()
+            ));
         }
-        child.suppress_next_idle();
-        child.control.stop();
-        if let Some(parent) = self.loaded(parent_id) {
-            parent.control.drop_notice(&format!("session:{id}"));
-        }
-        Ok(format!("Stopped child session {id}."))
+        child.control.stop_by_session();
+        Ok(format!(
+            "Stopped child session {id}. Interrupted the current turn only. Commands still running: {}.",
+            child.running_commands()
+        ))
     }
 
     /// Updates a session's title from an Agent tool call. The caller may rename
@@ -982,41 +887,79 @@ impl Hub {
         title: String,
     ) -> Result<String, String> {
         let infos = self.all_infos();
-        if !infos.contains_key(id) {
-            return Err(format!("there is no session with id `{id}`"));
-        }
-        if id != caller_id && !Self::is_descendant(&infos, caller_id, id) {
+        tree::require(&infos, id)?;
+        if id != caller_id && !is_descendant(&infos, caller_id, id) {
             return Err(format!(
                 "session `{id}` is not this session or a descendant of it"
             ));
         }
         let host = self.host(id)?;
-        let updated = host
-            .update_info(|info| {
-                info.title = title.chars().take(120).collect();
-                info.renamed = true;
-            })
-            .map(|_| host.info())?;
+        host.rename(&title)?;
         Ok(format!(
             "Updated session `{id}`: title \"{}\"",
-            updated.title
+            host.info().title
         ))
+    }
+
+    /// Archives a session with every session under it, or brings them back.
+    /// Those archived stop working first and take no memory after.
+    pub async fn archive_tree(self: &Arc<Self>, id: &str, archived: bool) -> Result<(), String> {
+        let mut failed = None;
+        // Again for sessions started under it while the others were stopping.
+        for pass in 0..3 {
+            let infos = self.all_infos();
+            if pass == 0 {
+                tree::require(&infos, id)?;
+            }
+            let pending: Vec<String> = tree::postorder(&infos, id)
+                .into_iter()
+                .filter(|one| infos.get(one).is_some_and(|info| info.archived != archived))
+                .collect();
+            if pending.is_empty() {
+                break;
+            }
+            if archived {
+                let loaded: Vec<_> = pending.iter().filter_map(|one| self.loaded(one)).collect();
+                // All of them first, so that none starts another meanwhile.
+                for host in &loaded {
+                    host.shut_down();
+                    self.terminals.close_session(&host.id);
+                }
+                for host in &loaded {
+                    let _ = host.unload_after_shutdown().await;
+                }
+            }
+            for one in &pending {
+                let marked = match self.loaded(one) {
+                    Some(host) => host.set_archived(archived),
+                    // Not in memory: only its info changes.
+                    None => info::load(&self.home, one)
+                        .map_err(|error| error.to_string())
+                        .and_then(|mut info| {
+                            info.archived = archived;
+                            self.persist(&info)
+                        }),
+                };
+                if let Err(error) = marked {
+                    failed = Some(error);
+                }
+                if archived {
+                    // It was told to quit: opened again, it starts afresh.
+                    lock(&self.hosts).remove(one);
+                }
+            }
+        }
+        self.sessions_changed();
+        failed.map_or(Ok(()), Err)
     }
 
     /// Stops and removes a single session's files without broadcasting.
     async fn delete_one(self: &Arc<Self>, id: &str) -> Result<Info, String> {
         let host = self.host(id)?;
         let info = host.info();
-        host.suppress_next_idle();
         host.shut_down();
         self.terminals.close_session(id);
-        for _ in 0..200 {
-            if !host.control.is_running() {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-        host.unload().await?;
+        host.unload_after_shutdown().await?;
         lock(&self.hosts).remove(id);
         let sessions = self.home.sessions();
         for file in [format!("{id}.jsonl"), format!("{id}.info.json")] {
@@ -1048,19 +991,9 @@ impl Hub {
     }
 
     /// Stops a session and its entire descendant subtree and deletes their
-    /// records and cron schedules. When `by_user` is true and the deleted root
-    /// has a parent session, notifies that direct parent immediately.
-    pub async fn delete_tree(
-        self: &Arc<Self>,
-        id: &str,
-        by_user: bool,
-    ) -> Result<(Option<Info>, usize), String> {
-        let order = self.subtree_postorder(id);
-        let targets = if order.is_empty() {
-            vec![id.to_string()]
-        } else {
-            order
-        };
+    /// records and cron schedules.
+    pub async fn delete_tree(self: &Arc<Self>, id: &str) -> Result<(Option<Info>, usize), String> {
+        let targets = self.subtree_postorder(id);
         let count = targets.len();
         self.crons.remove_for_sessions(&targets);
         let mut removed_root = None;
@@ -1070,66 +1003,8 @@ impl Hub {
                 removed_root = Some(info);
             }
         }
-        if by_user
-            && let Some(info) = &removed_root
-            && let Some(parent_id) = info.parent_id.as_deref()
-        {
-            let title = if info.title.is_empty() {
-                "Untitled"
-            } else {
-                &info.title
-            };
-            let summary = format!(
-                "The user deleted child session \"{title}\" ({}) from the session tree.",
-                info.id
-            );
-            let text = format_session_event(info, "removed", "user", &summary, None, None);
-            self.notify_parent(
-                parent_id,
-                TaskNotice {
-                    task: format!("session:{}", info.id),
-                    text,
-                    wake: true,
-                },
-            );
-        }
         self.sessions_changed();
         Ok((removed_root, count))
-    }
-
-    /// Maximum relative height of the subtree rooted at `node` (0 for a leaf).
-    fn subtree_height(infos: &HashMap<String, Info>, node: &str) -> usize {
-        let mut children_map: HashMap<&str, Vec<&str>> = HashMap::new();
-        for info in infos.values() {
-            if let Some(parent) = info.parent_id.as_deref() {
-                children_map
-                    .entry(parent)
-                    .or_default()
-                    .push(info.id.as_str());
-            }
-        }
-        fn depth_of<'a>(
-            id: &'a str,
-            children_map: &HashMap<&'a str, Vec<&'a str>>,
-            seen: &mut HashSet<&'a str>,
-        ) -> usize {
-            if !seen.insert(id) {
-                return 0;
-            }
-            let max_child = children_map
-                .get(id)
-                .map(|kids| {
-                    kids.iter()
-                        .map(|kid| 1 + depth_of(kid, children_map, seen))
-                        .max()
-                        .unwrap_or(0)
-                })
-                .unwrap_or(0);
-            seen.remove(id);
-            max_child
-        }
-        let mut seen = HashSet::new();
-        depth_of(node, &children_map, &mut seen)
     }
 
     /// Root-only tree reorganization: moves `id` under `new_parent_id` without
@@ -1140,41 +1015,37 @@ impl Hub {
         caller_id: &str,
         id: &str,
         new_parent_id: &str,
-        note: Option<String>,
     ) -> Result<String, String> {
         let infos = self.all_infos();
-        let caller = infos
-            .get(caller_id)
-            .ok_or_else(|| format!("there is no session with id `{caller_id}`"))?;
+        let caller = tree::require(&infos, caller_id)?;
         if caller.parent_id.is_some() {
             return Err("only the root session may call reparent_session".into());
         }
         if id == caller_id {
             return Err("cannot reparent the root session itself".into());
         }
-        if !infos.contains_key(id) {
-            return Err(format!("there is no session with id `{id}`"));
-        }
-        if !Self::is_descendant(&infos, caller_id, id) {
+        let moved = tree::require(&infos, id)?;
+        if !is_descendant(&infos, caller_id, id) {
             return Err(format!(
                 "session `{id}` is not a descendant of this root session"
             ));
         }
-        if !infos.contains_key(new_parent_id) {
-            return Err(format!("there is no session with id `{new_parent_id}`"));
-        }
-        if new_parent_id != caller_id && !Self::is_descendant(&infos, caller_id, new_parent_id) {
+        tree::require(&infos, new_parent_id)?;
+        if new_parent_id != caller_id && !is_descendant(&infos, caller_id, new_parent_id) {
             return Err(format!(
                 "target parent `{new_parent_id}` is not in this session tree"
             ));
         }
-        if new_parent_id == id || Self::is_descendant(&infos, id, new_parent_id) {
+        if new_parent_id == id || is_descendant(&infos, id, new_parent_id) {
             return Err(format!(
                 "cannot reparent `{id}` under itself or one of its own descendants (`{new_parent_id}`)"
             ));
         }
-        let (_, new_parent_depth) = Self::root_and_depth(&infos, new_parent_id);
-        let moved_height = Self::subtree_height(&infos, id);
+        let (_, new_parent_depth) = root_and_depth(&infos, new_parent_id);
+        let moved_height = tree::walk(&infos, vec![id], false)
+            .map(|(_, depth)| depth)
+            .max()
+            .unwrap_or(0);
         if new_parent_depth + 1 + moved_height > MAX_DEPTH {
             return Err(format!(
                 "reparenting `{id}` under `{new_parent_id}` would reach depth {}, exceeding the maximum tree depth ({MAX_DEPTH}, 5 levels total: depth 0 root through depth 4)",
@@ -1182,8 +1053,7 @@ impl Hub {
             ));
         }
 
-        let old_parent_id = infos[id].parent_id.clone();
-        if old_parent_id.as_deref() == Some(new_parent_id) {
+        if moved.parent_id.as_deref() == Some(new_parent_id) {
             return Ok(format!(
                 "Session `{id}` is already under `{new_parent_id}`."
             ));
@@ -1194,56 +1064,10 @@ impl Hub {
             info.parent_id = Some(new_parent_id.to_string());
         })?;
         let moved_info = target_host.info();
-        let moved_title = if moved_info.title.is_empty() {
-            "Untitled"
-        } else {
-            moved_info.title.as_str()
-        };
-
-        // Notify the new parent (when not root) to take ownership of this child.
-        if new_parent_id != caller_id {
-            let summary = format!(
-                "Root session reassigned child session \"{moved_title}\" ({id}) under you. Its future reports will arrive here automatically."
-            );
-            let text = format_session_event(
-                &moved_info,
-                "reparented",
-                "agent",
-                &summary,
-                None,
-                note.as_deref(),
-            );
-            self.notify_parent(
-                new_parent_id,
-                TaskNotice {
-                    task: format!("reparent:{id}"),
-                    text,
-                    wake: false,
-                },
-            );
-        }
-
-        // Notify the previous parent (when not root) passively that the child moved out.
-        if let Some(old_pid) = old_parent_id.as_deref()
-            && old_pid != caller_id
-        {
-            let summary = format!(
-                "Root session moved child session \"{moved_title}\" ({id}) out from under you to `{new_parent_id}`."
-            );
-            let text =
-                format_session_event(&moved_info, "reparented", "agent", &summary, None, None);
-            self.notify_parent(
-                old_pid,
-                TaskNotice {
-                    task: format!("reparent:{id}"),
-                    text,
-                    wake: false,
-                },
-            );
-        }
+        let moved_title = moved_info.display_title();
 
         Ok(format!(
-            "Moved session `{id}` (\"{moved_title}\") under `{new_parent_id}` without interrupting it."
+            "Moved session `{id}` (\"{moved_title}\") under `{new_parent_id}` without interrupting it. Neither was told: send_message them if they need to know."
         ))
     }
 
@@ -1256,24 +1080,9 @@ impl Hub {
         if id == caller_id {
             return Err("cannot delete the current session itself".into());
         }
-        let infos = self.all_infos();
-        if !infos.contains_key(id) {
-            return Err(format!("there is no session with id `{id}`"));
-        }
-        if !Self::is_descendant(&infos, caller_id, id) {
-            return Err(format!(
-                "session `{id}` is not a child or descendant of this session"
-            ));
-        }
-        if let Some(caller) = self.loaded(caller_id) {
-            caller.control.drop_notice(&format!("session:{id}"));
-        }
-        let (removed, count) = self.delete_tree(id, false).await?;
-        let title = removed
-            .as_ref()
-            .map(|info| info.title.as_str())
-            .filter(|t| !t.is_empty())
-            .unwrap_or("Untitled");
+        tree::require_descendant(&self.all_infos(), caller_id, id)?;
+        let (removed, count) = self.delete_tree(id).await?;
+        let title = removed.as_ref().map_or("Untitled", Info::display_title);
         if count > 1 {
             Ok(format!(
                 "Deleted session `{id}` (\"{title}\") and {} descendant(s).",
@@ -1284,70 +1093,62 @@ impl Hub {
         }
     }
 
-    /// Human-readable tree listing for `list_sessions`.
-    pub fn describe_tree(&self, session_id: &str) -> String {
+    /// Human-readable listing for `list_sessions`: the caller's tree, or
+    /// with `all` every tree on this computer, the most recently used first.
+    pub fn describe_tree(&self, session_id: &str, all: bool) -> String {
         let infos = self.all_infos();
         if !infos.contains_key(session_id) {
             return "No sessions found in this tree.".into();
         }
-        let (root_id, _) = Self::root_and_depth(&infos, session_id);
-        let mut children_map: HashMap<String, Vec<String>> = HashMap::new();
-        for info in infos.values() {
-            if let Some(parent) = &info.parent_id {
-                children_map
-                    .entry(parent.clone())
-                    .or_default()
-                    .push(info.id.clone());
-            }
-        }
-        for list in children_map.values_mut() {
-            list.sort_by_key(|id| infos.get(id).map_or(0, |i| i.created));
+        let (root_id, _) = root_and_depth(&infos, session_id);
+        let mut roots = vec![root_id];
+        if all {
+            let mut others: Vec<&Info> = infos
+                .values()
+                .filter(|info| {
+                    info.id != root_id
+                        && info
+                            .parent_id
+                            .as_ref()
+                            .is_none_or(|parent| !infos.contains_key(parent))
+                })
+                .collect();
+            others.sort_by_key(|info| std::cmp::Reverse(info.updated));
+            roots.extend(others.into_iter().map(|info| info.id.as_str()));
         }
 
         let mut lines = Vec::new();
-        let mut stack: Vec<(String, usize)> = vec![(root_id, 0)];
-        let mut seen = HashSet::new();
-        while let Some((id, depth)) = stack.pop() {
-            if !seen.insert(id.clone()) {
-                continue;
-            }
-            let Some(info) = infos.get(&id) else {
-                continue;
-            };
-            let host = self.loaded(&id);
-            let state = match host {
-                Some(h) if h.is_waiting() => "waiting",
-                Some(h) if h.is_running() => "running",
-                Some(h) if h.is_failed() => "failed",
-                _ => "idle",
-            };
+        for (id, depth) in tree::walk(&infos, roots, true) {
+            let info = &infos[id];
+            let state = self.state_of(id);
             let indent = "  ".repeat(depth);
             let marker = if id == session_id { " (you)" } else { "" };
-            let title = if info.title.is_empty() {
-                "Untitled"
-            } else {
-                &info.title
-            };
+            let title = info.display_title();
             lines.push(format!(
-                "{indent}- {id}{marker} [{state}] \"{title}\" ({}/{})",
-                info.provider, info.model
+                "{indent}- {id}{marker} [{state}{}] \"{title}\" ({}/{})",
+                if info.archived { ", archived" } else { "" },
+                info.provider,
+                info.model
             ));
-            if let Some(children) = children_map.get(&id) {
-                for child in children.iter().rev() {
-                    stack.push((child.clone(), depth + 1));
-                }
-            }
         }
-        if lines.is_empty() {
-            "No sessions found in this tree.".into()
-        } else {
-            lines.join("\n")
-        }
+        lines.join("\n")
     }
 
+    /// The list of sessions changed: clients are told, a moment later, so
+    /// that many conversations starting and ending turns at once make one
+    /// list and not one each.
     pub fn sessions_changed(&self) {
-        // Listing takes the hosts lock, so it must not already be held.
-        self.broadcast(&json!({"event": "sessions", "data": self.session_list()}));
+        self.sessions_dirty.notify_one();
+    }
+
+    /// Tells the clients the list of sessions whenever it has changed.
+    pub async fn tell_sessions(self: Arc<Self>) {
+        loop {
+            self.sessions_dirty.notified().await;
+            tokio::time::sleep(SESSIONS_SETTLE).await;
+            // Listing takes the hosts lock, so it must not already be held.
+            self.broadcast(&json!({"event": "sessions", "data": self.session_list()}));
+        }
     }
 
     /// Remembers the update-resume marker this daemon consumed at startup.
@@ -1368,12 +1169,7 @@ impl Hub {
     }
 
     pub fn config(&self) -> Result<Config, String> {
-        let mut config = Config::load(&self.home.config_file())?;
-        if let Some(pushed) = lock(&self.pushed).as_ref() {
-            config.providers.extend(pushed.providers.clone());
-            config.default = pushed.default.clone().or(config.default);
-        }
-        Ok(config)
+        Config::load(&self.home.config_file())
     }
 
     /// The providers an interface can offer. Keys never leave the daemon.
@@ -1383,21 +1179,7 @@ impl Hub {
             .providers
             .iter()
             .map(|(name, p)| {
-                let given = lock(&self.pushed)
-                    .as_ref()
-                    .is_some_and(|pushed| pushed.providers.contains_key(name));
-                // Avoid redundant keychain lookups when config already provides
-                // the key (or when checking both `has_key` and `key_source`).
-                let keychain_key = if !given && p.api_key_env.is_none() && p.api_key.is_none() {
-                    self.secrets.get(name)
-                } else {
-                    None
-                };
-                let has_key = if !given && p.api_key_env.is_none() && p.api_key.is_none() {
-                    keychain_key.is_some()
-                } else {
-                    p.key().ok().flatten().is_some()
-                };
+                let has_key = self.key(name, p).ok().flatten().is_some();
                 json!({
                     "name": name,
                     "protocol": p.protocol,
@@ -1408,7 +1190,7 @@ impl Hub {
                     // How the key is found, never the key.
                     "key_source": if p.api_key_env.is_some() { "environment" }
                         else if p.api_key.is_some() { "config" }
-                        else if keychain_key.is_some() { "keychain" }
+                        else if has_key { "keychain" }
                         else { "none" },
                     "key_env": p.api_key_env,
                 })
@@ -1423,37 +1205,20 @@ impl Hub {
 
     /// A key the config names wins over one saved from the app.
     pub fn key(&self, name: &str, provider: &Provider) -> Result<Option<String>, String> {
-        // A service another computer gave comes with its key, or has none.
-        let given = lock(&self.pushed)
-            .as_ref()
-            .is_some_and(|pushed| pushed.providers.contains_key(name));
-        if !given && provider.api_key_env.is_none() && provider.api_key.is_none() {
+        if provider.api_key_env.is_none() && provider.api_key.is_none() {
             return Ok(self.secrets.get(name));
         }
         provider.key()
     }
 
     pub fn settings_changed(self: &Arc<Self>) {
-        if let Ok(settings) = self.settings() {
-            self.broadcast(&json!({"event": "settings", "data": settings}));
-        }
-        self.remotes.settings_changed(self);
+        let _ = self.publish_settings();
     }
 
-    /// Why `model` of the service `provider` may not be used here, if the app
-    /// that set this host up keeps it for its own computer.
-    pub fn kept_elsewhere(&self, provider: &str, model: &str) -> Option<String> {
-        lock(&self.pushed)
-            .as_ref()?
-            .local_only
-            .get(provider)?
-            .iter()
-            .any(|kept| kept == model)
-            .then(|| {
-                format!(
-                    "`{model}` is set to be used only on your own computer. Pick another model."
-                )
-            })
+    pub(super) fn publish_settings(&self) -> Result<Value, String> {
+        let settings = self.settings()?;
+        self.broadcast(&json!({"event": "settings", "data": settings}));
+        Ok(settings)
     }
 
     /// Resolves what a session should talk to. Empty names mean the default.
@@ -1464,19 +1229,19 @@ impl Hub {
         thinking: &str,
         speed: &str,
     ) -> Result<Target, String> {
-        let config = self.config()?;
+        self.target_from(&self.config()?, provider, model, thinking, speed)
+    }
+
+    pub(super) fn target_from(
+        &self,
+        config: &Config,
+        provider: &str,
+        model: &str,
+        thinking: &str,
+        speed: &str,
+    ) -> Result<Target, String> {
         let wanted = (!provider.is_empty()).then_some(provider);
-        // Asked first: a service with nothing but such models is not here at all.
-        if let Some(why) = self.kept_elsewhere(provider, model) {
-            return Err(why);
-        }
-        let (name, mut found) = config.provider(wanted)?;
-        if !model.is_empty() {
-            found.select(model);
-        }
-        if let Some(why) = self.kept_elsewhere(&name, &found.model) {
-            return Err(why);
-        }
+        let (name, mut found) = config.provider_for(wanted, Some(model))?;
         crate::thinking::apply(&mut found, thinking);
         crate::thinking::apply_speed(&mut found, speed);
         let api_key = self.key(&name, &found)?;
@@ -1495,40 +1260,37 @@ pub struct HubTree(pub Arc<Hub>);
 
 impl SessionTree for HubTree {
     fn spawn(&self, req: SpawnRequest) -> BoxFuture<'_, Result<SpawnedSession, String>> {
-        let hub = self.0.clone();
-        Box::pin(async move {
-            let info = hub.spawn_session(req).await?;
-            Ok(SpawnedSession {
-                id: info.id,
-                title: info.title,
-                provider: info.provider,
-                model: info.model,
-            })
-        })
+        Box::pin(self.0.spawn_session(req))
     }
 
-    fn send(
+    fn send_message(
         &self,
-        parent_id: &str,
-        id: &str,
+        caller: &str,
+        to: &str,
         message: &str,
     ) -> BoxFuture<'_, Result<String, String>> {
-        let hub = self.0.clone();
-        let parent_id = parent_id.to_string();
+        let (caller, to, message) = (caller.to_string(), to.to_string(), message.to_string());
+        Box::pin(async move { self.0.send_message(&caller, &to, &message).await })
+    }
+
+    fn view(
+        &self,
+        id: &str,
+        limit: Option<usize>,
+        before: Option<u64>,
+    ) -> BoxFuture<'_, Result<String, String>> {
         let id = id.to_string();
-        let message = message.to_string();
-        Box::pin(async move { hub.send_child(&parent_id, &id, &message).await })
+        Box::pin(async move { self.0.view_chat(&id, limit, before).await })
     }
 
     fn stop(&self, parent_id: &str, id: &str) -> BoxFuture<'_, Result<String, String>> {
-        let hub = self.0.clone();
         let parent_id = parent_id.to_string();
         let id = id.to_string();
-        Box::pin(async move { hub.stop_child(&parent_id, &id).await })
+        Box::pin(async move { self.0.stop_child(&parent_id, &id).await })
     }
 
-    fn list(&self, session_id: &str) -> String {
-        self.0.describe_tree(session_id)
+    fn list(&self, session_id: &str, all: bool) -> String {
+        self.0.describe_tree(session_id, all)
     }
 
     fn update_meta(
@@ -1537,17 +1299,15 @@ impl SessionTree for HubTree {
         id: &str,
         title: String,
     ) -> BoxFuture<'_, Result<String, String>> {
-        let hub = self.0.clone();
         let caller_id = caller_id.to_string();
         let id = id.to_string();
-        Box::pin(async move { hub.update_session_meta(&caller_id, &id, title).await })
+        Box::pin(async move { self.0.update_session_meta(&caller_id, &id, title).await })
     }
 
     fn delete(&self, caller_id: &str, id: &str) -> BoxFuture<'_, Result<String, String>> {
-        let hub = self.0.clone();
         let caller_id = caller_id.to_string();
         let id = id.to_string();
-        Box::pin(async move { hub.delete_descendant(&caller_id, &id).await })
+        Box::pin(async move { self.0.delete_descendant(&caller_id, &id).await })
     }
 
     fn reparent(
@@ -1555,14 +1315,13 @@ impl SessionTree for HubTree {
         caller_id: &str,
         id: &str,
         new_parent_id: &str,
-        note: Option<String>,
     ) -> BoxFuture<'_, Result<String, String>> {
-        let hub = self.0.clone();
         let caller_id = caller_id.to_string();
         let id = id.to_string();
         let new_parent_id = new_parent_id.to_string();
         Box::pin(async move {
-            hub.reparent_session(&caller_id, &id, &new_parent_id, note)
+            self.0
+                .reparent_session(&caller_id, &id, &new_parent_id)
                 .await
         })
     }
@@ -1576,50 +1335,172 @@ fn attr_clean(text: &str) -> String {
     text.replace(['"', '\n', '\r'], " ")
 }
 
+/// Text from a session cannot close the block that carries it.
 fn body_clean(text: &str) -> String {
-    text.replace("</session_event>", "< /session_event>")
-        .replace("</message>", "< /message>")
-        .replace("</user_message>", "< /user_message>")
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut from = 0;
+    while let Some(at) = lower[from..].find("</session_message") {
+        out.push_str(&text[from..from + at]);
+        out.push_str("< /session_message");
+        from += at + "</session_message".len();
+    }
+    out.push_str(&text[from..]);
+    out
 }
 
-/// Formats a structured `<session_event>` block delivered to a parent session.
-pub(crate) fn format_session_event(
-    child: &Info,
-    kind: &str,
-    by: &str,
-    summary: &str,
-    user_message: Option<&str>,
-    body: Option<&str>,
-) -> String {
-    let title = if child.title.is_empty() {
-        "Untitled"
-    } else {
-        child.title.as_str()
-    };
-    let model = if child.provider.is_empty() {
-        child.model.clone()
-    } else if child.model.is_empty() {
-        child.provider.clone()
-    } else {
-        format!("{}/{}", child.provider, child.model)
-    };
-    let mut out = format!(
-        "<session_event id=\"{}\" title=\"{}\" kind=\"{kind}\" by=\"{by}\" model=\"{}\">\n{}\n",
-        attr_clean(&child.id),
-        attr_clean(title),
-        attr_clean(&model),
-        body_clean(summary),
-    );
-    if let Some(msg) = user_message.filter(|s| !s.trim().is_empty()) {
-        out.push_str("<user_message>\n");
-        out.push_str(&body_clean(msg.trim()));
-        out.push_str("\n</user_message>\n");
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn idle_sweep_bounds_unwatched_cache_and_pins_clients_and_requests() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::new(Home::new(dir.path()));
+        let mut ids = Vec::new();
+        for _ in 0..WARM_HOSTS + 3 {
+            let record = Session::create(
+                &hub.home,
+                NewSession {
+                    cwd: Some(dir.path().into()),
+                    tools: vec![],
+                },
+            )
+            .unwrap();
+            let id = record.id().to_owned();
+            drop(record);
+            hub.host(&id).unwrap();
+            ids.push(id);
+        }
+        for client in [1, 2] {
+            hub.connect(client, tokio::sync::mpsc::unbounded_channel().0);
+            hub.watch(client, &ids[0]);
+        }
+        hub.unwatch(1, &ids[0]);
+        let pinned = hub.host(&ids[1]).unwrap();
+        hub.reclaim_idle(Instant::now());
+        assert_eq!(hub.loaded_hosts().len(), ids.len());
+        hub.reclaim_idle(Instant::now() + crate::control::WAKE_WINDOW);
+        assert_eq!(hub.loaded_hosts().len(), WARM_HOSTS + 2);
+        assert!(hub.loaded(&ids[2]).is_none());
+        hub.reclaim_idle(Instant::now() + IDLE_TTL);
+        assert_eq!(hub.loaded_hosts().len(), 2);
+        assert!(hub.loaded(&ids[0]).is_some());
+        assert!(Arc::ptr_eq(&pinned, &hub.loaded(&ids[1]).unwrap()));
+        drop(pinned);
+        hub.disconnect(2);
+        hub.reclaim_idle(Instant::now() + IDLE_TTL);
+        assert!(hub.loaded_hosts().is_empty());
     }
-    if let Some(msg) = body.filter(|s| !s.trim().is_empty()) {
-        out.push_str("<message>\n");
-        out.push_str(&body_clean(msg.trim()));
-        out.push_str("\n</message>\n");
+
+    #[test]
+    fn stale_open_cannot_replace_a_close_or_newer_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::new(Home::new(dir.path()));
+        let (out, _rx) = tokio::sync::mpsc::unbounded_channel();
+        hub.connect(1, out);
+        let cold = hub.begin_open(1, "a");
+        hub.unwatch(1, "a");
+        assert!(!hub.watch_if_epoch(1, "a", cold));
+        assert!(!hub.has_watchers("a"));
+        let retry = hub.begin_open(1, "a");
+        hub.watch(1, "a");
+        assert!(!hub.watch_if_epoch(1, "a", retry));
+        assert!(hub.has_watchers("a"));
+        let next = hub.begin_open(1, "b");
+        hub.unwatch(1, "a");
+        assert!(hub.watch_if_epoch(1, "b", next));
     }
-    out.push_str("</session_event>");
-    out
+
+    #[test]
+    fn child_model_prefers_exact_then_parent_and_rejects_ambiguity() {
+        let config = Config::parse(
+            r#"
+            [providers.A]
+            protocol = "anthropic"
+            base_url = "http://localhost"
+            models = [{ id = "lite", name = "Shared" }, { id = "pro", name = "Alias" }]
+            [providers.B]
+            protocol = "anthropic"
+            base_url = "http://localhost"
+            models = [{ id = "other", name = "Shared" }, { id = "Alias" }]
+            [providers.C]
+            protocol = "anthropic"
+            base_url = "http://localhost"
+            model = "solo"
+        "#,
+        )
+        .unwrap();
+        let parent = Info {
+            provider: "A".into(),
+            model: "pro".into(),
+            ..Info::default()
+        };
+        let resolve = |p, m| Hub::child_model(&config, &parent, p, m);
+        assert_eq!(
+            resolve(Some("inherit"), Some("inherit")).unwrap(),
+            ("A".into(), "pro".into())
+        );
+        assert!(resolve(Some("inherit"), Some("solo")).is_err());
+        assert!(resolve(Some("C"), Some("inherit")).is_err());
+        assert_eq!(
+            resolve(None, Some("solo")).unwrap(),
+            ("C".into(), "solo".into())
+        );
+        assert_eq!(
+            resolve(None, Some("shared")).unwrap(),
+            ("A".into(), "lite".into())
+        );
+        assert_eq!(
+            resolve(Some("b"), Some("Shared")).unwrap(),
+            ("B".into(), "other".into())
+        );
+        assert_eq!(
+            resolve(Some("C"), None).unwrap(),
+            ("C".into(), "solo".into())
+        );
+        assert_eq!(
+            resolve(Some("A"), None).unwrap(),
+            ("A".into(), "pro".into())
+        );
+        let other = Info {
+            provider: "C".into(),
+            ..Info::default()
+        };
+        assert_eq!(
+            Hub::child_model(&config, &other, None, None).unwrap(),
+            ("C".into(), "solo".into())
+        );
+        assert_eq!(
+            Hub::child_model(&config, &other, None, Some("inherit")).unwrap(),
+            ("C".into(), "solo".into())
+        );
+        let err = Hub::child_model(&config, &other, None, Some("Shared")).unwrap_err();
+        assert!(err.contains("multiple providers (A, B)") && err.contains("solo"));
+    }
+
+    #[test]
+    fn exact_matches_beat_case_insensitive_matches_and_duplicate_aliases_fail() {
+        let config = Config::parse(
+            r#"
+            [providers.A]
+            protocol = "anthropic"
+            base_url = "http://localhost"
+            models = [{ id = "fast", name = "Lite" }, { id = "small", name = "Lite" }]
+            [providers.B]
+            protocol = "anthropic"
+            base_url = "http://localhost"
+            model = "FAST"
+        "#,
+        )
+        .unwrap();
+        let parent = Info {
+            provider: "A".into(),
+            ..Info::default()
+        };
+        let selected = Hub::child_model(&config, &parent, None, Some("FAST")).unwrap();
+        assert_eq!(selected, ("B".into(), "FAST".into()));
+        let err = Hub::child_model(&config, &parent, Some("A"), Some("Lite")).unwrap_err();
+        assert!(err.contains("ambiguous in provider `A`"));
+    }
 }

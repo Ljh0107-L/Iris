@@ -9,31 +9,23 @@ use serde::{Deserialize, Serialize};
 use crate::message::Protocol;
 
 #[derive(Debug, Clone, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct Config {
     /// The provider used when none is named.
     pub default: Option<String>,
-    #[serde(default)]
     pub providers: BTreeMap<String, Provider>,
-    #[serde(default)]
     pub limits: Limits,
-    #[serde(default)]
     pub mcp_servers: BTreeMap<String, McpServer>,
 }
 
 /// A Model Context Protocol server: a program to start, or an address.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct McpServer {
-    #[serde(default)]
     pub command: Option<String>,
-    #[serde(default)]
     pub args: Vec<String>,
-    #[serde(default)]
     pub env: BTreeMap<String, String>,
-    #[serde(default)]
     pub url: Option<String>,
-    #[serde(default)]
     pub headers: BTreeMap<String, String>,
     #[serde(default = "yes")]
     pub enabled: bool,
@@ -68,6 +60,7 @@ pub struct Provider {
     #[serde(default = "default_context_window")]
     pub context_window: u64,
     /// Extra request headers. They replace the defaults of the same name.
+    /// A value of `{session_uuid}` expands to a stable UUID for each conversation.
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
     /// Merged into every request body, for thinking and similar settings.
@@ -82,6 +75,9 @@ pub struct Provider {
 #[serde(deny_unknown_fields)]
 pub struct Model {
     pub id: String,
+    /// Omit to use the service's default API on the shared base URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<Protocol>,
     /// The name menus show.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
@@ -98,9 +94,6 @@ pub struct Model {
     pub fast: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ultrafast: bool,
-    /// Kept for this computer: hosts reached over SSH neither get nor use it.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub local_only: bool,
     /// Effort level to the value the service takes. An empty value says the
     /// model does not have the level.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -126,12 +119,12 @@ impl Provider {
         self.listed(&self.model).is_none_or(|model| model.images)
     }
 
-    /// Makes `id` the model to talk to, with its own limits. A model that is
-    /// not listed keeps the service's.
+    /// Apply once to a fresh copy of the service, before building a request.
     pub fn select(&mut self, id: &str) {
-        self.model = id.to_string();
+        id.clone_into(&mut self.model);
         if let Some(model) = self.listed(id) {
             let (window, output) = (model.context_window, model.max_output_tokens);
+            self.protocol = model.protocol.unwrap_or(self.protocol);
             self.context_window = window.unwrap_or(self.context_window);
             self.max_output_tokens = output.unwrap_or(self.max_output_tokens);
         }
@@ -206,15 +199,12 @@ impl Limits {
         if self.first_token_timeout_ms > 0 {
             return Duration::from_millis(self.first_token_timeout_ms).min(idle);
         }
-        let base_secs: u64 = if !heavy_thinking {
-            45
-        } else if streams_thinking {
-            75
-        } else {
-            return idle;
+        let secs = match (heavy_thinking, streams_thinking) {
+            (false, _) => 45,
+            (true, true) => 75,
+            (true, false) => return idle,
         };
-        let scale = 1u64 << attempt.min(2);
-        Duration::from_secs(base_secs.saturating_mul(scale)).min(idle)
+        Duration::from_secs(secs << attempt.min(2)).min(idle)
     }
 
     /// How long a stream may stall without meaningful deltas once output has begun.
@@ -258,21 +248,30 @@ impl Config {
     }
 
     pub fn provider(&self, name: Option<&str>) -> Result<(String, Provider), String> {
-        let name = match name.or(self.default.as_deref()) {
-            Some(name) => name.to_string(),
-            None if self.providers.len() == 1 => {
-                self.providers.keys().next().cloned().unwrap_or_default()
-            }
-            None => return Err("no provider is selected: set `default` in config.toml".into()),
+        self.provider_for(name, None)
+    }
+
+    /// Resolve the requested model directly. Resolving the default model first
+    /// would leak its protocol and limits into other models on the same service.
+    pub fn provider_for(
+        &self,
+        name: Option<&str>,
+        model: Option<&str>,
+    ) -> Result<(String, Provider), String> {
+        let (name, source) = match name.or(self.default.as_deref()) {
+            Some(name) => self
+                .providers
+                .get_key_value(name)
+                .ok_or_else(|| format!("provider `{name}` is not in config.toml"))?,
+            None => self
+                .providers
+                .first_key_value()
+                .filter(|_| self.providers.len() == 1)
+                .ok_or("no provider is selected: set `default` in config.toml")?,
         };
-        match self.providers.get(&name) {
-            Some(provider) => {
-                let mut provider = provider.clone();
-                provider.select(&provider.model.clone());
-                Ok((name, provider))
-            }
-            None => Err(format!("provider `{name}` is not in config.toml")),
-        }
+        let mut provider = source.clone();
+        provider.select(model.filter(|id| !id.is_empty()).unwrap_or(&source.model));
+        Ok((name.clone(), provider))
     }
 
     /// Environment variables that must not reach the commands Iris runs.
@@ -287,6 +286,34 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_overrides_never_become_service_defaults() {
+        let config = Config::parse(
+            r#"
+            [providers.relay]
+            protocol = "openai-chat"
+            base_url = "https://example.org/v1"
+            models = [
+                {id = "first", protocol = "anthropic", context_window = 50000},
+                {id = "second"},
+                {id = "third", protocol = "openai-responses"},
+            ]
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            config.provider(None).unwrap().1.protocol,
+            Protocol::Anthropic
+        );
+        for id in ["second", "unlisted"] {
+            let (_, model) = config.provider_for(None, Some(id)).unwrap();
+            assert_eq!(model.protocol, Protocol::OpenaiChat);
+            assert_eq!(model.context_window, default_context_window());
+        }
+        let (_, third) = config.provider_for(None, Some("third")).unwrap();
+        assert_eq!(third.protocol, Protocol::OpenaiResponses);
+    }
 
     #[test]
     fn phased_timeouts_adapt_to_thinking_mode_and_retries() {

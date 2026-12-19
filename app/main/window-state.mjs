@@ -2,7 +2,7 @@
 import { readFileSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
 
-export const DEFAULT_SIZE = { width: 1440, height: 900 };
+export const DEFAULT_SIZE = { width: 1280, height: 820 };
 export const MIN_SIZE = { width: 880, height: 640 };
 
 const clamp = (value, low, high) => Math.max(low, Math.min(value, Math.max(low, high)));

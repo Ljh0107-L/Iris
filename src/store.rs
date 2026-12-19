@@ -1,7 +1,7 @@
 //! A session: an append-only record on disk and the history replayed from it.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 
@@ -68,9 +68,12 @@ enum Record {
         protocol: Protocol,
         model: String,
         input: u64,
-        /// Of `input`; absent in records written before it was kept.
-        #[serde(default)]
-        cached: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cached: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cache_write: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cache_miss: Option<crate::provider::CacheMiss>,
         output: u64,
         /// False for requests that say nothing about how full the context is.
         context: bool,
@@ -110,7 +113,7 @@ impl Spent {
     }
 }
 
-/// What the subagents of a conversation used, from their records.
+/// What the subagents of a conversation used, from the records versions before 1.2.0 kept of them.
 fn delegated(home: &Home, id: &str) -> Spent {
     let mut spent = Spent::default();
     let Ok(entries) = fs::read_dir(home.sessions().join(id).join("agents")) else {
@@ -133,34 +136,81 @@ fn delegated(home: &Home, id: &str) -> Spent {
 /// Replays a record's history without locking or changing it. After it come
 /// how many tokens the history took in the last request that was made of it
 /// (0 if none has been made since it was last cut or compacted), and every
-/// token the conversation and its subagents have used.
+/// token the conversation has used.
 pub fn read_history(home: &Home, id: &str) -> io::Result<(Meta, Vec<Stamped>, u64, Spent)> {
     let replay = Replay::read(&record_path(home, id))?;
-    let history = replay
-        .stamps
-        .iter()
-        .zip(replay.history)
-        .map(|(stamp, entry)| Stamped {
-            id: stamp.id,
-            at: stamp.at,
-            entry,
-        })
-        .collect();
+    let state = replay.state;
+    let history = stamped(&state.stamps, state.history);
     let mut spent = delegated(home, id);
     let own = replay.spent;
     spent.add(own.input, own.cached, own.output);
-    Ok((replay.meta, history, replay.last_input_tokens, spent))
+    Ok((replay.meta, history, state.last_input_tokens, spent))
+}
+
+fn stamped(stamps: &[Stamp], entries: impl IntoIterator<Item = Entry>) -> Vec<Stamped> {
+    stamps
+        .iter()
+        .zip(entries)
+        .map(|(&Stamp { id, at }, entry)| Stamped { id, at, entry })
+        .collect()
+}
+
+#[derive(Debug)]
+struct State {
+    history: Vec<Entry>,
+    /// One per history entry.
+    stamps: Vec<Stamp>,
+    next_id: u64,
+    /// The instruction files as the model last heard them.
+    instructions: String,
+    /// The configured models as this session last heard them.
+    known_models: Vec<(String, String, Option<String>)>,
+    /// Requests sent so far; new user-side entries carry this number.
+    requests: u64,
+    last_input_tokens: u64,
+}
+
+impl State {
+    fn new() -> Self {
+        Self {
+            history: Vec::new(),
+            stamps: Vec::new(),
+            next_id: 1,
+            instructions: String::new(),
+            known_models: Vec::new(),
+            requests: 0,
+            last_input_tokens: 0,
+        }
+    }
+
+    fn push(&mut self, stamp: Stamp, entry: Entry) {
+        self.next_id = self.next_id.max(stamp.id + 1);
+        self.stamps.push(stamp);
+        self.history.push(entry);
+    }
+
+    fn compact(&mut self, id: u64, at: u64, history: Vec<Entry>) {
+        let end = id + history.len() as u64;
+        self.stamps = (id..end).map(|id| Stamp { id, at }).collect();
+        self.next_id = self.next_id.max(end);
+        self.history = history;
+        self.last_input_tokens = 0;
+    }
+
+    fn position(&self, id: u64) -> Option<usize> {
+        self.stamps.iter().position(|stamp| stamp.id == id)
+    }
+
+    fn truncate(&mut self, end: usize) {
+        self.stamps.truncate(end);
+        self.history.truncate(end);
+        self.last_input_tokens = 0;
+    }
 }
 
 struct Replay {
     meta: Meta,
-    history: Vec<Entry>,
-    stamps: Vec<Stamp>,
-    next_id: u64,
-    instructions: String,
-    known_models: Vec<(String, String, Option<String>)>,
-    requests: u64,
-    last_input_tokens: u64,
+    state: State,
     spent: Spent,
     /// The bytes that form complete lines, and the length of the file.
     complete: usize,
@@ -169,21 +219,14 @@ struct Replay {
 
 impl Replay {
     fn read(path: &std::path::Path) -> io::Result<Replay> {
-        let mut text = Vec::new();
-        File::open(path)?.read_to_end(&mut text)?;
+        let text = fs::read(path)?;
         // A line without its newline was only half written.
         let complete = text
             .iter()
             .rposition(|byte| *byte == b'\n')
             .map_or(0, |end| end + 1);
         let mut meta = None;
-        let mut history = Vec::new();
-        let mut stamps: Vec<Stamp> = Vec::new();
-        let mut next_id = 1;
-        let mut instructions = String::new();
-        let mut known_models = Vec::new();
-        let mut requests = 0;
-        let mut last_input_tokens = 0;
+        let mut state = State::new();
         let mut spent = Spent::default();
         for (number, line) in text[..complete].split(|byte| *byte == b'\n').enumerate() {
             if line.is_empty() {
@@ -203,46 +246,31 @@ impl Replay {
                             format!("unsupported session version {}", found.version),
                         ));
                     }
-                    instructions = found.instructions.clone();
-                    known_models = crate::prompt::parse_models_from_system(&found.system);
+                    state.instructions = found.instructions.clone();
+                    state.known_models = crate::prompt::parse_models_from_system(&found.system);
                     meta = Some(found);
                 }
                 Record::Entry { id, at, entry } => {
-                    requests = requests.max(entry.batch().map_or(0, |batch| batch + 1));
-                    next_id = next_id.max(id + 1);
-                    stamps.push(Stamp { id, at });
-                    history.push(entry);
+                    state.requests = state
+                        .requests
+                        .max(entry.batch().map_or(0, |batch| batch + 1));
+                    state.push(Stamp { id, at }, entry);
                 }
-                Record::Compaction {
-                    history: replaced,
-                    id,
-                    at,
-                } => {
-                    stamps = (0..replaced.len() as u64)
-                        .map(|offset| Stamp {
-                            id: id + offset,
-                            at,
-                        })
-                        .collect();
-                    next_id = next_id.max(id + replaced.len() as u64);
-                    history = replaced;
-                    last_input_tokens = 0;
-                }
+                Record::Compaction { history, id, at } => state.compact(id, at, history),
                 Record::Rewind { before } => {
-                    if let Some(end) = stamps.iter().position(|stamp| stamp.id == before) {
-                        stamps.truncate(end);
-                        history.truncate(end);
-                        last_input_tokens = 0;
+                    if let Some(end) = state.position(before) {
+                        state.truncate(end);
                     }
                 }
-                Record::Instructions { text } => instructions = text,
+                Record::Instructions { text } => state.instructions = text,
                 Record::Tools { tools } => {
                     if let Some(found) = meta.as_mut() {
                         found.tools = tools;
                     }
-                    retire_thinking(&mut history);
+                    state.last_input_tokens = 0;
+                    retire_thinking(&mut state.history);
                 }
-                Record::Models { models } => known_models = models,
+                Record::Models { models } => state.known_models = models,
                 Record::Usage {
                     input,
                     cached,
@@ -250,10 +278,10 @@ impl Replay {
                     context,
                     ..
                 } => {
-                    spent.add(input, cached, output);
-                    requests += 1;
+                    spent.add(input, cached.unwrap_or_default(), output);
+                    state.requests += 1;
                     if context {
-                        last_input_tokens = input + output;
+                        state.last_input_tokens = input + output;
                     }
                 }
             }
@@ -261,15 +289,27 @@ impl Replay {
         let meta = meta.ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidData, "the session has no header")
         })?;
+        // Old sessions wrapped objectives in instructions to keep looping and call a retired tool.
+        // Keep the original request visible, without replaying those instructions or changing IDs.
+        for entry in &mut state.history {
+            if let Entry::User { kind, text, .. } = entry
+                && *kind == crate::message::UserKind::LegacyGoal
+            {
+                *kind = if text.starts_with("<goal>") {
+                    crate::message::UserKind::Input
+                } else {
+                    crate::message::UserKind::Notice
+                };
+                if let Some((_, body)) = text.split_once("<goal>\n")
+                    && let Some((objective, _)) = body.rsplit_once("\n</goal>")
+                {
+                    *text = objective.to_owned();
+                }
+            }
+        }
         Ok(Replay {
             meta,
-            history,
-            stamps,
-            next_id,
-            instructions,
-            known_models,
-            requests,
-            last_input_tokens,
+            state,
             spent,
             complete,
             length: text.len(),
@@ -320,36 +360,11 @@ impl Drop for Lock {
 #[derive(Debug)]
 pub struct Session {
     pub meta: Meta,
-    history: Vec<Entry>,
-    /// One per history entry.
-    stamps: Vec<Stamp>,
-    next_id: u64,
-    /// The instruction files as the model last heard them.
-    instructions: String,
-    /// The configured models as this session last heard them.
-    known_models: Vec<(String, String, Option<String>)>,
-    /// Requests sent so far; new user-side entries carry this number.
-    requests: u64,
-    last_input_tokens: u64,
+    state: State,
     file: File,
     dir: PathBuf,
     home: Home,
-    /// Token use recorded by this process, by model.
-    spent: Vec<(Protocol, String, Usage)>,
     _lock: Lock,
-}
-
-/// What a subagent's record starts with.
-pub struct SubagentSession<'a> {
-    /// The folder of the conversation that starts it.
-    pub parent: &'a std::path::Path,
-    pub cwd: PathBuf,
-    pub no_folder: bool,
-    pub system: String,
-    pub tools: Vec<ToolSpec>,
-    pub instructions: String,
-    /// What it starts with: the whole conversation for a fork.
-    pub history: Vec<Entry>,
 }
 
 pub struct NewSession {
@@ -365,7 +380,7 @@ impl Session {
 
     pub fn create_with_extra(
         home: &Home,
-        new: NewSession,
+        mut new: NewSession,
         extra_system: Option<&str>,
     ) -> io::Result<Session> {
         home.ensure()?;
@@ -383,12 +398,15 @@ impl Session {
         };
         let instructions = crate::prompt::load_instructions(&cwd);
         let skills = crate::skills::list(home, &cwd);
+        if skills.is_empty() {
+            new.tools.retain(|tool| tool.name != "skill");
+        }
         let codex = new.tools.iter().any(|tool| tool.name == "apply_patch");
-        let mut system = crate::prompt::prompt_for(&cwd, no_folder, &instructions, codex)
+        let desktop =
+            extra_system.is_some() && new.tools.iter().any(|tool| tool.name == "spawn_session");
+        let mut system = crate::prompt::prompt_for(&cwd, no_folder, &instructions, codex, desktop)
             + &crate::skills::prompt_section(&skills);
-        if let Some(extra) = extra_system
-            && !extra.is_empty()
-        {
+        if let Some(extra) = extra_system {
             system.push_str(extra);
         }
         let meta = Meta {
@@ -403,84 +421,21 @@ impl Session {
         };
         let lock = Lock::acquire(home.run().join(format!("{id}.lock")))?;
         let dir = home.sessions().join(&id);
-        home::create_private_dir(&dir.join("outputs"))?;
-        let file = OpenOptions::new()
-            .append(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(record_path(home, &id))?;
+        let file = create_record(home, &id)?;
         let known_models = crate::prompt::parse_models_from_system(&meta.system);
         let mut session = Session {
             meta: meta.clone(),
-            history: Vec::new(),
-            stamps: Vec::new(),
-            next_id: 1,
-            instructions,
-            known_models,
-            requests: 0,
-            last_input_tokens: 0,
+            state: State {
+                instructions,
+                known_models,
+                ..State::new()
+            },
             file,
             dir,
             home: home.clone(),
-            spent: Vec::new(),
             _lock: lock,
         };
         session.write(&Record::Meta(meta))?;
-        Ok(session)
-    }
-
-    /// A record kept inside another conversation's folder, so it is not listed.
-    pub fn subagent(new: SubagentSession<'_>) -> io::Result<Session> {
-        let home = Home::new(
-            new.parent
-                .parent()
-                .and_then(std::path::Path::parent)
-                .ok_or_else(|| io::Error::other("the conversation has no data folder"))?,
-        );
-        let id = util::new_id();
-        let agents = new.parent.join("agents");
-        let dir = agents.join(&id);
-        home::create_private_dir(&dir.join("outputs"))?;
-        let meta = Meta {
-            version: FORMAT_VERSION,
-            id: id.clone(),
-            created: util::unix_seconds(),
-            cwd: new.cwd,
-            no_folder: new.no_folder,
-            system: new.system,
-            tools: new.tools,
-            instructions: new.instructions.clone(),
-        };
-        let lock = Lock::acquire(dir.join("lock"))?;
-        let file = OpenOptions::new()
-            .append(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(agents.join(format!("{id}.jsonl")))?;
-        let known_models = crate::prompt::parse_models_from_system(&meta.system);
-        let mut session = Session {
-            meta: meta.clone(),
-            history: Vec::new(),
-            stamps: Vec::new(),
-            next_id: 1,
-            instructions: new.instructions,
-            known_models,
-            requests: 0,
-            last_input_tokens: 0,
-            file,
-            dir,
-            home,
-            spent: Vec::new(),
-            _lock: lock,
-        };
-        session.write(&Record::Meta(meta))?;
-        // New entries join the last batch of what it starts with, so the
-        // task is sent as part of the same user message.
-        let batch = new.history.iter().rev().find_map(Entry::batch).unwrap_or(0);
-        for entry in new.history {
-            session.append(entry)?;
-        }
-        session.requests = batch;
         Ok(session)
     }
 
@@ -502,16 +457,9 @@ impl Session {
         let mut session = Session {
             dir: home.sessions().join(id),
             meta: replay.meta,
-            history: replay.history,
-            stamps: replay.stamps,
-            next_id: replay.next_id,
-            instructions: replay.instructions,
-            known_models: replay.known_models,
-            requests: replay.requests,
-            last_input_tokens: replay.last_input_tokens,
+            state: replay.state,
             file,
             home: home.clone(),
-            spent: Vec::new(),
             _lock: lock,
         };
         home::create_private_dir(&session.outputs_dir())?;
@@ -520,95 +468,32 @@ impl Session {
     }
 
     /// A new session that starts as a copy of another, up to but not
-    /// including the entry `before`. The system prompt and tools stay the same,
-    /// so what the model already saw is sent unchanged.
+    /// including the entry `before`. The system and tool dialect are copied;
+    /// the agent enforces the child's permissions independently of wire tools.
     pub fn fork(home: &Home, source: &str, before: Option<u64>) -> io::Result<String> {
         let replay = Replay::read(&record_path(home, source))?;
+        let state = replay.state;
+        // Up to `before`, whether or not that entry has been written yet.
         let end = match before {
-            Some(before) => replay
-                .stamps
-                .iter()
-                .position(|stamp| stamp.id == before)
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::NotFound,
-                        "that message is no longer in the conversation",
-                    )
-                })?,
-            None => replay.history.len(),
+            Some(before) => state.stamps.partition_point(|stamp| stamp.id < before),
+            None => state.history.len(),
         };
         let id = util::new_id();
         let mut meta = replay.meta;
         meta.id = id.clone();
         meta.created = util::unix_seconds();
-        meta.instructions = replay.instructions;
-        home::create_private_dir(&home.sessions().join(&id).join("outputs"))?;
-        let mut file = OpenOptions::new()
-            .append(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(record_path(home, &id))?;
-        let mut write = |record: &Record| -> io::Result<()> {
-            let mut line = serde_json::to_vec(record)?;
-            line.push(b'\n');
-            file.write_all(&line)
-        };
+        meta.instructions = state.instructions;
+        let mut file = create_record(home, &id)?;
+        let mut write = |record: &Record| file.write_all(&util::json_line(record)?);
         let system_models = crate::prompt::parse_models_from_system(&meta.system);
         write(&Record::Meta(meta))?;
-        if !replay.known_models.is_empty() && replay.known_models != system_models {
+        if !state.known_models.is_empty() && state.known_models != system_models {
             write(&Record::Models {
-                models: replay.known_models,
+                models: state.known_models,
             })?;
         }
-        for (stamp, entry) in replay.stamps.iter().zip(replay.history).take(end) {
-            write(&Record::Entry {
-                id: stamp.id,
-                at: stamp.at,
-                entry,
-            })?;
-        }
-        Ok(id)
-    }
-
-    /// Forks a session using an explicit history snapshot (e.g. the clean
-    /// prefix already sent to the model while a tool call is still in flight).
-    pub fn fork_with_history(
-        home: &Home,
-        source: &str,
-        history: Vec<Entry>,
-        instructions: String,
-    ) -> io::Result<String> {
-        let replay = Replay::read(&record_path(home, source))?;
-        let id = util::new_id();
-        let mut meta = replay.meta;
-        meta.id = id.clone();
-        meta.created = util::unix_seconds();
-        meta.instructions = instructions;
-        home::create_private_dir(&home.sessions().join(&id).join("outputs"))?;
-        let mut file = OpenOptions::new()
-            .append(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(record_path(home, &id))?;
-        let mut write = |record: &Record| -> io::Result<()> {
-            let mut line = serde_json::to_vec(record)?;
-            line.push(b'\n');
-            file.write_all(&line)
-        };
-        let system_models = crate::prompt::parse_models_from_system(&meta.system);
-        write(&Record::Meta(meta))?;
-        if !replay.known_models.is_empty() && replay.known_models != system_models {
-            write(&Record::Models {
-                models: replay.known_models,
-            })?;
-        }
-        let now = util::unix_millis();
-        for (idx, entry) in history.into_iter().enumerate() {
-            write(&Record::Entry {
-                id: (idx as u64) + 1,
-                at: now,
-                entry,
-            })?;
+        for (Stamp { id, at }, entry) in state.stamps.into_iter().zip(state.history).take(end) {
+            write(&Record::Entry { id, at, entry })?;
         }
         Ok(id)
     }
@@ -635,7 +520,7 @@ impl Session {
     }
 
     pub fn history(&self) -> &[Entry] {
-        &self.history
+        &self.state.history
     }
 
     pub fn home(&self) -> &Home {
@@ -649,11 +534,7 @@ impl Session {
 
     /// The id the next history entry will get.
     pub fn next_id(&self) -> u64 {
-        self.next_id
-    }
-
-    pub fn usage_totals(&self) -> Vec<(Protocol, String, Usage)> {
-        self.spent.clone()
+        self.state.next_id
     }
 
     pub fn outputs_dir(&self) -> PathBuf {
@@ -661,11 +542,11 @@ impl Session {
     }
 
     pub fn instructions(&self) -> &str {
-        &self.instructions
+        &self.state.instructions
     }
 
     pub fn known_models(&self) -> &[(String, String, Option<String>)] {
-        &self.known_models
+        &self.state.known_models
     }
 
     pub fn set_known_models(
@@ -675,121 +556,106 @@ impl Session {
         self.write(&Record::Models {
             models: models.clone(),
         })?;
-        self.known_models = models;
+        self.state.known_models = models;
         Ok(())
     }
 
     pub fn last_input_tokens(&self) -> u64 {
-        self.last_input_tokens
+        self.state.last_input_tokens
     }
 
     /// The batch for user-side entries appended now.
     pub fn batch(&self) -> u64 {
-        self.requests
+        self.state.requests
     }
 
     /// Call right before a request goes out: what it contains is now fixed.
     pub fn mark_sent(&mut self) -> u64 {
-        self.requests += 1;
-        self.requests
+        self.state.requests += 1;
+        self.state.requests
     }
 
     /// The history with each entry's id and time.
     pub fn stamped(&self) -> Vec<Stamped> {
-        self.stamps
-            .iter()
-            .zip(&self.history)
-            .map(|(stamp, entry)| Stamped {
-                id: stamp.id,
-                at: stamp.at,
-                entry: entry.clone(),
-            })
-            .collect()
+        stamped(&self.state.stamps, self.history().iter().cloned())
     }
 
     pub fn append(&mut self, entry: Entry) -> io::Result<Stamped> {
-        let stamp = Stamp {
-            id: self.next_id,
-            at: util::unix_millis(),
-        };
+        let id = self.next_id();
+        let at = util::unix_millis();
         self.write(&Record::Entry {
-            id: stamp.id,
-            at: stamp.at,
+            id,
+            at,
             entry: entry.clone(),
         })?;
-        self.next_id += 1;
-        self.stamps.push(stamp);
-        self.history.push(entry.clone());
-        Ok(Stamped {
-            id: stamp.id,
-            at: stamp.at,
-            entry,
-        })
+        self.state.push(Stamp { id, at }, entry.clone());
+        Ok(Stamped { id, at, entry })
     }
 
     /// Forgets the entry `before` and all that followed. Old records stay in
     /// the file.
     pub fn rewind(&mut self, before: u64) -> io::Result<()> {
-        let Some(end) = self.stamps.iter().position(|stamp| stamp.id == before) else {
+        let Some(end) = self.state.position(before) else {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 "that message is no longer in the conversation",
             ));
         };
         self.write(&Record::Rewind { before })?;
-        self.stamps.truncate(end);
-        self.history.truncate(end);
-        self.last_input_tokens = 0;
+        self.state.truncate(end);
         Ok(())
     }
 
     /// The one rewrite of history. Old records stay in the file.
     pub fn compact(&mut self, history: Vec<Entry>) -> io::Result<()> {
-        let (id, at) = (self.next_id, util::unix_millis());
+        let (id, at) = (self.next_id(), util::unix_millis());
         self.write(&Record::Compaction {
             history: history.clone(),
             id,
             at,
         })?;
-        self.stamps = (0..history.len() as u64)
-            .map(|offset| Stamp {
-                id: id + offset,
-                at,
-            })
-            .collect();
-        self.next_id += history.len() as u64;
-        self.history = history;
-        self.last_input_tokens = 0;
+        self.state.compact(id, at, history);
         Ok(())
     }
 
     pub fn set_instructions(&mut self, text: String) -> io::Result<()> {
         self.write(&Record::Instructions { text: text.clone() })?;
-        self.instructions = text;
+        self.state.instructions = text;
         Ok(())
     }
 
-    /// Appends any built-in tools from `expected` that are missing from this
-    /// session's recorded tool declarations (for example after upgrading Iris).
-    ///
-    /// When every expected tool is already present, does nothing and writes no
-    /// record so prompt caches stay untouched across ordinary restarts.
+    /// Reconcile the active client, role and model with the frozen MCP catalog.
+    /// A changed tool prefix invalidates signatures and previous token estimates.
     pub fn sync_builtin_tools(&mut self, expected: &[ToolSpec]) -> io::Result<Vec<String>> {
         if self.meta.tools.is_empty() {
             return Ok(Vec::new());
         }
-        let mut added = Vec::new();
-        for tool in expected {
-            if self.meta.tools.iter().all(|known| known.name != tool.name) {
-                added.push(tool.name.clone());
-                self.meta.tools.push(tool.clone());
-            }
-        }
-        if !added.is_empty() {
+        let mut tools = expected.to_vec();
+        tools.extend(
+            self.meta
+                .tools
+                .iter()
+                .filter(|t| {
+                    if expected.is_empty() {
+                        !crate::tools::REMOVED.contains(&t.name.as_str())
+                    } else {
+                        t.name.starts_with("mcp__")
+                    }
+                })
+                .cloned(),
+        );
+        let added = expected
+            .iter()
+            .filter(|t| !self.meta.tools.iter().any(|old| old.name == t.name))
+            .map(|t| t.name.clone())
+            .collect();
+        if tools != self.meta.tools {
             self.write(&Record::Tools {
-                tools: self.meta.tools.clone(),
+                tools: tools.clone(),
             })?;
-            retire_thinking(&mut self.history);
+            self.meta.tools = tools;
+            self.state.last_input_tokens = 0;
+            retire_thinking(&mut self.state.history);
         }
         Ok(added)
     }
@@ -798,46 +664,29 @@ impl Session {
         &mut self,
         protocol: Protocol,
         model: &str,
-        usage: crate::provider::Usage,
+        usage: Usage,
         context: bool,
     ) -> io::Result<()> {
         let (input, output) = (usage.input, usage.output);
         if context {
-            self.last_input_tokens = input + output;
+            self.state.last_input_tokens = input + output;
         }
         if let Err(error) = crate::usage::record(
             &self.home,
             util::unix_millis(),
             protocol.name(),
             model,
-            (input, usage.cached, output),
+            usage,
         ) {
             eprintln!("iris: cannot record token use: {error}");
-        }
-        match self
-            .spent
-            .iter_mut()
-            .find(|(p, m, _)| *p == protocol && m == model)
-        {
-            Some((_, _, total)) => {
-                total.input += input;
-                total.output += output;
-            }
-            None => self.spent.push((
-                protocol,
-                model.to_string(),
-                Usage {
-                    input,
-                    output,
-                    ..Usage::default()
-                },
-            )),
         }
         self.write(&Record::Usage {
             protocol,
             model: model.to_string(),
             input,
-            cached: usage.cached,
+            cached: usage.cache_read_reported.then_some(usage.cached),
+            cache_write: usage.cache_write,
+            cache_miss: usage.cache_miss,
             output,
             context,
         })
@@ -846,7 +695,7 @@ impl Session {
     /// Every tool call must have a result before the next request.
     pub fn close_pending_calls(&mut self, output: &str) -> io::Result<()> {
         let mut pending: Vec<(String, String)> = Vec::new();
-        for entry in &self.history {
+        for entry in self.history() {
             match entry {
                 Entry::Assistant(reply) => pending.extend(
                     reply
@@ -872,9 +721,7 @@ impl Session {
     }
 
     fn write(&mut self, record: &Record) -> io::Result<()> {
-        let mut line = serde_json::to_vec(record)?;
-        line.push(b'\n');
-        self.file.write_all(&line)
+        self.file.write_all(&util::json_line(record)?)
     }
 }
 
@@ -891,6 +738,15 @@ fn record_path(home: &Home, id: &str) -> PathBuf {
     home.sessions().join(format!("{id}.jsonl"))
 }
 
+fn create_record(home: &Home, id: &str) -> io::Result<File> {
+    home::create_private_dir(&home.sessions().join(id).join("outputs"))?;
+    OpenOptions::new()
+        .append(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(record_path(home, id))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -902,6 +758,85 @@ mod tests {
             description: format!("tool {name}"),
             parameters: json!({"type": "object"}),
         }
+    }
+
+    #[test]
+    fn old_objectives_reopen_without_loop_instructions_or_tools() -> io::Result<()> {
+        use crate::message::UserKind;
+        let dir = tempfile::tempdir()?;
+        let home = Home::new(dir.path());
+        let mut session = Session::create(
+            &home,
+            NewSession {
+                cwd: None,
+                tools: vec![dummy_tool("update_goal"), dummy_tool("read_file")],
+            },
+        )?;
+        for prefix in ["", "Continue.\n\n"] {
+            session.append(Entry::User {
+                kind: UserKind::LegacyGoal,
+                text: format!("{prefix}<goal>\nReview this\n</goal>\n\nCall update_goal"),
+                batch: 0,
+                images: vec![],
+            })?;
+        }
+        let id = session.id().to_owned();
+        drop(session);
+        let mut session = Session::open(&home, &id)?;
+        session.sync_builtin_tools(&[])?;
+        assert_eq!(session.meta.tools, [dummy_tool("read_file")]);
+        let [
+            Entry::User {
+                kind: UserKind::Input,
+                text,
+                ..
+            },
+            Entry::User {
+                kind: UserKind::Notice,
+                text: next,
+                ..
+            },
+        ] = session.history()
+        else {
+            panic!("unexpected history")
+        };
+        assert_eq!(text, "Review this");
+        assert_eq!(next, text);
+        Ok(())
+    }
+
+    #[test]
+    fn rewind_after_compaction_preserves_stamps_and_next_id_on_reopen() -> io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let home = Home::new(dir.path());
+        let mut session = Session::create(
+            &home,
+            NewSession {
+                cwd: None,
+                tools: vec![],
+            },
+        )?;
+        let entry = Entry::ToolResult {
+            call_id: "call".into(),
+            name: "test".into(),
+            output: "ok".into(),
+            is_error: false,
+            batch: 0,
+            images: vec![],
+        };
+        session.append(entry.clone())?;
+        session.compact(vec![entry.clone(), entry.clone()])?;
+        session.rewind(3)?;
+        assert_eq!(session.append(entry)?.id, 4);
+        let id = session.id().to_owned();
+        let history = session.stamped();
+        assert_eq!(history[0].id, 2);
+        assert_eq!(read_history(&home, &id)?.1, history);
+        drop(session);
+        let reopened = Session::open(&home, &id)?;
+        assert_eq!(reopened.stamped(), history);
+        assert_eq!(reopened.next_id(), 5);
+        Ok(())
     }
 
     #[test]
@@ -933,6 +868,7 @@ mod tests {
                     ],
                     stop: StopReason::EndTurn,
                     interrupted: false,
+                    effort: None,
                     metrics: None,
                 }))
                 .unwrap();

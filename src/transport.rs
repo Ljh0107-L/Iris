@@ -14,40 +14,40 @@ use crate::util;
 pub struct SseDecoder {
     buffer: Vec<u8>,
     event: Option<String>,
-    data: Vec<String>,
+    data: Option<String>,
 }
 
 impl SseDecoder {
     pub fn push(&mut self, bytes: &[u8], out: &mut Vec<SseEvent>) {
-        self.buffer.extend_from_slice(bytes);
-        let mut start = 0;
-        while let Some(length) = self.buffer[start..].iter().position(|byte| *byte == b'\n') {
-            let line = &self.buffer[start..start + length];
-            let line = line.strip_suffix(b"\r").unwrap_or(line);
-            let line = String::from_utf8_lossy(line).into_owned();
-            start += length + 1;
-            self.line(&line, out);
-        }
-        self.buffer.drain(..start);
-    }
-
-    fn line(&mut self, line: &str, out: &mut Vec<SseEvent>) {
-        if line.is_empty() {
-            if !self.data.is_empty() {
-                out.push(SseEvent {
-                    event: self.event.take(),
-                    data: std::mem::take(&mut self.data).join("\n"),
-                });
+        // Search only the new bytes, even for long lines split across many chunks.
+        for part in bytes.split_inclusive(|b| *b == b'\n') {
+            let Some(end) = part.strip_suffix(b"\n") else {
+                self.buffer.extend_from_slice(part);
+                break;
+            };
+            self.buffer.extend_from_slice(end);
+            let line =
+                String::from_utf8_lossy(self.buffer.strip_suffix(b"\r").unwrap_or(&self.buffer));
+            if line.is_empty() {
+                let event = self.event.take();
+                if let Some(data) = self.data.take() {
+                    out.push(SseEvent { event, data });
+                }
+            } else {
+                let (field, value) = line.split_once(':').unwrap_or((&line, ""));
+                let value = value.strip_prefix(' ').unwrap_or(value);
+                match field {
+                    "event" => self.event = Some(value.into()),
+                    "data" => {
+                        if let Some(data) = &mut self.data {
+                            data.push('\n');
+                        }
+                        self.data.get_or_insert_default().push_str(value);
+                    }
+                    _ => {}
+                }
             }
-            self.event = None;
-            return;
-        }
-        let (field, value) = line.split_once(':').unwrap_or((line, ""));
-        let value = value.strip_prefix(' ').unwrap_or(value);
-        match field {
-            "event" => self.event = Some(value.to_string()),
-            "data" => self.data.push(value.to_string()),
-            _ => {}
+            self.buffer.clear();
         }
     }
 }
@@ -120,8 +120,7 @@ pub fn client(base_url: &str) -> Result<reqwest::Client, String> {
         .pool_idle_timeout(Some(Duration::from_secs(30)));
     let local = reqwest::Url::parse(base_url)
         .ok()
-        .and_then(|url| url.host_str().map(str::to_string))
-        .is_some_and(|host| matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]"));
+        .is_some_and(|url| matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")));
     if local {
         builder = builder.no_proxy();
     }
@@ -151,21 +150,11 @@ pub async fn open(
         .map_err(|error| ProviderError::from_send(&error, util::describe_error(&error)))?;
     let status = response.status().as_u16();
     if !(200..300).contains(&status) {
-        let header = |name: &str| {
-            response
-                .headers()
-                .get(name)
-                .and_then(|value| value.to_str().ok())
-                .map(str::to_string)
-        };
-        let retry_after = header("retry-after-ms")
-            .and_then(|value| value.parse::<u64>().ok())
+        let header = |name: &str| response.headers().get(name)?.to_str().ok();
+        let number = |name| header(name)?.parse::<u64>().ok();
+        let retry_after = number("retry-after-ms")
             .map(Duration::from_millis)
-            .or_else(|| {
-                header("retry-after")
-                    .and_then(|value| value.parse::<u64>().ok())
-                    .map(Duration::from_secs)
-            });
+            .or_else(|| number("retry-after").map(Duration::from_secs));
         let should_retry = header("x-should-retry").and_then(|value| value.parse::<bool>().ok());
         let body = tokio::time::timeout(idle, response.text())
             .await
@@ -190,10 +179,30 @@ pub async fn open(
     })
 }
 
-/// The error with its causes, without the URL (it may carry a key).
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_data_is_an_event_but_a_lone_event_name_is_not() {
+        let mut decoder = SseDecoder::default();
+        let mut out = Vec::new();
+        decoder.push(b"event: ignored\n\ndata:\n\ndata\ndata: b\r", &mut out);
+        decoder.push(b"\n\r\n", &mut out);
+        assert_eq!(
+            out,
+            [
+                SseEvent {
+                    event: None,
+                    data: String::new()
+                },
+                SseEvent {
+                    event: None,
+                    data: "\nb".into()
+                },
+            ]
+        );
+    }
 
     #[test]
     fn events_split_across_chunks() {

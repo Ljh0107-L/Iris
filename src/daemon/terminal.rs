@@ -1,11 +1,12 @@
 //! Interactive shells for the terminal panel, each on its own pseudo-terminal.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::fs::File;
 use std::io::{Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -23,8 +24,9 @@ pub struct Terminal {
     pub id: u32,
     pub session: String,
     group: i32,
-    master: OwnedFd,
-    writer: Mutex<std::fs::File>,
+    master: File,
+    /// Serialize writers without blocking reads or resizes on the same PTY.
+    writer: Mutex<()>,
     scrollback: Mutex<VecDeque<u8>>,
     exited: Mutex<bool>,
 }
@@ -36,7 +38,8 @@ impl Terminal {
     }
 
     pub fn write(&self, data: &[u8]) -> Result<(), String> {
-        lock(&self.writer)
+        let _writer = lock(&self.writer);
+        (&self.master)
             .write_all(data)
             .map_err(|e| format!("the terminal is gone: {e}"))
     }
@@ -74,6 +77,11 @@ pub struct Terminals {
 }
 
 impl Terminals {
+    /// Includes exited terminals: their scrollback is still open in the panel.
+    pub(super) fn has_session(&self, session: &str) -> bool {
+        lock(&self.all).values().any(|term| term.session == session)
+    }
+
     pub fn get(&self, id: u32) -> Result<Arc<Terminal>, String> {
         lock(&self.all)
             .get(&id)
@@ -83,12 +91,12 @@ impl Terminals {
 
     /// The terminals of a conversation, with what they have shown.
     pub fn list(&self, session: &str) -> Value {
-        json!(
+        Value::Array(
             lock(&self.all)
                 .values()
                 .filter(|t| t.session == session)
                 .map(|t| t.snapshot())
-                .collect::<Vec<_>>()
+                .collect(),
         )
     }
 
@@ -121,11 +129,13 @@ impl Terminals {
                 std::io::Error::last_os_error()
             ));
         }
-        let master = unsafe { OwnedFd::from_raw_fd(master) };
-        let slave = unsafe { OwnedFd::from_raw_fd(slave) };
+        let master = unsafe { File::from_raw_fd(master) };
+        let slave = unsafe { File::from_raw_fd(slave) };
         // Other children must not inherit this terminal.
-        unsafe {
-            libc::fcntl(master.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC);
+        for fd in [&master, &slave] {
+            unsafe {
+                libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC);
+            }
         }
         let shell = std::env::var("SHELL")
             .ok()
@@ -137,9 +147,9 @@ impl Terminals {
             .arg("-l")
             .current_dir(cwd)
             .env("TERM", "xterm-256color")
-            .stdin(Stdio::from(clone()?))
-            .stdout(Stdio::from(clone()?))
-            .stderr(Stdio::from(clone()?));
+            .stdin(clone()?)
+            .stdout(clone()?)
+            .stderr(slave);
         for name in hidden_env {
             command.env_remove(name);
         }
@@ -154,38 +164,36 @@ impl Terminals {
             .spawn()
             .map_err(|e| format!("could not start {shell}: {e}"))?;
         drop(command);
-        drop(slave);
-        let reading = master.try_clone().map_err(|e| e.to_string())?;
-        let writing = master.try_clone().map_err(|e| e.to_string())?;
         let id = self.last.fetch_add(1, Ordering::Relaxed) + 1;
         let terminal = Arc::new(Terminal {
             id,
             session: session.to_string(),
             group: i32::try_from(child.id()).map_err(|e| e.to_string())?,
             master,
-            writer: Mutex::new(std::fs::File::from(writing)),
+            writer: Mutex::default(),
             scrollback: Mutex::default(),
             exited: Mutex::new(false),
         });
         lock(&self.all).insert(id, terminal.clone());
         std::thread::spawn(move || {
-            let mut reader = std::fs::File::from(reading);
+            let mut reader = &terminal.master;
             let mut buffer = [0u8; 8192];
             while let Ok(length) = reader.read(&mut buffer) {
                 if length == 0 {
                     break;
                 }
                 let Some(hub) = hub.upgrade() else { break };
+                let data = &buffer[..length];
                 // Appended and sent together, so a snapshot taken meanwhile
                 // neither misses nor repeats output.
                 let mut scrollback = lock(&terminal.scrollback);
-                scrollback.extend(&buffer[..length]);
+                scrollback.extend(data);
                 let excess = scrollback.len().saturating_sub(SCROLLBACK);
                 scrollback.drain(..excess);
                 hub.send_to_watchers(
                     &terminal.session,
                     &json!({"event": "terminal", "session": terminal.session,
-                            "term": terminal.id, "data": base64(&buffer[..length])}),
+                            "term": terminal.id, "data": base64(data)}),
                 );
                 drop(scrollback);
             }
@@ -209,19 +217,62 @@ impl Terminals {
 
     /// Closes a conversation's terminals.
     pub fn close_session(&self, session: &str) {
-        let ids: Vec<u32> = lock(&self.all)
-            .values()
-            .filter(|t| t.session == session)
-            .map(|t| t.id)
-            .collect();
-        for id in ids {
-            self.close(id);
-        }
+        lock(&self.all).retain(|_, terminal| {
+            if terminal.session != session {
+                return true;
+            }
+            terminal.kill();
+            false
+        });
     }
 
     pub fn close_all(&self) {
         for terminal in lock(&self.all).values() {
             terminal.kill();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::home::Home;
+    use crate::store::{NewSession, Session};
+    use std::time::{Duration, Instant};
+
+    #[tokio::test]
+    async fn idle_sweep_keeps_terminal_until_panel_closes() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::new(Home::new(dir.path()));
+        let record = Session::create(
+            &hub.home,
+            NewSession {
+                cwd: Some(dir.path().into()),
+                tools: vec![],
+            },
+        )
+        .unwrap();
+        let id = record.id().to_owned();
+        drop(record);
+        hub.host(&id).unwrap();
+        // Synthetic exited terminal: no login shell or real process group.
+        lock(&hub.terminals.all).insert(
+            1,
+            Arc::new(Terminal {
+                id: 1,
+                session: id.clone(),
+                group: i32::MAX,
+                master: File::open("/dev/null").unwrap(),
+                writer: Mutex::default(),
+                scrollback: Mutex::default(),
+                exited: Mutex::new(true),
+            }),
+        );
+        let later = Instant::now() + Duration::from_secs(600);
+        hub.reclaim_idle(later);
+        assert!(hub.loaded(&id).is_some());
+        hub.terminals.close(1);
+        hub.reclaim_idle(later);
+        assert!(hub.loaded(&id).is_none());
     }
 }

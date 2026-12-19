@@ -7,8 +7,8 @@ use std::fs;
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard};
 
 use serde::{Deserialize, Serialize};
 
@@ -32,6 +32,8 @@ enum Record {
         /// The id the history's next entry had when the change was made: a
         /// change belongs after the entry `at` if `anchor` is greater.
         anchor: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        call_id: Option<String>,
         path: PathBuf,
         /// `None` if the file did not exist.
         before: Option<Before>,
@@ -87,19 +89,12 @@ impl Journal {
         self.anchor.store(anchor, Ordering::SeqCst);
     }
 
-    fn locked(&self) -> MutexGuard<'_, ()> {
-        self.lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
     fn log(&self) -> PathBuf {
         self.dir.join("changes.jsonl")
     }
 
     fn append(&self, record: &Record) -> std::io::Result<()> {
-        let mut line = serde_json::to_vec(record)?;
-        line.push(b'\n');
+        let line = util::json_line(record)?;
         fs::OpenOptions::new()
             .append(true)
             .create(true)
@@ -134,7 +129,16 @@ impl Journal {
 
     /// Runs `change`, which may modify `paths`, keeping what they were.
     pub fn track<T>(&self, paths: &[PathBuf], change: impl FnOnce() -> T) -> T {
-        let _held = self.locked();
+        self.track_call(paths, None, change)
+    }
+
+    pub(crate) fn track_call<T>(
+        &self,
+        paths: &[PathBuf],
+        call_id: Option<&str>,
+        change: impl FnOnce() -> T,
+    ) -> T {
+        let _held = util::lock(&self.lock);
         let anchor = self.anchor.load(Ordering::SeqCst);
         let ready = home::create_private_dir(&self.dir).is_ok();
         let before: Vec<_> = paths
@@ -163,6 +167,7 @@ impl Journal {
             }
             let record = Record::Change {
                 anchor,
+                call_id: call_id.map(String::from),
                 path,
                 before: saved,
                 after: now,
@@ -174,6 +179,51 @@ impl Journal {
         result
     }
 
+    /// The UI can reconstruct overwrites and repeated edits from existing
+    /// rewind copies. Never infer the original from the current working file.
+    pub(crate) fn originals(&self, keys: &[String]) -> BTreeMap<String, String> {
+        let mut out = BTreeMap::new();
+        let Ok(log) = fs::read_to_string(self.log()) else {
+            return out;
+        };
+        let mut through = u64::MAX;
+        let mut budget = 512 * 1024;
+        for line in log.lines().rev() {
+            match serde_json::from_str::<Record>(line) {
+                Ok(Record::Restored { after }) => through = through.min(after),
+                Ok(Record::Change {
+                    anchor,
+                    call_id: Some(id),
+                    before: Some(before),
+                    ..
+                }) if anchor <= through => {
+                    let key = format!("{anchor}:{id}");
+                    if !keys.contains(&key) || out.contains_key(&key) {
+                        continue;
+                    }
+                    let name = before.copy;
+                    if !name.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-') {
+                        continue;
+                    }
+                    let path = self.dir.join(name);
+                    if let Ok(meta) = fs::symlink_metadata(&path)
+                        && meta.is_file()
+                        && meta.len() <= budget.min(128 * 1024)
+                        && let Ok(text) = fs::read_to_string(path)
+                    {
+                        budget = budget.saturating_sub(text.len() as u64);
+                        out.insert(key, text);
+                        if out.len() == keys.len() || budget == 0 {
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
     /// For each file changed after the entry `after`: what it was at that
     /// point, and what the agent last left in it.
     fn targets(&self, after: u64) -> Result<BTreeMap<PathBuf, Target>, String> {
@@ -182,32 +232,29 @@ impl Journal {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
             Err(error) => return Err(error.to_string()),
         };
-        let mut changes = Vec::new();
-        for line in text.lines() {
+        // Walking backwards, every later restore limits which anchors survive.
+        // Keep the latest result and the earliest surviving copy for each path.
+        let mut through = u64::MAX;
+        let mut targets = BTreeMap::new();
+        for line in text.lines().rev() {
             // A line cut off by a crash says nothing.
             match serde_json::from_str::<Record>(line) {
                 Ok(Record::Change {
                     anchor,
                     path,
                     before,
-                    after,
-                }) => changes.push((anchor, path, before, after)),
-                Ok(Record::Restored { after }) => changes.retain(|change| change.0 <= after),
-                Err(_) => {}
+                    after: expected,
+                    ..
+                }) if after < anchor && anchor <= through => {
+                    let target = targets.entry(path).or_insert(Target {
+                        before: None,
+                        expected,
+                    });
+                    target.before = before;
+                }
+                Ok(Record::Restored { after }) => through = through.min(after),
+                _ => {}
             }
-        }
-        let mut targets: BTreeMap<PathBuf, Target> = BTreeMap::new();
-        for (anchor, path, before, result) in changes {
-            if anchor <= after {
-                continue;
-            }
-            targets
-                .entry(path)
-                .and_modify(|target| target.expected = result)
-                .or_insert(Target {
-                    before,
-                    expected: result,
-                });
         }
         Ok(targets)
     }
@@ -234,7 +281,7 @@ impl Journal {
 
     /// What restoring to the point of the entry `after` would do.
     pub fn preview(&self, after: u64) -> Result<Vec<FileRestore>, String> {
-        let _held = self.locked();
+        let _held = util::lock(&self.lock);
         Ok(self
             .targets(after)?
             .iter()
@@ -244,7 +291,7 @@ impl Journal {
 
     /// Puts files back as they were at the point of the entry `after`.
     pub fn restore(&self, after: u64) -> Result<Vec<FileRestore>, String> {
-        let _held = self.locked();
+        let _held = util::lock(&self.lock);
         let targets = self.targets(after)?;
         let mut done = Vec::new();
         let mut failed = Vec::new();
@@ -277,5 +324,49 @@ impl Journal {
         self.append(&Record::Restored { after })
             .map_err(|error| error.to_string())?;
         Ok(done)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn review_reads_original_by_call_and_anchor_until_restored() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Journal::new(dir.path().join("changes"));
+        let path = dir.path().join("example");
+        fs::write(&path, "before").unwrap();
+        journal.set_anchor(3);
+        journal.track_call(std::slice::from_ref(&path), Some("write"), || {
+            fs::write(&path, "after").unwrap()
+        });
+        fs::write(&path, "later").unwrap();
+        let keys = ["3:write".into(), "4:write".into()];
+        assert_eq!(
+            journal.originals(&keys),
+            BTreeMap::from([("3:write".into(), "before".into())])
+        );
+        journal.restore(2).unwrap();
+        assert!(journal.originals(&keys).is_empty());
+    }
+
+    #[test]
+    fn restores_only_discard_changes_that_precede_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Journal::new(dir.path().into());
+        fs::write(journal.log(), r#"{"type":"change","anchor":2,"path":"a","before":{"copy":"first","mode":384},"after":1}
+{"type":"change","anchor":3,"path":"b","before":null,"after":2}
+{"type":"restored","after":2}
+{"type":"change","anchor":4,"path":"a","before":null,"after":3}
+{"type":"change","anchor":5,"path":"a","before":null,"after":4}
+{"type":"restored","after":4}
+{"type":"change","anchor":"#).unwrap();
+        let targets = journal.targets(1).unwrap();
+        assert_eq!(targets.len(), 1);
+        let target = &targets[Path::new("a")];
+        assert_eq!(target.before.as_ref().unwrap().copy, "first");
+        assert_eq!(target.expected, Some(3));
+        assert!(journal.targets(4).unwrap().is_empty());
     }
 }

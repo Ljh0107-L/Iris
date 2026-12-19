@@ -15,10 +15,6 @@ pub fn request(
     key: Option<&str>,
     context: &RequestContext<'_>,
 ) -> HttpRequest {
-    let mut headers = Vec::new();
-    if let Some(key) = key {
-        headers.push(("authorization".to_string(), format!("Bearer {key}")));
-    }
     let tools: Vec<Value> = context
         .tools
         .iter()
@@ -49,13 +45,16 @@ pub fn request(
     }
     HttpRequest {
         url: url_of(provider, "chat/completions"),
-        headers,
+        headers: bearer(key),
         body,
     }
 }
 
+fn image_part(image: &Image) -> Value {
+    json!({"type": "image_url", "image_url": {"url": data_url(image)}})
+}
+
 fn messages(provider: &Provider, context: &RequestContext<'_>) -> Vec<Value> {
-    let allow_images = provider.supports_images();
     let mut out = vec![json!({"role": "system", "content": context.system})];
     for group in groups(context.history) {
         let mut tool_images = Vec::new();
@@ -74,42 +73,30 @@ fn messages(provider: &Provider, context: &RequestContext<'_>) -> Vec<Value> {
                         "tool_call_id": portable_id(call_id),
                         "content": output,
                     }));
-                    if allow_images {
-                        for image in images {
-                            if let Some(label) = &image.label {
-                                tool_images.push(
-                                    json!({"type": "text", "text": format!("[Image from {name}: {label}]")}),
-                                );
-                            }
+                    for image in images {
+                        if let Some(label) = &image.label {
                             tool_images.push(
-                                json!({"type": "image_url", "image_url": {"url": data_url(image)}}),
+                                json!({"type": "text", "text": format!("[Image from {name}: {label}]")}),
                             );
                         }
+                        tool_images.push(image_part(image));
                     }
                 }
                 Entry::Assistant(reply) => out.extend(assistant_message(provider, reply)),
                 Entry::User { .. } => {}
             }
         }
-        let mut attached_tool_images = false;
         for entry in group {
             if let Entry::User { text, images, .. } = entry {
-                if images.is_empty() && (attached_tool_images || tool_images.is_empty()) {
+                if images.is_empty() && tool_images.is_empty() {
                     out.push(json!({"role": "user", "content": text}));
                     continue;
                 }
-                let mut content = if !attached_tool_images && !tool_images.is_empty() {
-                    attached_tool_images = true;
-                    std::mem::take(&mut tool_images)
-                } else {
-                    Vec::new()
-                };
+                let mut content = std::mem::take(&mut tool_images);
                 if !text.is_empty() {
                     content.push(json!({"type": "text", "text": text}));
                 }
-                content.extend(images.iter().map(
-                    |image| json!({"type": "image_url", "image_url": {"url": data_url(image)}}),
-                ));
+                content.extend(images.iter().map(image_part));
                 out.push(json!({"role": "user", "content": content}));
             }
         }
@@ -178,22 +165,23 @@ impl ChatParser {
         }
     }
 
-    /// A call is complete once something else starts or the reply finishes.
-    fn close_calls(&mut self, truncated: bool, out: &mut Vec<Update>) {
-        let mut open: Vec<usize> = self.calls.values().copied().collect();
-        open.sort_unstable();
-        for slot in open {
-            let slot = &mut self.slots.0[slot];
-            if slot.done {
+    /// Parallel calls can interleave. Before the final event, only release a
+    /// complete prefix in arrival order; on truncation skip unfinished calls.
+    fn close_calls(&mut self, finish: Option<&str>, out: &mut Vec<Update>) {
+        for slot in self.slots.0.iter_mut().filter(|s| !s.done) {
+            let Some(call) = slot.block.as_tool_call() else {
+                continue;
+            };
+            if matches!(finish, None | Some("length"))
+                && (call.arguments.trim().is_empty() || call.parsed().is_err())
+            {
+                if finish.is_none() {
+                    break;
+                }
                 continue;
             }
-            if let Some(call) = slot.block.as_tool_call() {
-                if truncated && (call.arguments.is_empty() || call.parsed().is_err()) {
-                    continue;
-                }
-                out.push(Update::ToolCall(call.clone()));
-                slot.done = true;
-            }
+            out.push(Update::ToolCall(call.clone()));
+            slot.done = true;
         }
     }
 
@@ -201,7 +189,9 @@ impl ChatParser {
         if more.is_empty() {
             return;
         }
-        self.close_calls(false, out);
+        if self.prose.is_none() {
+            self.close_calls(None, out);
+        }
         let same_kind = self
             .prose
             .is_some_and(|slot| self.slots.0[slot].block.is_thinking() == thinking.is_some());
@@ -233,7 +223,7 @@ impl ChatParser {
         let slot = match self.calls.get(&index) {
             Some(slot) => *slot,
             None => {
-                self.close_calls(false, out);
+                self.close_calls(None, out);
                 let id = match string(delta, "id") {
                     "" => format!("iris-call-{}", crate::util::new_id()),
                     id => id.to_string(),
@@ -254,13 +244,7 @@ impl ChatParser {
             if call.name.is_empty() {
                 call.name = name.into();
             }
-            let more = string(function, "arguments");
-            call.arguments.push_str(more);
-            out.push(Update::ToolArgs {
-                index: slot,
-                name: call.name.clone(),
-                delta: more.into(),
-            });
+            append_args(call, slot, string(function, "arguments"), out);
         }
     }
 }
@@ -279,15 +263,13 @@ impl Parser for ChatParser {
             };
             return Err(ProviderError::from_stream(code, string(error, "message")));
         }
-        if data["usage"].is_object() {
+        let usage = &data["usage"];
+        if usage.is_object() {
             self.usage = Some(Usage {
-                input: number(&data["usage"], "prompt_tokens"),
-                cached: number(&data["usage"]["prompt_tokens_details"], "cached_tokens"),
-                output: number(&data["usage"], "completion_tokens"),
-                reasoning: number(
-                    &data["usage"]["completion_tokens_details"],
-                    "reasoning_tokens",
-                ),
+                input: number(usage, "prompt_tokens"),
+                output: number(usage, "completion_tokens"),
+                reasoning: number(&usage["completion_tokens_details"], "reasoning_tokens"),
+                ..Usage::openai_cache(&data, &usage["prompt_tokens_details"])
             });
         }
         let choice = &data["choices"][0];
@@ -306,14 +288,12 @@ impl Parser for ChatParser {
             }
         }
         if let Some(reason) = choice["finish_reason"].as_str() {
-            let truncated = reason == "length";
             self.close_prose();
-            self.close_calls(truncated, out);
+            self.close_calls(Some(reason), out);
             self.stop = Some(match reason {
                 "length" => StopReason::MaxTokens,
                 "content_filter" => StopReason::Refusal,
-                _ if !self.calls.is_empty() => StopReason::ToolUse,
-                _ => StopReason::EndTurn,
+                _ => self.slots.normal_stop(),
             });
         }
         Ok(())

@@ -1,9 +1,10 @@
-//! The branch a conversation's folder is on.
+//! Read-only Git queries, including the branch a conversation's folder is on.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
-fn git(at: &Path, args: &[&str]) -> Option<String> {
+/// Keep NUL-separated paths intact and use the folder's own worktree and index.
+pub(super) fn output(at: &Path, args: &[&str]) -> Option<Vec<u8>> {
     let mut command = Command::new("git");
     command
         .arg("--no-pager")
@@ -20,14 +21,13 @@ fn git(at: &Path, args: &[&str]) -> Option<String> {
         command.env_remove(name);
     }
     let output = command.output().ok()?;
-    output
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
+    output.status.success().then_some(output.stdout)
 }
 
 pub fn branch(cwd: &Path) -> Option<String> {
-    let root = PathBuf::from(git(cwd, &["rev-parse", "--show-toplevel"])?);
-    git(&root, &["symbolic-ref", "--short", "-q", "HEAD"])
-        .or_else(|| git(&root, &["rev-parse", "--short=12", "HEAD"]))
+    // Require a worktree, but don't round-trip its path through UTF-8.
+    output(cwd, &["rev-parse", "--show-toplevel"])?;
+    let head = output(cwd, &["symbolic-ref", "--short", "-q", "HEAD"])
+        .or_else(|| output(cwd, &["rev-parse", "--short=12", "HEAD"]))?;
+    Some(String::from_utf8_lossy(&head).trim().to_string())
 }

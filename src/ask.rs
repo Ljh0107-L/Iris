@@ -1,5 +1,4 @@
-//! Questions a running turn puts to the user. Subagents share them with their
-//! parent.
+//! Questions a running turn puts to the user.
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -36,9 +35,6 @@ pub enum AskKind {
 pub struct Ask {
     pub id: String,
     pub call_id: String,
-    /// The subagent asking, if it is not the conversation's own agent.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub from: Option<String>,
     #[serde(flatten)]
     pub kind: AskKind,
 }
@@ -57,25 +53,15 @@ struct Pending {
     answer: oneshot::Sender<Reply>,
 }
 
+#[derive(Default)]
 struct Shared {
     pending: Mutex<Vec<Pending>>,
     changed: watch::Sender<u64>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Gate {
     shared: Arc<Shared>,
-}
-
-impl Default for Gate {
-    fn default() -> Self {
-        Gate {
-            shared: Arc::new(Shared {
-                pending: Mutex::new(Vec::new()),
-                changed: watch::Sender::new(0),
-            }),
-        }
-    }
 }
 
 /// Withdraws a question nobody is waiting on any more.
@@ -87,10 +73,7 @@ pub struct Waiting {
 
 impl Drop for Waiting {
     fn drop(&mut self) {
-        let mut waiting = self.gate.waiting();
-        let before = waiting.len();
-        waiting.retain(|pending| pending.ask.id != self.id);
-        if waiting.len() != before {
+        if self.gate.take(&self.id).is_some() {
             self.gate.publish();
         }
     }
@@ -108,6 +91,12 @@ impl Gate {
         self.shared.changed.send_modify(|version| *version += 1);
     }
 
+    fn take(&self, id: &str) -> Option<Pending> {
+        let mut waiting = self.waiting();
+        let index = waiting.iter().position(|pending| pending.ask.id == id)?;
+        Some(waiting.remove(index))
+    }
+
     pub fn watch(&self) -> watch::Receiver<u64> {
         self.shared.changed.subscribe()
     }
@@ -119,12 +108,11 @@ impl Gate {
             .collect()
     }
 
-    pub fn ask(&self, call_id: &str, from: Option<String>, kind: AskKind) -> Waiting {
+    pub fn ask(&self, call_id: &str, kind: AskKind) -> Waiting {
         let (sender, receiver) = oneshot::channel();
         let ask = Ask {
             id: util::new_id(),
             call_id: call_id.to_string(),
-            from,
             kind,
         };
         let id = ask.id.clone();
@@ -142,12 +130,8 @@ impl Gate {
 
     /// The user's answer. False if the question is no longer waiting.
     pub fn reply(&self, id: &str, reply: Reply) -> bool {
-        let pending = {
-            let mut waiting = self.waiting();
-            let Some(index) = waiting.iter().position(|pending| pending.ask.id == id) else {
-                return false;
-            };
-            waiting.remove(index)
+        let Some(pending) = self.take(id) else {
+            return false;
         };
         let _ = pending.answer.send(reply);
         self.publish();

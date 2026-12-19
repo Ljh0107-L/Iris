@@ -9,6 +9,10 @@ use std::time::Duration;
 /// Maximum search horizon (roughly 5 years, covering leap years cleanly).
 const MAX_SEARCH_SECS: i64 = 5 * 366 * 86_400;
 const MAX_ITERATIONS: usize = 20_000;
+const MONTHS: &[&str] = &[
+    "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC",
+];
+const WEEKDAYS: &[&str] = &["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CronExpr {
@@ -38,20 +42,14 @@ impl CronExpr {
             ));
         }
 
-        let (minutes, _) = parse_field(parts[0], 0, 59, false, parse_num)?;
-        let (hours, _) = parse_field(parts[1], 0, 23, false, parse_num)?;
-        let (dom, dom_any) = parse_field(parts[2], 1, 31, false, parse_num)?;
-        let (months, _) = parse_field(parts[3], 1, 12, false, parse_month)?;
-        let (dow, dow_any) = parse_field(parts[4], 0, 7, true, parse_dow)?;
-
         let expr = CronExpr {
-            minutes,
-            hours: hours as u32,
-            dom: dom as u32,
-            months: months as u16,
-            dow: dow as u8,
-            dom_any,
-            dow_any,
+            minutes: parse_field(parts[0], 0, 59, &[], false)?,
+            hours: parse_field(parts[1], 0, 23, &[], false)? as u32,
+            dom: parse_field(parts[2], 1, 31, &[], false)? as u32,
+            months: parse_field(parts[3], 1, 12, MONTHS, false)? as u16,
+            dow: parse_field(parts[4], 0, 7, WEEKDAYS, true)? as u8,
+            dom_any: parts[2] == "*",
+            dow_any: parts[4] == "*",
         };
 
         // Reject impossible month/day combinations like Feb 31 when day-of-week is wildcard.
@@ -84,57 +82,27 @@ impl CronExpr {
             let hour = tm.tm_hour as u32; // 0..=23
             let minute = tm.tm_min as u32; // 0..=59
 
+            let mut next = tm;
+            next.tm_min = 0;
             if (self.months & (1 << month)) == 0 {
-                let mut next = tm;
                 next.tm_mon += 1;
                 next.tm_mday = 1;
                 next.tm_hour = 0;
-                next.tm_min = 0;
-                next.tm_sec = 0;
-                next.tm_isdst = -1;
-                t = advance_to(t, next);
-                continue;
-            }
-
-            if !self.day_matches(day, dow) {
-                let mut next = tm;
+            } else if !self.day_matches(day, dow) {
                 next.tm_mday += 1;
                 next.tm_hour = 0;
-                next.tm_min = 0;
-                next.tm_sec = 0;
-                next.tm_isdst = -1;
-                t = advance_to(t, next);
-                continue;
-            }
-
-            if (self.hours & (1 << hour)) == 0 {
-                let mut next = tm;
+            } else if (self.hours & (1 << hour)) == 0 {
                 next.tm_hour += 1;
-                next.tm_min = 0;
-                next.tm_sec = 0;
-                next.tm_isdst = -1;
-                t = advance_to(t, next);
-                continue;
-            }
-
-            if (self.minutes & (1u64 << minute)) == 0 {
+            } else if (self.minutes & (1u64 << minute)) == 0 {
                 // Jump straight to the next matching minute in this hour if one exists.
-                let next_min = ((minute + 1)..60).find(|m| (self.minutes & (1u64 << m)) != 0);
-                let mut next = tm;
-                match next_min {
+                match ((minute + 1)..60).find(|m| (self.minutes & (1u64 << m)) != 0) {
                     Some(m) => next.tm_min = m as libc::c_int,
-                    None => {
-                        next.tm_hour += 1;
-                        next.tm_min = 0;
-                    }
+                    None => next.tm_hour += 1,
                 }
-                next.tm_sec = 0;
-                next.tm_isdst = -1;
-                t = advance_to(t, next);
-                continue;
+            } else {
+                return Some(t);
             }
-
-            return Some(t);
+            t = advance_to(t, next);
         }
         None
     }
@@ -187,7 +155,7 @@ impl Schedule {
     pub fn next_after(&self, now: i64) -> Option<i64> {
         match self {
             Schedule::Cron(expr) => expr.next_after(now),
-            Schedule::Interval(duration) => Some(now + duration.as_secs() as i64),
+            Schedule::Interval(duration) => now.checked_add_unsigned(duration.as_secs()),
         }
     }
 
@@ -203,68 +171,50 @@ impl Schedule {
 impl CronExpr {
     fn human(&self) -> String {
         // Common readable forms; the raw expression is shown alongside in the UI.
-        let minute = mask_single(self.minutes);
-        let hour = mask_single(self.hours as u64);
-        let all_hours = (1u32 << 24) - 1;
-        if self.minutes == (1u64 << 0) && self.hours == all_hours {
+        if self.minutes == 1 && self.hours == (1 << 24) - 1 {
             return "every hour".into();
         }
-        if self.minutes == (1u64 << 0) && self.hours == (1u32 << 0) && self.dom_any && self.dow_any
-        {
+        if self.minutes == 1 && self.hours == 1 && self.dom_any && self.dow_any {
             return "daily at 00:00".into();
         }
-        if let (Some(m), Some(h)) = (minute, hour) {
-            return format!("cron at {:02}:{:02}", h, m);
+        if self.minutes.is_power_of_two() && self.hours.is_power_of_two() {
+            return format!(
+                "cron at {:02}:{:02}",
+                self.hours.trailing_zeros(),
+                self.minutes.trailing_zeros()
+            );
         }
         "custom cron".into()
-    }
-}
-
-fn mask_single(mask: u64) -> Option<u32> {
-    if mask.count_ones() == 1 {
-        Some(mask.trailing_zeros())
-    } else {
-        None
     }
 }
 
 /// Parses `90s`, `30m`, `4h`, `1d` (and plain seconds as a bare integer).
 pub fn parse_interval(text: &str) -> Option<Duration> {
     let text = text.trim();
-    if let Ok(secs) = text.parse::<u64>() {
-        return (secs > 0).then_some(Duration::from_secs(secs));
-    }
-    let (last_idx, _) = text.char_indices().next_back()?;
-    let (number, unit) = text.split_at(last_idx);
-    let value: u64 = number.parse().ok()?;
-    if value == 0 {
-        return None;
-    }
-    let secs = match unit {
-        "s" => value,
-        "m" => value * 60,
-        "h" => value * 3600,
-        "d" => value * 86_400,
-        _ => return None,
+    let mut chars = text.chars();
+    let (number, scale) = match chars.next_back()? {
+        's' => (chars.as_str(), 1),
+        'm' => (chars.as_str(), 60),
+        'h' => (chars.as_str(), 3600),
+        'd' => (chars.as_str(), 86_400),
+        _ => (text, 1),
     };
-    Some(Duration::from_secs(secs))
+    let secs = number.parse::<u64>().ok()?.checked_mul(scale)?;
+    (secs > 0).then_some(Duration::from_secs(secs))
 }
 
 fn human_duration(duration: Duration) -> String {
     let secs = duration.as_secs();
-    if secs.is_multiple_of(86_400) {
-        let d = secs / 86_400;
-        return format!("{d} day{}", if d == 1 { "" } else { "s" });
-    }
-    if secs.is_multiple_of(3600) {
-        let h = secs / 3600;
-        return format!("{h} hour{}", if h == 1 { "" } else { "s" });
-    }
-    if secs.is_multiple_of(60) {
-        let m = secs / 60;
-        return format!("{m} minute{}", if m == 1 { "" } else { "s" });
-    }
-    format!("{secs} second{}", if secs == 1 { "" } else { "s" })
+    let (n, unit) = if secs.is_multiple_of(86_400) {
+        (secs / 86_400, "day")
+    } else if secs.is_multiple_of(3600) {
+        (secs / 3600, "hour")
+    } else if secs.is_multiple_of(60) {
+        (secs / 60, "minute")
+    } else {
+        (secs, "second")
+    };
+    format!("{n} {unit}{}", if n == 1 { "" } else { "s" })
 }
 
 /// Formats a unix timestamp (seconds) in the machine's local timezone as `YYYY-MM-DD HH:MM`.
@@ -316,6 +266,8 @@ fn local_tm(unix_secs: i64) -> Option<libc::tm> {
 /// Converts `next` via `mktime`, guaranteeing strict forward progress even
 /// across DST fallback transitions.
 fn advance_to(current: i64, mut next: libc::tm) -> i64 {
+    next.tm_sec = 0;
+    next.tm_isdst = -1;
     let candidate = unsafe { libc::mktime(&mut next) } as i64;
     if candidate > current {
         candidate
@@ -326,30 +278,31 @@ fn advance_to(current: i64, mut next: libc::tm) -> i64 {
 
 fn has_possible_calendar_day(months: u16, dom: u32) -> bool {
     const MAX_DAYS: [u32; 13] = [0, 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-    for m in 1..=12u32 {
-        if (months & (1 << m)) == 0 {
-            continue;
-        }
-        for d in 1..=MAX_DAYS[m as usize] {
-            if (dom & (1 << d)) != 0 {
-                return true;
-            }
-        }
-    }
-    false
+    let first_day = dom.trailing_zeros();
+    (1..=12).any(|m| months & (1 << m) != 0 && first_day <= MAX_DAYS[m])
 }
 
 fn parse_field(
     field: &str,
     min: u32,
     max: u32,
+    names: &[&str],
     wrap_seven: bool,
-    parse_atom: fn(&str) -> Option<u32>,
-) -> Result<(u64, bool), String> {
+) -> Result<u64, String> {
     if field.is_empty() {
         return Err("empty cron field".into());
     }
-    let any = field == "*";
+    let atom = |s: &str| {
+        s.parse::<u32>()
+            .ok()
+            .or_else(|| {
+                names
+                    .iter()
+                    .position(|name| name.eq_ignore_ascii_case(s))
+                    .map(|i| min + i as u32)
+            })
+            .ok_or_else(|| format!("invalid value `{s}` in `{field}`"))
+    };
     let mut mask = 0u64;
     for part in field.split(',') {
         if part.is_empty() {
@@ -369,69 +322,27 @@ fn parse_field(
         let (start, end) = if range_str == "*" {
             (min, max)
         } else if let Some((a, b)) = range_str.split_once('-') {
-            let a = parse_atom(a).ok_or_else(|| format!("invalid value `{a}` in `{field}`"))?;
-            let b = parse_atom(b).ok_or_else(|| format!("invalid value `{b}` in `{field}`"))?;
-            if a < min || a > max || b < min || b > max || a > b {
+            let (a, b) = (atom(a)?, atom(b)?);
+            if a < min || b > max || a > b {
                 return Err(format!("range `{range_str}` out of bounds ({min}-{max})"));
             }
             (a, b)
         } else {
-            let v = parse_atom(range_str)
-                .ok_or_else(|| format!("invalid value `{range_str}` in `{field}`"))?;
+            let v = atom(range_str)?;
             if v < min || v > max {
                 return Err(format!("value `{v}` out of bounds ({min}-{max})"));
             }
             if part.contains('/') { (v, max) } else { (v, v) }
         };
-        let mut v = start;
-        while v <= end {
+        for v in (start..=end).step_by(step as usize) {
             let bit = if wrap_seven && v == 7 { 0 } else { v };
             mask |= 1u64 << bit;
-            match v.checked_add(step) {
-                Some(next) => v = next,
-                None => break,
-            }
         }
     }
     if mask == 0 {
         return Err(format!("cron field `{field}` matched no values"));
     }
-    Ok((mask, any))
-}
-
-fn parse_num(s: &str) -> Option<u32> {
-    s.parse::<u32>().ok()
-}
-
-fn parse_month(s: &str) -> Option<u32> {
-    parse_num(s).or_else(|| match s.to_ascii_uppercase().as_str() {
-        "JAN" => Some(1),
-        "FEB" => Some(2),
-        "MAR" => Some(3),
-        "APR" => Some(4),
-        "MAY" => Some(5),
-        "JUN" => Some(6),
-        "JUL" => Some(7),
-        "AUG" => Some(8),
-        "SEP" => Some(9),
-        "OCT" => Some(10),
-        "NOV" => Some(11),
-        "DEC" => Some(12),
-        _ => None,
-    })
-}
-
-fn parse_dow(s: &str) -> Option<u32> {
-    parse_num(s).or_else(|| match s.to_ascii_uppercase().as_str() {
-        "SUN" => Some(0),
-        "MON" => Some(1),
-        "TUE" => Some(2),
-        "WED" => Some(3),
-        "THU" => Some(4),
-        "FRI" => Some(5),
-        "SAT" => Some(6),
-        _ => None,
-    })
+    Ok(mask)
 }
 
 #[cfg(test)]
@@ -461,6 +372,11 @@ mod tests {
         assert!(CronExpr::parse("* * *").is_err());
         assert!(CronExpr::parse("60 * * * *").is_err());
         assert!(CronExpr::parse("*/0 * * * *").is_err());
+        assert_eq!(
+            CronExpr::parse("0/15 9 29,31 fEb,apR sUn-tUE,7").unwrap(),
+            CronExpr::parse("0,15,30,45 9 29,31 2,4 0-2").unwrap()
+        );
+        assert!(CronExpr::parse("1/4294967295 9 29,31 FEB *").is_ok());
     }
 
     #[test]
@@ -471,6 +387,19 @@ mod tests {
         assert_eq!(format_local(next), "2026-06-15 12:00");
         let after = expr.next_after(next).unwrap();
         assert_eq!(format_local(after), "2026-06-15 16:00");
+    }
+
+    #[test]
+    fn daily_schedule_keeps_wall_time_across_dst_changes() {
+        let expr = CronExpr::parse("30 9 * * *").unwrap();
+        // US and European transition weekends; also valid in fixed-offset zones.
+        for (month, day) in [(3, 8), (3, 29), (10, 25), (11, 1)] {
+            let start = mk_local(2026, month, day - 1, 9, 30, 0);
+            assert_eq!(
+                expr.next_after(start),
+                Some(mk_local(2026, month, day, 9, 30, 0))
+            );
+        }
     }
 
     #[test]
@@ -507,6 +436,9 @@ mod tests {
             Schedule::Interval(Duration::from_secs(86_400))
         );
         assert!(Schedule::parse("bogus").is_err());
+        assert_eq!(parse_interval("90"), parse_interval("90s"));
+        assert!(parse_interval("18446744073709551615d").is_none());
+        assert_eq!(Schedule::parse("2s").unwrap().next_after(i64::MAX), None);
         let s = Schedule::parse("2s").unwrap();
         let now = mk_local(2026, 6, 15, 10, 0, 0);
         assert_eq!(s.next_after(now), Some(now + 2));

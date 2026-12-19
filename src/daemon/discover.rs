@@ -7,7 +7,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use crate::message::Protocol;
-use crate::provider::endpoint;
+use crate::provider::{endpoint, without_version};
 
 const TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_PAGES: usize = 20;
@@ -17,16 +17,6 @@ pub struct Access<'a> {
     pub protocol: Protocol,
     pub key: Option<&'a str>,
     pub headers: &'a BTreeMap<String, String>,
-}
-
-fn is_version(segment: &str) -> bool {
-    segment
-        .strip_prefix('v')
-        .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
-}
-
-fn last_segment(url: &str) -> &str {
-    url.rsplit('/').next().unwrap_or_default()
 }
 
 /// The base address in what the user typed: without a pasted request's query,
@@ -55,15 +45,6 @@ pub fn base_of(protocol: Protocol, typed: &str) -> String {
     base
 }
 
-/// `url` with a trailing version segment added or taken away.
-fn other_form(url: &str, version: &str) -> String {
-    if is_version(last_segment(url)) {
-        url[..url.len() - last_segment(url).len() - 1].to_string()
-    } else {
-        format!("{url}/{version}")
-    }
-}
-
 fn request(
     access: &Access,
     method: reqwest::Method,
@@ -85,7 +66,10 @@ fn request(
         builder = builder.header("anthropic-version", "2026-10-21");
     }
     for (name, value) in access.headers {
-        builder = builder.header(name, value);
+        // Discovery isn't part of a conversation.
+        if value != crate::provider::SESSION_UUID {
+            builder = builder.header(name, value);
+        }
     }
     Ok(builder)
 }
@@ -206,18 +190,11 @@ fn list_urls(protocol: Protocol, base: &str) -> Vec<String> {
     } else {
         "v1"
     };
-    let mut urls = vec![
-        format!("{base}/models"),
-        endpoint(base, version, "models"),
-        format!("{}/models", other_form(base, version)),
-    ];
-    let mut seen = Vec::new();
-    urls.retain(|url| {
-        let new = !seen.contains(url);
-        seen.push(url.clone());
-        new
-    });
-    urls
+    let fallback = match without_version(base) {
+        Some(prefix) => format!("{prefix}/models"),
+        None => endpoint(base, version, "models"),
+    };
+    vec![format!("{base}/models"), fallback]
 }
 
 /// The models the service offers. A refused key says more than a missing
@@ -288,10 +265,13 @@ mod tests {
         for (protocol, typed, base) in cases {
             assert_eq!(base_of(protocol, typed), base, "{typed}");
         }
-        assert_eq!(other_form("https://x.test/v1", "v1"), "https://x.test");
         assert_eq!(
-            other_form("https://x.test/api", "v1"),
-            "https://x.test/api/v1"
+            list_urls(Protocol::OpenaiChat, "https://x.test/v1"),
+            ["https://x.test/v1/models", "https://x.test/models"]
+        );
+        assert_eq!(
+            list_urls(Protocol::OpenaiChat, "https://x.test/api"),
+            ["https://x.test/api/models", "https://x.test/api/v1/models"]
         );
     }
 

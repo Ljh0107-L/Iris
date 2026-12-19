@@ -3,7 +3,6 @@
 use serde::Serialize;
 
 use crate::ask::Ask;
-use crate::goal::Goal;
 use crate::message::UserKind;
 use crate::store::Stamped;
 use crate::tasks::TaskList;
@@ -94,19 +93,10 @@ pub enum Event {
     Asks {
         asks: Vec<Ask>,
     },
-    /// The goal changed. Sent by `irisd`.
-    Goal {
-        goal: Option<Goal>,
-    },
     /// What runs in the background changed.
     Tasks {
         #[serde(flatten)]
         list: TaskList,
-    },
-    /// Something happened in the conversation of a subagent.
-    Agent {
-        id: String,
-        event: Box<Event>,
     },
     /// Nothing is running and nothing is queued.
     Idle,

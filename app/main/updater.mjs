@@ -8,12 +8,12 @@ import { createHash } from 'node:crypto';
 import { accessSync, constants, existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { readdir } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 
 import { MANIFEST_URL, MAX_MANIFEST_BYTES, newer, parseManifest } from './update-manifest.mjs';
 
 const CHECK_EVERY_MS = 6 * 60 * 60 * 1000;
 const FIRST_CHECK_MS = 15000;
-const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 // Dropped connections, lookups and timeouts pass; a 4xx, a wrong size or checksum will not.
 const transient = error => error?.name === 'TimeoutError'
@@ -36,7 +36,8 @@ const SWAP = `
 export class Updater {
   /** idle | checking | current | downloading | ready | installing | error */
   status = { state: 'idle' };
-  #timer = null;
+  #first;
+  #timer;
 
   /**
    * `fetch` reads the web (Electron's net.fetch); `version` is the running app's; `bundle` the .app to
@@ -50,47 +51,50 @@ export class Updater {
 
   /** Checks a little after launch, then every six hours. */
   start() {
+    this.stop();
     // Downloads of this version or older are not needed any more.
     try { for (const v of readdirSync(this.cacheDir)) if (!newer(v, this.version)) rmSync(join(this.cacheDir, v), { recursive: true, force: true }); } catch { /* none yet */ }
     const check = () => this.check().catch(() => {});
-    const first = setTimeout(check, FIRST_CHECK_MS);
+    this.#first = setTimeout(check, FIRST_CHECK_MS);
     this.#timer = setInterval(check, CHECK_EVERY_MS);
-    first.unref?.(); this.#timer.unref?.();
+    this.#first.unref?.(); this.#timer.unref?.();
   }
 
-  stop() { clearInterval(this.#timer); }
+  stop() { clearTimeout(this.#first); clearInterval(this.#timer); }
 
   /** Looks for a newer version and downloads it. A check nobody asked for fails quietly. */
   async check({ manual = false } = {}) {
     if (['checking', 'downloading', 'ready', 'installing'].includes(this.status.state)) return this.status;
     this.#set({ state: 'checking', manual });
     try {
-      const response = await this.#fetch(this.manifestUrl, { cache: 'no-store', headers: { 'Cache-Control': 'no-cache' }, timeoutMs: 30000 });
-      if (!response.ok) throw new Error(`Could not read the update manifest (HTTP ${response.status}).`);
-      const text = Buffer.from(await this.#read(response, MAX_MANIFEST_BYTES, 'The update manifest is too large')).toString('utf8');
-      const latest = parseManifest(text, this.arch);
-      if (!newer(latest.version, this.version)) { this.#set({ state: 'current', version: this.version }); return this.status; }
-      await this.#download(latest);
+      const data = await this.#retry(async () => {
+        const response = await this.fetch(this.manifestUrl, { cache: 'no-store', headers: { 'Cache-Control': 'no-cache' }, signal: AbortSignal.timeout(30000) });
+        return this.#read(response, MAX_MANIFEST_BYTES, 'The update manifest is too large', 'Could not read the update manifest');
+      });
+      const latest = parseManifest(data.toString('utf8'), this.arch);
+      if (newer(latest.version, this.version)) await this.#retry(() => this.#download(latest), 2);
+      else this.#set({ state: 'current', version: this.version });
     } catch (error) {
       this.#set({ state: manual ? 'error' : 'idle', message: error.message });
     }
     return this.status;
   }
 
-  async #fetch(url, { timeoutMs, ...options }) {
+  async #retry(run, delay = 1) {
     for (let attempt = 1; ; attempt++) {
-      try {
-        const response = await this.fetch(url, { ...options, signal: AbortSignal.timeout(timeoutMs) });
-        if (response.status >= 500 && attempt < 3) { await response.body?.cancel?.().catch(() => {}); await sleep(this.retryMs * 2 ** (attempt - 1)); continue; }
-        return response;
-      } catch (error) {
+      try { return await run(); }
+      catch (error) {
         if (!transient(error) || attempt >= 3) throw error;
-        await sleep(this.retryMs * 2 ** (attempt - 1));
+        await sleep(this.retryMs * delay * attempt);
       }
     }
   }
 
-  async #read(response, limit, tooLarge, onChunk = () => {}) {
+  async #read(response, limit, tooLarge, failed, onChunk = () => {}) {
+    if (!response.ok) {
+      await response.body?.cancel?.().catch(() => {});
+      throw new Error(`${failed} (HTTP ${response.status})`);
+    }
     const chunks = [];
     let bytes = 0;
     for await (const chunk of response.body) {
@@ -99,28 +103,17 @@ export class Updater {
       chunks.push(chunk);
       onChunk(bytes);
     }
-    return Buffer.concat(chunks);
+    return Buffer.concat(chunks, bytes);
   }
 
-  async #download(latest) {
-    for (let attempt = 1; ; attempt++) {
-      try { return await this.#downloadOnce(latest); }
-      catch (error) {
-        if (!transient(error) || attempt >= 3) throw error;
-        await sleep(this.retryMs * 2 * attempt);
-      }
-    }
-  }
-
-  async #downloadOnce({ version, url, sha512, size }) {
+  async #download({ version, url, sha512, size }) {
     this.#set({ state: 'downloading', version, progress: 0 });
     const dir = join(this.cacheDir, version);
     rmSync(dir, { recursive: true, force: true });
     mkdirSync(dir, { recursive: true });
     const response = await this.fetch(url, { signal: AbortSignal.timeout(10 * 60 * 1000) });
-    if (!response.ok) throw new Error(`The download failed (HTTP ${response.status})`);
     let shown = 0;
-    const data = await this.#read(response, size, 'The download is larger than the release says', bytes => {
+    const data = await this.#read(response, size, 'The download is larger than the release says', 'The download failed', bytes => {
       if (bytes / size - shown > 0.01) { shown = bytes / size; this.#set({ state: 'downloading', version, progress: shown }); }
     });
     if (data.length !== size) throw new Error('The download is not the size the release says');

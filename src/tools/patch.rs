@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 
 use crate::journal::Journal;
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Default, PartialEq)]
 pub struct Chunk {
     /// Lines to find, in order, before looking for the change.
     context: Vec<String>,
@@ -99,7 +99,6 @@ pub fn parse(input: &str) -> Result<Vec<Op>, String> {
                 at += 1;
             }
             let mut chunks: Vec<Chunk> = Vec::new();
-            let mut open = false;
             while at < body.len() && !is_header(body[at]) {
                 let line = body[at];
                 at += 1;
@@ -107,22 +106,15 @@ pub fn parse(input: &str) -> Result<Vec<Op>, String> {
                     if let Some(chunk) = chunks.last_mut() {
                         chunk.at_end = true;
                     }
-                    open = false;
                     continue;
                 }
                 let marker = line.strip_prefix("@@");
                 // A chunk ends where the next `@@` follows changed lines.
-                let has_body = chunks
-                    .last()
-                    .is_some_and(|chunk| !chunk.old.is_empty() || !chunk.new.is_empty());
-                if !open || (marker.is_some() && has_body) {
-                    chunks.push(Chunk {
-                        context: Vec::new(),
-                        old: Vec::new(),
-                        new: Vec::new(),
-                        at_end: false,
-                    });
-                    open = true;
+                if chunks.last().is_none_or(|chunk| {
+                    let has_body = !chunk.old.is_empty() || !chunk.new.is_empty();
+                    chunk.at_end || (marker.is_some() && has_body)
+                }) {
+                    chunks.push(Chunk::default());
                 }
                 let Some(chunk) = chunks.last_mut() else {
                     continue;
@@ -178,34 +170,28 @@ pub fn paths(input: &str) -> Result<Vec<String>, String> {
 }
 
 /// Typographic characters a model may have written as their plain forms.
-fn plain(line: &str) -> String {
-    line.trim()
-        .chars()
-        .map(|c| match c {
-            '\u{2010}'..='\u{2015}' | '\u{2212}' => '-',
-            '\u{2018}'..='\u{201B}' => '\'',
-            '\u{201C}'..='\u{201F}' => '"',
-            '\u{00A0}' | '\u{2002}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}' => ' ',
-            other => other,
-        })
-        .collect()
+fn plain(line: &str) -> impl Iterator<Item = char> + '_ {
+    line.trim().chars().map(|c| match c {
+        '\u{2010}'..='\u{2015}' | '\u{2212}' => '-',
+        '\u{2018}'..='\u{201B}' => '\'',
+        '\u{201C}'..='\u{201F}' => '"',
+        '\u{00A0}' | '\u{2002}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}' => ' ',
+        other => other,
+    })
 }
 
 /// Where `wanted` appears in `lines` at or after `from`, allowing less and
 /// less exact matches.
-fn seek(lines: &[String], wanted: &[String], from: usize, at_end: bool) -> Option<usize> {
+fn seek(lines: &[&str], wanted: &[String], from: usize, at_end: bool) -> Option<usize> {
     let last = lines.len().checked_sub(wanted.len())?;
-    let exact: fn(&str) -> String = |line| line.to_string();
-    let ends: fn(&str) -> String = |line| line.trim_end().to_string();
-    let trimmed: fn(&str) -> String = |line| line.trim().to_string();
-    for normal in [exact, ends, trimmed, plain as fn(&str) -> String] {
-        let wanted: Vec<String> = wanted.iter().map(|line| normal(line)).collect();
-        let fits = |start: usize| {
-            wanted
-                .iter()
-                .enumerate()
-                .all(|(offset, line)| normal(&lines[start + offset]) == *line)
-        };
+    let comparisons: [fn(&str, &str) -> bool; 4] = [
+        |a, b| a == b,
+        |a, b| a.trim_end() == b.trim_end(),
+        |a, b| a.trim() == b.trim(),
+        |a, b| plain(a).eq(plain(b)),
+    ];
+    for equal in comparisons {
+        let fits = |start: usize| lines[start..].iter().zip(wanted).all(|(a, b)| equal(a, b));
         if at_end && last >= from && fits(last) {
             return Some(last);
         }
@@ -218,17 +204,13 @@ fn seek(lines: &[String], wanted: &[String], from: usize, at_end: bool) -> Optio
 
 fn update(path: &str, content: &str, chunks: &[Chunk]) -> Result<String, String> {
     let windows = content.contains("\r\n");
-    let mut lines: Vec<String> = content
-        .split('\n')
-        .map(|line| {
-            if windows {
-                line.strip_suffix('\r').unwrap_or(line).to_string()
-            } else {
-                line.to_string()
-            }
-        })
-        .collect();
-    if lines.last().is_some_and(String::is_empty) {
+    let mut lines: Vec<_> = content.split('\n').collect();
+    if windows {
+        for line in &mut lines {
+            *line = line.strip_suffix('\r').unwrap_or(line);
+        }
+    }
+    if lines.last() == Some(&"") {
         lines.pop();
     }
     // `(start, lines replaced, replacement)`, in file order.
@@ -259,7 +241,7 @@ fn update(path: &str, content: &str, chunks: &[Chunk]) -> Result<String, String>
         from = found + chunk.old.len();
     }
     for (start, count, new) in edits.into_iter().rev() {
-        lines.splice(start..start + count, new.iter().cloned());
+        lines.splice(start..start + count, new.iter().map(String::as_str));
     }
     let ending = if windows { "\r\n" } else { "\n" };
     let mut result = lines.join(ending);
@@ -275,23 +257,21 @@ fn read(path: &Path, name: &str) -> Result<String, String> {
 
 /// Applies the whole patch, or nothing if any part of it does not fit.
 pub fn apply(cwd: &Path, input: &str, journal: &Journal) -> Result<String, String> {
-    let ops = parse(input)?;
     // `(path, new content or None to remove)`, worked out before writing.
     let mut writes: Vec<(PathBuf, Option<String>)> = Vec::new();
     let mut report = Vec::new();
-    for op in &ops {
-        let resolve = |path: &str| super::resolve(cwd, path);
+    for op in parse(input)? {
         match op {
             Op::Add { path, content } => {
-                let target = resolve(path);
+                let target = cwd.join(&path);
                 if target.exists() {
                     return Err(format!("{path} already exists: use `*** Update File`"));
                 }
-                writes.push((target, Some(content.clone())));
+                writes.push((target, Some(content)));
                 report.push(format!("A {path}"));
             }
             Op::Delete { path } => {
-                let target = resolve(path);
+                let target = cwd.join(&path);
                 if !target.is_file() {
                     return Err(format!("{path} is not a file that can be deleted"));
                 }
@@ -303,11 +283,11 @@ pub fn apply(cwd: &Path, input: &str, journal: &Journal) -> Result<String, Strin
                 move_to,
                 chunks,
             } => {
-                let source = resolve(path);
-                let result = update(path, &read(&source, path)?, chunks)?;
+                let source = cwd.join(&path);
+                let result = update(&path, &read(&source, &path)?, &chunks)?;
                 match move_to {
                     Some(new_path) => {
-                        let target = resolve(new_path);
+                        let target = cwd.join(&new_path);
                         if target.exists() {
                             return Err(format!("{new_path} already exists"));
                         }
@@ -324,7 +304,7 @@ pub fn apply(cwd: &Path, input: &str, journal: &Journal) -> Result<String, Strin
         }
     }
     let mut seen = std::collections::HashSet::new();
-    if !writes.iter().all(|(path, _)| seen.insert(path.clone())) {
+    if !writes.iter().all(|(path, _)| seen.insert(path)) {
         return Err("the patch names the same file twice: put its changes together".into());
     }
     let touched: Vec<PathBuf> = writes.iter().map(|(path, _)| path.clone()).collect();

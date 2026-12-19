@@ -2,15 +2,13 @@
 //! kernel's events. A client that attaches at any moment gets this, then the
 //! events that follow it.
 
-use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use serde::Serialize;
 
 use crate::ask::Ask;
 use crate::event::Event;
-use crate::goal::Goal;
-use crate::message::{Assistant, Block, Entry, UserKind};
+use crate::message::{Entry, UserKind};
 use crate::store::{Spent, Stamped};
 use crate::tasks::TaskList;
 use crate::util;
@@ -20,87 +18,40 @@ const TOOL_OUTPUT_CHARS: usize = 20_000;
 /// Tool output kept in UI snapshots (matches the renderer's display limit).
 pub(crate) const LIVE_TOOL_OUTPUT_CHARS: usize = 8_000;
 
-fn clamp_chars(text: &str, max_chars: usize) -> String {
-    if text.len() <= max_chars {
-        return text.to_string();
-    }
-    match text.char_indices().nth(max_chars) {
-        Some((cut, _)) => {
-            let mut out = String::with_capacity(cut + 4);
-            out.push_str(&text[..cut]);
-            out.push_str("\n…");
-            out
-        }
-        None => text.to_string(),
+fn clamp_output(text: &mut String) {
+    if text.len() > LIVE_TOOL_OUTPUT_CHARS
+        && let Some((cut, _)) = text.char_indices().nth(LIVE_TOOL_OUTPUT_CHARS)
+    {
+        text.truncate(cut);
+        text.push_str("\n…");
+        // The live history may outlast the command by days.
+        text.shrink_to_fit();
     }
 }
 
 /// Strips protocol-only `raw` payloads and clamps huge tool outputs for UI/CLI snapshots.
-pub(crate) fn sanitize_entry(entry: &Entry) -> Entry {
-    match entry {
-        Entry::Assistant(reply) => Entry::Assistant(Assistant {
-            protocol: reply.protocol,
-            model: reply.model.clone(),
-            blocks: reply
-                .blocks
-                .iter()
-                .map(|block| Block {
-                    body: block.body.clone(),
-                    raw: None,
-                })
-                .collect(),
-            stop: reply.stop,
-            interrupted: reply.interrupted,
-            metrics: reply.metrics,
-        }),
-        Entry::ToolResult {
-            call_id,
-            name,
-            output,
-            is_error,
-            batch,
-            images,
-        } => Entry::ToolResult {
-            call_id: call_id.clone(),
-            name: name.clone(),
-            output: clamp_chars(output, LIVE_TOOL_OUTPUT_CHARS),
-            is_error: *is_error,
-            batch: *batch,
-            images: images.clone(),
-        },
-        Entry::User { .. } => entry.clone(),
+fn sanitize_entry(stamped: &mut Stamped) {
+    match &mut stamped.entry {
+        Entry::Assistant(reply) => {
+            for block in &mut reply.blocks {
+                block.raw = None;
+            }
+        }
+        Entry::ToolResult { output, .. } => clamp_output(output),
+        Entry::User { .. } => {}
     }
 }
 
-pub(crate) fn sanitize_stamped(stamped: &Stamped) -> Stamped {
-    Stamped {
-        id: stamped.id,
-        at: stamped.at,
-        entry: sanitize_entry(&stamped.entry),
+/// The daemon owns this event, not the agent's record. Prepare it once for
+/// both the wire and the live snapshot, even for a full history replacement.
+pub(super) fn event_for_wire(mut event: Event) -> Event {
+    match &mut event {
+        Event::Entry { entry } => sanitize_entry(entry),
+        Event::History { entries } => entries.iter_mut().for_each(sanitize_entry),
+        Event::ToolEnd { output, .. } => clamp_output(output),
+        _ => {}
     }
-}
-
-pub(crate) fn event_for_wire(event: &Event) -> Cow<'_, Event> {
-    match event {
-        Event::Entry { entry } => Cow::Owned(Event::Entry {
-            entry: Box::new(sanitize_stamped(entry)),
-        }),
-        Event::History { entries } => Cow::Owned(Event::History {
-            entries: entries.iter().map(sanitize_stamped).collect(),
-        }),
-        Event::ToolEnd {
-            id,
-            name,
-            is_error,
-            output,
-        } if output.len() > LIVE_TOOL_OUTPUT_CHARS => Cow::Owned(Event::ToolEnd {
-            id: id.clone(),
-            name: name.clone(),
-            is_error: *is_error,
-            output: clamp_chars(output, LIVE_TOOL_OUTPUT_CHARS),
-        }),
-        _ => Cow::Borrowed(event),
-    }
+    event
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -177,6 +128,8 @@ pub struct Live {
     pub running: bool,
     /// When the current turn began.
     pub turn_started_at: Option<u64>,
+    /// Request start or last nonempty model delta, including while nobody watches.
+    pub model_activity_at: Option<u64>,
     pub retry: Option<Retry>,
     pub compacting: bool,
     pub context: Option<Context>,
@@ -184,19 +137,17 @@ pub struct Live {
     pub notes: Vec<Note>,
     /// Questions waiting for the user.
     pub asks: Vec<Ask>,
-    pub goal: Option<Goal>,
-    /// Every token used, subagents included.
+    /// Every token used.
     pub spent: Spent,
     /// What runs in the background, and what recently ended.
     pub tasks: TaskList,
-    /// The conversations of the subagents listed there.
-    pub agents: BTreeMap<String, Live>,
 }
 
 impl Live {
-    pub fn new(entries: Vec<Stamped>) -> Live {
+    pub fn new(mut entries: Vec<Stamped>) -> Live {
+        entries.iter_mut().for_each(sanitize_entry);
         Live {
-            entries: entries.iter().map(sanitize_stamped).collect(),
+            entries,
             ..Live::default()
         }
     }
@@ -219,6 +170,31 @@ impl Live {
     }
 
     pub fn apply(&mut self, event: &Event) {
+        self.apply_wire(event_for_wire(event.clone()));
+    }
+
+    pub(super) fn apply_wire(&mut self, event: Event) {
+        match &event {
+            Event::Request { .. } => self.model_activity_at = Some(util::unix_millis()),
+            Event::TextDelta { text }
+            | Event::ThinkingDelta { text }
+            | Event::ToolArgsDelta { delta: text, .. }
+                if !text.is_empty() =>
+            {
+                self.model_activity_at = Some(util::unix_millis());
+            }
+            Event::Entry { entry } if matches!(entry.entry, Entry::Assistant(_)) => {
+                self.model_activity_at = None;
+            }
+            Event::TurnStart
+            | Event::TurnEnd
+            | Event::Retry { .. }
+            | Event::CompactStart
+            | Event::History { .. }
+            | Event::Interrupted
+            | Event::Error { .. } => self.model_activity_at = None,
+            _ => {}
+        }
         match event {
             Event::TurnStart => {
                 self.running = true;
@@ -236,10 +212,10 @@ impl Live {
                     } => self.tools.clear(),
                     Entry::User { .. } => {}
                 }
-                self.entries.push(sanitize_stamped(entry));
+                self.entries.push(*entry);
             }
             Event::History { entries } => {
-                self.entries = entries.iter().map(sanitize_stamped).collect();
+                self.entries = entries;
                 self.reply = None;
                 self.tools.clear();
                 self.notes.clear();
@@ -252,18 +228,12 @@ impl Live {
                 self.retry = None;
             }
             Event::TextDelta { text } => match self.reply().blocks.last_mut() {
-                Some(LiveBlock::Text { text: current }) => current.push_str(text),
-                _ => self
-                    .reply()
-                    .blocks
-                    .push(LiveBlock::Text { text: text.clone() }),
+                Some(LiveBlock::Text { text: current }) => current.push_str(&text),
+                _ => self.reply().blocks.push(LiveBlock::Text { text }),
             },
             Event::ThinkingDelta { text } => match self.reply().blocks.last_mut() {
-                Some(LiveBlock::Thinking { text: current }) => current.push_str(text),
-                _ => self
-                    .reply()
-                    .blocks
-                    .push(LiveBlock::Thinking { text: text.clone() }),
+                Some(LiveBlock::Thinking { text: current }) => current.push_str(&text),
+                _ => self.reply().blocks.push(LiveBlock::Thinking { text }),
             },
             Event::ToolArgsDelta { index, name, delta } => {
                 let blocks = &mut self.reply().blocks;
@@ -272,44 +242,44 @@ impl Live {
                         index: found,
                         name,
                         arguments,
-                    } if found == index => Some((name, arguments)),
+                    } if *found == index => Some((name, arguments)),
                     _ => None,
                 });
                 match existing {
                     Some((current_name, arguments)) => {
                         if current_name.is_empty() {
-                            current_name.clone_from(name);
+                            *current_name = name;
                         }
-                        arguments.push_str(delta);
+                        arguments.push_str(&delta);
                     }
                     None => blocks.push(LiveBlock::ToolCall {
-                        index: *index,
-                        name: name.clone(),
-                        arguments: delta.clone(),
+                        index,
+                        name,
+                        arguments: delta,
                     }),
                 }
             }
             Event::ToolStart { id, name, summary } => {
                 self.tools.insert(
-                    id.clone(),
+                    id,
                     RunningTool {
-                        name: name.clone(),
-                        summary: summary.clone(),
+                        name,
+                        summary,
                         output: String::new(),
                         started_at: util::unix_millis(),
                     },
                 );
             }
             Event::CommandOutput { id, chunk } => {
-                if let Some(tool) = self.tools.get_mut(id) {
-                    tool.output.push_str(chunk);
+                if let Some(tool) = self.tools.get_mut(&id) {
+                    tool.output.push_str(&chunk);
                     keep_tail(&mut tool.output, TOOL_OUTPUT_CHARS);
                 }
             }
             // The result entry that follows replaces the running state.
             Event::ToolEnd { id, output, .. } => {
-                if let Some(tool) = self.tools.get_mut(id) {
-                    tool.output = clamp_chars(output, LIVE_TOOL_OUTPUT_CHARS);
+                if let Some(tool) = self.tools.get_mut(&id) {
+                    tool.output = output;
                 }
             }
             Event::Usage {
@@ -318,9 +288,9 @@ impl Live {
                 context_window,
             } => {
                 self.context = Some(Context {
-                    input: *input,
-                    output: *output,
-                    window: *context_window,
+                    input,
+                    output,
+                    window: context_window,
                 });
             }
             Event::Retry {
@@ -331,10 +301,10 @@ impl Live {
             } => {
                 self.reply = None;
                 self.retry = Some(Retry {
-                    reason: reason.clone(),
-                    attempt: *attempt,
-                    max: *max,
-                    delay_ms: *delay_ms,
+                    reason,
+                    attempt,
+                    max,
+                    delay_ms,
                     at: util::unix_millis(),
                 });
             }
@@ -343,13 +313,10 @@ impl Live {
                 self.compacting = false;
                 self.retry = None;
             }
-            Event::Notice { text } => self.note("notice", text.clone()),
-            Event::Error { text } => self.note("error", text.clone()),
+            Event::Notice { text } => self.note("notice", text),
+            Event::Error { text } => self.note("error", text),
             Event::Queue { steers, followups } => {
-                self.queue = Queue {
-                    steers: steers.clone(),
-                    followups: followups.clone(),
-                };
+                self.queue = Queue { steers, followups };
             }
             Event::TurnEnd => {
                 self.running = false;
@@ -359,31 +326,13 @@ impl Live {
                 self.retry = None;
                 self.compacting = false;
             }
-            Event::Asks { asks } => self.asks.clone_from(asks),
-            Event::Goal { goal } => self.goal.clone_from(goal),
-            Event::Tasks { list } => {
-                self.tasks = list.clone();
-                // What is no longer listed is forgotten.
-                self.agents
-                    .retain(|id, _| list.tasks.iter().any(|task| task.id == *id));
-            }
+            Event::Asks { asks } => self.asks = asks,
+            Event::Tasks { list } => self.tasks = list,
             Event::Spent {
                 input,
                 cached,
                 output,
-            } => self.spent.add(*input, *cached, *output),
-            Event::Agent { id, event } => {
-                // What a subagent uses is part of what the conversation uses.
-                if let Event::Spent {
-                    input,
-                    cached,
-                    output,
-                } = **event
-                {
-                    self.spent.add(input, cached, output);
-                }
-                self.agents.entry(id.clone()).or_default().apply(event);
-            }
+            } => self.spent.add(input, cached, output),
             Event::UserDelivered { .. } | Event::Interrupted | Event::Idle => {}
         }
     }
@@ -402,14 +351,35 @@ fn keep_tail(text: &mut String, max_chars: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::message::{Protocol, StopReason};
+    use crate::message::{Assistant, Block, Protocol, StopReason};
     use serde_json::json;
+
+    #[test]
+    fn model_activity_survives_unwatched_streams_and_ignores_queue_updates() {
+        let mut live = Live::default();
+        live.apply_wire(Event::TurnStart);
+        assert_eq!(live.model_activity_at, None);
+        live.apply_wire(Event::Request { number: 1 });
+        assert!(live.model_activity_at.is_some());
+        live.model_activity_at = Some(1);
+        live.apply_wire(Event::Queue {
+            steers: vec![],
+            followups: vec!["later".into()],
+        });
+        live.apply_wire(Event::TextDelta { text: "".into() });
+        assert_eq!(live.model_activity_at, Some(1));
+        live.apply_wire(Event::ThinkingDelta { text: "hm".into() });
+        assert!(json!(live)["model_activity_at"].as_u64().unwrap() > 1);
+        live.apply_wire(Event::TurnEnd);
+        assert_eq!(live.model_activity_at, None);
+    }
 
     #[test]
     fn sanitize_strips_block_raw_and_clamps_long_tool_output() {
         let assistant = Entry::Assistant(Assistant {
             protocol: Protocol::Gemini,
             model: "gemini".into(),
+            effort: None,
             blocks: vec![
                 Block::thinking("plan", Some(json!({"thoughtSignature": "huge-blob"}))),
                 Block::text("answer", Some(json!({"raw": true}))),
@@ -418,11 +388,6 @@ mod tests {
             interrupted: false,
             metrics: None,
         });
-        let Entry::Assistant(clean) = sanitize_entry(&assistant) else {
-            panic!("expected assistant");
-        };
-        assert!(clean.blocks.iter().all(|b| b.raw.is_none()));
-
         let long_cjk = "测".repeat(LIVE_TOOL_OUTPUT_CHARS + 500);
         let tool = Entry::ToolResult {
             call_id: "c1".into(),
@@ -432,7 +397,28 @@ mod tests {
             batch: 0,
             images: Vec::new(),
         };
-        let Entry::ToolResult { output, .. } = sanitize_entry(&tool) else {
+        let entries = vec![
+            Stamped {
+                id: 1,
+                at: 0,
+                entry: assistant,
+            },
+            Stamped {
+                id: 2,
+                at: 0,
+                entry: tool,
+            },
+        ];
+        let mut live = Live::default();
+        live.apply(&Event::History {
+            entries: entries.clone(),
+        });
+        assert_eq!(live.entries, Live::new(entries).entries);
+        let Entry::Assistant(clean) = &live.entries[0].entry else {
+            panic!("expected assistant");
+        };
+        assert!(clean.blocks.iter().all(|b| b.raw.is_none()));
+        let Entry::ToolResult { output, .. } = &live.entries[1].entry else {
             panic!("expected tool result");
         };
         assert_eq!(output.chars().count(), LIVE_TOOL_OUTPUT_CHARS + 2);

@@ -1,19 +1,35 @@
-//! Small helpers that do not deserve a dependency.
+//! Shared helpers.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub fn unix_seconds() -> u64 {
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Prepare the entire record, including its terminator, for a single append.
+pub(crate) fn json_line(record: &impl serde::Serialize) -> serde_json::Result<Vec<u8>> {
+    let mut line = serde_json::to_vec(record)?;
+    line.push(b'\n');
+    Ok(line)
+}
+
+fn since_epoch() -> Duration {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+        .unwrap_or_default()
+}
+
+pub fn unix_seconds() -> u64 {
+    since_epoch().as_secs()
 }
 
 pub fn unix_millis() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+    since_epoch().as_millis() as u64
 }
 
 /// `YYYY-MM-DD` in UTC for a Unix timestamp.
@@ -57,12 +73,9 @@ pub fn describe_error(error: &reqwest::Error) -> String {
 pub fn new_id() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
+    let micros = since_epoch().as_micros();
     let count = COUNTER.fetch_add(1, Ordering::Relaxed);
-    format!("{:x}-{:x}-{:x}", nanos / 1_000, std::process::id(), count)
+    format!("{micros:x}-{:x}-{count:x}", std::process::id())
 }
 
 /// Cuts the middle out of long text, keeping the head and the tail.
@@ -83,23 +96,10 @@ pub fn truncate_middle(text: &str, max_chars: usize) -> Option<String> {
 }
 
 pub fn base64(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let mut buffer = [0u8; 3];
-        buffer[..chunk.len()].copy_from_slice(chunk);
-        let value = u32::from_be_bytes([0, buffer[0], buffer[1], buffer[2]]);
-        for i in 0..4 {
-            if i <= chunk.len() {
-                out.push(TABLE[(value >> (18 - 6 * i)) as usize & 63] as char);
-            } else {
-                out.push('=');
-            }
-        }
-    }
-    out
+    STANDARD.encode(bytes)
 }
 
+/// Workspace files historically ignore `=` anywhere and discard incomplete trailing bits.
 pub fn decode_base64(text: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(text.len() / 4 * 3);
     let (mut buffer, mut bits) = (0u32, 0);
@@ -127,49 +127,10 @@ pub fn decode_base64(text: &str) -> Option<Vec<u8>> {
 /// Strict RFC 4648 base64 decoder (ignores ASCII whitespace, rejects malformed padding/lengths).
 pub fn decode_base64_strict(text: &str) -> Option<Vec<u8>> {
     let clean: Vec<u8> = text.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    if clean.is_empty() || !clean.len().is_multiple_of(4) {
+    if clean.is_empty() {
         return None;
     }
-    let val = |b: u8| -> Option<u32> {
-        match b {
-            b'A'..=b'Z' => Some(u32::from(b - b'A')),
-            b'a'..=b'z' => Some(u32::from(b - b'a' + 26)),
-            b'0'..=b'9' => Some(u32::from(b - b'0' + 52)),
-            b'+' => Some(62),
-            b'/' => Some(63),
-            _ => None,
-        }
-    };
-    let mut out = Vec::with_capacity(clean.len() / 4 * 3);
-    let (chunks, _) = clean.as_chunks::<4>();
-    for (idx, chunk) in chunks.iter().enumerate() {
-        let last = idx + 1 == chunks.len();
-        let a = val(chunk[0])?;
-        let b = val(chunk[1])?;
-        if chunk[2] == b'=' {
-            if !last || chunk[3] != b'=' || (b & 0x0F) != 0 {
-                return None;
-            }
-            out.push(((a << 2) | (b >> 4)) as u8);
-        } else if chunk[3] == b'=' {
-            if !last {
-                return None;
-            }
-            let c = val(chunk[2])?;
-            if (c & 0x03) != 0 {
-                return None;
-            }
-            out.push(((a << 2) | (b >> 4)) as u8);
-            out.push((((b & 0x0F) << 4) | (c >> 2)) as u8);
-        } else {
-            let c = val(chunk[2])?;
-            let d = val(chunk[3])?;
-            out.push(((a << 2) | (b >> 4)) as u8);
-            out.push((((b & 0x0F) << 4) | (c >> 2)) as u8);
-            out.push((((c & 0x03) << 6) | d) as u8);
-        }
-    }
-    Some(out)
+    STANDARD.decode(clean).ok()
 }
 
 #[cfg(test)]
@@ -189,6 +150,19 @@ mod tests {
         let cut = truncate_middle(&"abcdefghij".repeat(10), 10).unwrap();
         assert!(cut.starts_with("abcde") && cut.ends_with("fghij"));
         assert!(cut.contains("90 characters omitted"));
+    }
+
+    #[test]
+    fn workspace_and_mcp_base64_have_distinct_rules() {
+        for text in ["Z=g\r\n=", "Zg", "Zh=="] {
+            assert_eq!(decode_base64(text), Some(vec![b'f']));
+            assert_eq!(decode_base64_strict(text), None);
+        }
+        assert_eq!(decode_base64("Zm9vA"), Some(b"foo".to_vec()));
+        assert_eq!(decode_base64("Z g=="), None);
+        assert_eq!(decode_base64_strict("Z g\t==\n"), Some(vec![b'f']));
+        assert_eq!(decode_base64_strict("Zm9="), None);
+        assert_eq!(decode_base64_strict(" \n"), None);
     }
 
     #[test]

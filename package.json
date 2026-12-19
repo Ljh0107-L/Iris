@@ -1,7 +1,7 @@
 {
   "name": "iris",
-  "version": "1.5.6",
-  "description": "A coding agent for this Mac and your SSH hosts",
+  "version": "2.0.0",
+  "description": "A coding agent for this Mac",
   "private": true,
   "type": "module",
   "license": "MIT",
@@ -9,15 +9,16 @@
   "main": "app/main/main.mjs",
   "scripts": {
     "build": "vite build",
-    "build:daemon": "cargo build --release --bin irisd",
-    "build:linux": "node build/linux.mjs",
+    "build:daemon": "cargo build --locked --release --bin irisd",
     "start": "vite build && cargo build --bin irisd && electron .",
-    "pack": "vite build && cargo build --release --bin irisd && node build/linux.mjs && electron-builder --mac --arm64 --dir --publish never",
-    "dist": "vite build && cargo build --release --bin irisd && node build/linux.mjs && electron-builder --mac --arm64 --publish never",
-    "test": "node --test \"test/*.test.mjs\"",
-    "test:ui": "npm run pack:test && node --test --test-concurrency=1 \"test/ui/*.ui.mjs\"",
-    "test:dmg": "npm run dist && node --test test/dmg.check.mjs",
-    "pack:test": "vite build && cargo build --release --bin irisd && node build/linux.mjs && electron-builder --mac --arm64 --dir --publish never -c.directories.output=target/ui-app"
+    "pack": "npm run dist -- --dir",
+    "dist": "npm run build:daemon && npm run bundle --",
+    "bundle": "vite build && ELECTRON_BUILDER_COMPRESSION_LEVEL=1 electron-builder --mac --arm64 --publish never",
+    "test": "node --test \"tests/unit/*.test.mjs\"",
+    "test:perf": "node tests/perf/many-sessions.mjs",
+    "test:ui": "npm run pack:test && node --test --test-concurrency=${IRIS_UI_JOBS:-3} \"tests/ui/*.ui.mjs\"",
+    "test:dmg": "npm run dist -- -c.directories.output=target/dmg-test -c.mac.target=dmg && node --test tests/pack/dmg.check.mjs",
+    "pack:test": "npm run pack -- -c.directories.output=target/ui-app"
   },
   "devDependencies": {
     "@vitejs/plugin-react": "^6.3.0",
@@ -56,10 +57,6 @@
       {
         "from": "target/release/irisd",
         "to": "irisd"
-      },
-      {
-        "from": "target/remote",
-        "to": "remote"
       }
     ],
     "asar": false,
@@ -71,20 +68,7 @@
       "identity": null,
       "hardenedRuntime": false,
       "gatekeeperAssess": false,
-      "target": [
-        {
-          "target": "dmg",
-          "arch": [
-            "arm64"
-          ]
-        },
-        {
-          "target": "zip",
-          "arch": [
-            "arm64"
-          ]
-        }
-      ],
+      "target": ["dmg", "zip"],
       "extendInfo": {
         "NSDesktopFolderUsageDescription": "Iris works in the folders you choose.",
         "NSDocumentsFolderUsageDescription": "Iris works in the folders you choose.",
@@ -92,7 +76,9 @@
       }
     },
     "dmg": {
-      "title": "Iris ${version}"
+      "title": "Iris ${version}",
+      "format": "ULFO",
+      "writeUpdateInfo": false
     },
     "artifactName": "Iris-${version}-${arch}-mac.${ext}"
   }

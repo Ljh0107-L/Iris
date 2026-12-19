@@ -1,17 +1,17 @@
 //! The tools the model can call.
 
+mod arguments;
 pub mod cron;
 mod dialog;
 pub mod files;
 pub mod patch;
 pub mod process;
 mod search;
-pub mod share;
+pub mod sessions;
 mod specs;
-pub mod subagent;
 mod web;
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -25,22 +25,22 @@ use crate::control::Control;
 use crate::event::Event;
 use crate::journal::Journal;
 use crate::mcp;
-use crate::message::{Entry, Image, Protocol, ToolCall};
+use crate::message::{Image, Protocol, ToolCall};
 use crate::provider::Usage;
 use crate::skills::Skill;
 use crate::tasks::{Tasks, Watch};
-use crate::util;
+use crate::util::{self, lock};
 use process::{Process, Processes, WaitEnd};
 
 /// How long a command may hold the turn before it moves to the background.
 const DEFAULT_COMMAND_WAIT_MS: u64 = 30_000;
 const MAX_COMMAND_WAIT_MS: u64 = 120_000;
 const DEFAULT_POLL_WAIT_MS: u64 = 5_000;
-const BACKGROUND_START: Duration = Duration::from_millis(500);
 /// A command the user typed is theirs to wait for.
 const USER_COMMAND_WAIT: Duration = Duration::from_secs(600);
 
-pub use specs::{NOT_FOR_SUBAGENTS, Toolset, specs, specs_for};
+pub use specs::{NEED_THE_APP, NOT_FOR_CHILDREN, REMOVED, Toolset, specs, specs_for};
+pub(crate) use specs::{Role, available};
 
 const DEFAULT_YIELD_MS: u64 = 10_000;
 pub const NOT_RUN: &str = "Not run: the user stopped the turn before this call started.";
@@ -54,11 +54,7 @@ pub struct ToolOutput {
 
 impl ToolOutput {
     pub fn ok(output: impl Into<String>) -> Self {
-        ToolOutput {
-            output: output.into(),
-            is_error: false,
-            images: Vec::new(),
-        }
+        Self::with_images(output, Vec::new())
     }
 
     pub fn with_images(output: impl Into<String>, images: Vec<Image>) -> Self {
@@ -100,19 +96,19 @@ pub struct Toolbox {
     pub codex: bool,
     pub skills: Vec<Skill>,
     pub mcp: Arc<mcp::Servers>,
-    /// What a child session starts from. `None` where there can be none.
-    pub parent: Option<subagent::Parent>,
+    /// The conversation these tools belong to.
+    pub session_id: String,
+    /// Effective local permissions, even when a wire prefix retains extra declarations.
+    pub(crate) offered: Mutex<Option<Vec<String>>>,
     /// Daemon-backed session tree operations (first-class persistent sessions).
-    sessions: Mutex<Option<Arc<dyn subagent::SessionTree>>>,
+    sessions: Mutex<Option<Arc<dyn sessions::SessionTree>>>,
     /// Daemon-backed cron schedule operations (Agent self-wake-ups).
     crons: Mutex<Option<Arc<dyn cron::CronService>>>,
-    /// Daemon-backed whole-host Web Share controls (owner turns only).
-    share: Mutex<Option<Arc<dyn share::ShareService>>>,
     /// What runs in the background.
     pub tasks: Arc<Tasks>,
-    /// The history and instructions of the request under way, which a fork
-    /// starts from.
-    sent: Mutex<(Vec<Entry>, String)>,
+    /// The entry the reply to the request under way is kept as: a fork ends
+    /// before it.
+    request_entry: std::sync::atomic::AtomicU64,
     /// The model in use, for requests tools make themselves.
     pub model: Mutex<(Provider, Option<String>)>,
     /// Token use of those requests, not yet recorded.
@@ -122,7 +118,7 @@ pub struct Toolbox {
 }
 
 impl Toolbox {
-    /// Files and commands only: no skills, servers or subagents.
+    /// Files and commands only: no skills or servers.
     pub fn new(
         cwd: PathBuf,
         outputs: PathBuf,
@@ -144,65 +140,36 @@ impl Toolbox {
             seen: files::Seen::default(),
             codex: false,
             skills: Vec::new(),
-            parent: None,
+            session_id: String::new(),
+            offered: Mutex::default(),
             sessions: Mutex::default(),
             crons: Mutex::default(),
-            share: Mutex::default(),
             tasks: Arc::default(),
-            sent: Mutex::default(),
+            request_entry: Default::default(),
             model: Mutex::new((provider, None)),
             spending: Mutex::default(),
             search_failures: Default::default(),
         }
     }
 
-    pub fn set_session_tree(&self, tree: Arc<dyn subagent::SessionTree>) {
-        *self
-            .sessions
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(tree);
+    pub fn set_session_tree(&self, tree: Arc<dyn sessions::SessionTree>) {
+        *lock(&self.sessions) = Some(tree);
     }
 
-    pub fn session_tree(&self) -> Option<Arc<dyn subagent::SessionTree>> {
-        self.sessions
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+    pub fn session_tree(&self) -> Option<Arc<dyn sessions::SessionTree>> {
+        lock(&self.sessions).clone()
     }
 
     pub fn set_cron_service(&self, service: Arc<dyn cron::CronService>) {
-        *self
-            .crons
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(service);
+        *lock(&self.crons) = Some(service);
     }
 
     pub fn cron_service(&self) -> Option<Arc<dyn cron::CronService>> {
-        self.crons
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
-    }
-
-    pub fn set_share_service(&self, service: Arc<dyn share::ShareService>) {
-        *self
-            .share
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(service);
-    }
-
-    pub fn share_service(&self) -> Option<Arc<dyn share::ShareService>> {
-        self.share
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+        lock(&self.crons).clone()
     }
 
     pub fn model(&self) -> (Provider, Option<String>) {
-        self.model
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+        lock(&self.model).clone()
     }
 
     pub(crate) fn reset_search_failures(&self) {
@@ -211,43 +178,28 @@ impl Toolbox {
     }
 
     pub fn set_model(&self, provider: Provider, api_key: Option<String>) {
-        *self
-            .model
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = (provider, api_key);
+        *lock(&self.model) = (provider, api_key);
     }
 
-    pub(crate) fn sent(&self) -> (Vec<Entry>, String) {
-        self.sent
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+    pub(crate) fn request_entry(&self) -> u64 {
+        self.request_entry
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    pub(crate) fn set_sent(&self, history: Vec<Entry>, instructions: String) {
-        *self
-            .sent
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = (history, instructions);
+    pub(crate) fn set_request_entry(&self, entry: u64) {
+        self.request_entry
+            .store(entry, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn spent(&self, protocol: Protocol, model: &str, usage: Usage) {
-        self.spending
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push((protocol, model.to_string(), usage));
+        lock(&self.spending).push((protocol, model.to_string(), usage));
     }
 
     pub fn take_spending(&self) -> Vec<(Protocol, String, Usage)> {
-        std::mem::take(
-            &mut *self
-                .spending
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()),
-        )
+        std::mem::take(&mut *lock(&self.spending))
     }
 
-    /// Ends every command, subagent and server this conversation started.
+    /// Ends every command and server this conversation started.
     pub fn shut_down(&self) {
         self.tasks.shut_down();
         self.processes.kill_all();
@@ -257,7 +209,7 @@ impl Toolbox {
     /// Update restart: keeps detachable non-interactive background commands alive
     /// so the replacement `irisd` binary can re-adopt them.
     pub fn shut_down_preserving_tasks(&self) {
-        self.tasks.shut_down_preserving_commands();
+        self.tasks.shut_down();
         self.processes.preserve_detachable();
         self.mcp.close();
     }
@@ -270,10 +222,6 @@ pub struct CallContext {
     pub control: Control,
     pub stop: CancellationToken,
     pub events: UnboundedSender<Event>,
-    /// The subagent making the call, if it is not the conversation's agent.
-    pub from: Option<String>,
-    /// True when the active turn was initiated or steered by a shared web visitor.
-    pub from_web: bool,
 }
 
 /// Whether a call may run alongside others like it.
@@ -345,22 +293,53 @@ pub fn summary(call: &ToolCall) -> String {
 static IMAGE_WORKERS: Semaphore = Semaphore::const_new(4);
 
 fn image_paths(arguments: &Value) -> Vec<String> {
-    let mut out = Vec::new();
-    if let Some(single) = arguments["path"].as_str()
-        && !single.trim().is_empty()
-    {
-        out.push(single.to_string());
-    }
-    if let Some(list) = arguments["paths"].as_array() {
-        for item in list {
-            if let Some(path) = item.as_str()
-                && !path.trim().is_empty()
-            {
-                out.push(path.to_string());
-            }
+    std::iter::once(&arguments["path"])
+        .chain(arguments["paths"].as_array().into_iter().flatten())
+        .filter_map(Value::as_str)
+        .filter(|path| !path.trim().is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+async fn read_file_or_images(
+    name: &str,
+    arguments: Value,
+    context: &CallContext,
+) -> Result<ToolOutput, ToolOutput> {
+    let path = match name {
+        "read_file" => Some(required(&arguments, "path")?.to_owned()),
+        _ => None,
+    };
+    let permit = tokio::select! {
+        _ = context.stop.cancelled() => return Err(ToolOutput::error(NOT_RUN)),
+        permit = IMAGE_WORKERS.acquire() => permit.ok(),
+    };
+    let toolbox = context.toolbox.clone();
+    let stop = context.stop.clone();
+    let allow_images = lock(&toolbox.model).0.supports_images();
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let number = |key: &str| arguments[key].as_u64().map(|value| value as usize);
+        match path {
+            Some(path) => files::read_or_image(
+                &toolbox.seen,
+                &toolbox.cwd.join(&path),
+                &path,
+                number("offset"),
+                number("limit"),
+                toolbox.max_output_chars,
+                allow_images,
+            ),
+            None => files::view_images(
+                &toolbox.cwd,
+                &image_paths(&arguments),
+                allow_images,
+                Some(&stop),
+            ),
         }
-    }
-    out
+    })
+    .await
+    .map_err(|e| ToolOutput::error(format!("{name} failed: {e}")))
 }
 
 fn required<'a>(arguments: &'a Value, key: &str) -> Result<&'a str, ToolOutput> {
@@ -369,87 +348,50 @@ fn required<'a>(arguments: &'a Value, key: &str) -> Result<&'a str, ToolOutput> 
         .ok_or_else(|| ToolOutput::error(format!("missing required string argument `{key}`")))
 }
 
-fn resolve(cwd: &Path, path: &str) -> PathBuf {
-    let path = Path::new(path);
-    if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        cwd.join(path)
-    }
+pub(crate) fn checked_arguments(call: &ToolCall) -> Result<Value, String> {
+    let mut args = call.parsed()?;
+    arguments::check(&call.name, &mut args)?;
+    Ok(args)
 }
 
 pub async fn run(call: &ToolCall, context: &CallContext) -> ToolOutput {
-    let arguments = match call.parsed() {
+    if lock(&context.toolbox.offered)
+        .as_ref()
+        .is_some_and(|names| !names.contains(&call.name))
+    {
+        if call.name == "reparent_session" {
+            return ToolOutput::error("only the root session may call reparent_session");
+        }
+        return ToolOutput::error(format!(
+            "there is no tool named `{}` in this session",
+            call.name
+        ));
+    }
+    let arguments = match checked_arguments(call) {
         Ok(arguments) => arguments,
         Err(error) => return ToolOutput::error(error),
     };
-    match dispatch(call, &arguments, context).await {
+    match dispatch(call, arguments, context).await {
         Ok(output) | Err(output) => output,
     }
 }
 
 async fn dispatch(
     call: &ToolCall,
-    arguments: &Value,
+    args: Value,
     context: &CallContext,
 ) -> Result<ToolOutput, ToolOutput> {
+    let arguments = &args;
     let toolbox = &context.toolbox;
-    // A fork has the same tool list as the original, to share its cache.
-    if context.from.is_some() && NOT_FOR_SUBAGENTS.contains(&call.name.as_str()) {
-        return Err(ToolOutput::error(format!(
-            "a subagent cannot use {}",
-            call.name
-        )));
-    }
-    let path = || required(arguments, "path").map(|path| resolve(&toolbox.cwd, path));
-    let number = |key: &str| arguments[key].as_u64().map(|value| value as usize);
-    let allow_images = toolbox.model().0.supports_images();
+    let path = || required(arguments, "path").map(|path| toolbox.cwd.join(path));
     Ok(match call.name.as_str() {
-        "read_file" => {
-            let raw_path = required(arguments, "path")?.to_string();
-            let resolved = resolve(&toolbox.cwd, &raw_path);
-            let offset = number("offset");
-            let limit = number("limit");
-            let max_chars = toolbox.max_output_chars;
-            let toolbox_clone = toolbox.clone();
-            let _permit = tokio::select! {
-                _ = context.stop.cancelled() => return Ok(ToolOutput::error(NOT_RUN)),
-                permit = IMAGE_WORKERS.acquire() => permit.ok(),
-            };
-            tokio::task::spawn_blocking(move || {
-                files::read_or_image(
-                    &toolbox_clone.seen,
-                    &resolved,
-                    &raw_path,
-                    offset,
-                    limit,
-                    max_chars,
-                    allow_images,
-                )
-            })
-            .await
-            .unwrap_or_else(|e| ToolOutput::error(format!("read_file failed: {e}")))
-        }
-        "view_image" => {
-            let paths = image_paths(arguments);
-            let cwd = toolbox.cwd.clone();
-            let stop = context.stop.clone();
-            let _permit = tokio::select! {
-                _ = context.stop.cancelled() => return Ok(ToolOutput::error(NOT_RUN)),
-                permit = IMAGE_WORKERS.acquire() => permit.ok(),
-            };
-            tokio::task::spawn_blocking(move || {
-                files::view_images(&cwd, &paths, allow_images, Some(&stop))
-            })
-            .await
-            .unwrap_or_else(|e| ToolOutput::error(format!("view_image failed: {e}")))
-        }
+        name @ ("read_file" | "view_image") => read_file_or_images(name, args, context).await?,
         "write_file" => {
             let (path, content) = (path()?, required(arguments, "content")?);
             toolbox
                 .journal
-                .track(std::slice::from_ref(&path), || {
-                    files::write(&toolbox.seen, &path, content)
+                .track_call(std::slice::from_ref(&path), Some(&call.id), || {
+                    files::write(&toolbox.seen, &path, content, arguments["mode"].as_str())
                 })
                 .into()
         }
@@ -460,8 +402,15 @@ async fn dispatch(
             let all = arguments["replace_all"].as_bool().unwrap_or(false);
             toolbox
                 .journal
-                .track(std::slice::from_ref(&path), || {
-                    files::edit(&toolbox.seen, &path, old, new, all)
+                .track_call(std::slice::from_ref(&path), Some(&call.id), || {
+                    files::edit(
+                        &toolbox.seen,
+                        &path,
+                        old,
+                        new,
+                        all,
+                        arguments["expected_matches"].as_u64(),
+                    )
                 })
                 .into()
         }
@@ -474,36 +423,32 @@ async fn dispatch(
         "grep_files" => search::grep_files(arguments, &toolbox.cwd, toolbox.max_output_chars),
         "glob_files" => search::glob_files(arguments, &toolbox.cwd, toolbox.max_output_chars),
         "exec_command" => exec_command(call, arguments, context).await?,
-        "write_command" => write_command(call, arguments, context).await?,
-        "write_stdin" => write_stdin(call, arguments, context).await?,
-        "list_tasks" => ToolOutput::ok(toolbox.tasks.describe()),
+        "write_command" | "write_stdin" => write_command(call, arguments, context).await?,
+        "list_tasks" => ToolOutput::ok(
+            toolbox
+                .tasks
+                .describe(arguments["id"].as_u64(), arguments["state"].as_str()),
+        ),
         "update_plan" => dialog::update_plan(arguments),
         "ask_user" => dialog::ask_user(call, arguments, context).await,
-        "update_goal" => {
-            let status = required(arguments, "status")?;
-            let summary = arguments["summary"].as_str().unwrap_or_default();
-            context.control.report_goal(status, summary).into()
-        }
         "web_fetch" => web::fetch(arguments, context).await,
         "web_search" => web::search(arguments, context).await,
-        "spawn_session" => subagent::spawn(arguments, context).await.into(),
-        "send_session" => subagent::send(arguments, context).await.into(),
-        "stop_session" => subagent::stop(arguments, context).await.into(),
-        "list_sessions" => ToolOutput::ok(subagent::list(context)),
-        "update_session_meta" => subagent::update_meta(arguments, context).await.into(),
-        "delete_session" => subagent::delete(arguments, context).await.into(),
-        "reparent_session" => subagent::reparent(arguments, context).await.into(),
+        "spawn_session" => sessions::spawn(arguments, context).await.into(),
+        "send_message" => sessions::send_message(arguments, context).await.into(),
+        "view_chat" => sessions::view(arguments, context).await.into(),
+        "stop_session" => sessions::stop(arguments, context).await.into(),
+        "list_sessions" => sessions::list(arguments, context).into(),
+        "update_session_meta" => sessions::update_meta(arguments, context).await.into(),
+        "delete_session" => sessions::delete(arguments, context).await.into(),
+        "reparent_session" => sessions::reparent(arguments, context).await.into(),
         "cron_create" => cron::create(arguments, context).await.into(),
-        "cron_list" => ToolOutput::ok(cron::list(context)),
+        "cron_list" => cron::list(arguments, context).into(),
         "cron_delete" => cron::delete(arguments, context).await.into(),
-        "share_status" => share::status(context).into(),
-        "share_start" => share::start(arguments, context).await.into(),
-        "share_manage" => share::manage(arguments, context).await.into(),
         "skill" => crate::skills::load(&toolbox.skills, required(arguments, "name")?).into(),
         name if name.starts_with("mcp__") => {
             tokio::select! {
                 _ = context.stop.cancelled() => ToolOutput::error(NOT_RUN),
-                result = toolbox.mcp.call(name, arguments.clone()) => match result {
+                result = toolbox.mcp.call(name, args) => match result {
                     Ok((text, images, is_error)) => {
                         let text = util::truncate_middle(&text, toolbox.max_output_chars)
                             .unwrap_or(text);
@@ -519,6 +464,11 @@ async fn dispatch(
             let process = find(arguments, context)?;
             toolbox.tasks.stopping_by_model(&process.id.to_string());
             process.kill().await;
+            if process.exit().is_none() {
+                return Err(ToolOutput::error(
+                    "Termination requested; process exit not confirmed.",
+                ));
+            }
             process.claim_exit();
             let output = finish(&process, "Stopped.", toolbox.max_output_chars);
             ToolOutput::ok(output)
@@ -546,8 +496,7 @@ fn wait_limit(arguments: &Value, default: u64) -> Duration {
         arguments["wait_ms"]
             .as_u64()
             .or_else(|| arguments["yield_time_ms"].as_u64())
-            .unwrap_or(default)
-            .clamp(process::MIN_WAIT.as_millis() as u64, MAX_COMMAND_WAIT_MS),
+            .unwrap_or(default),
     )
 }
 
@@ -555,7 +504,10 @@ fn wait_limit(arguments: &Value, default: u64) -> Duration {
 fn finish(process: &Process, status: &str, max_chars: usize) -> String {
     let output = process.take_unread();
     let body = match util::truncate_middle(&output, max_chars) {
-        Some(cut) => format!("{cut}\n\n[full output: {}]", process.log.display()),
+        Some(cut) => format!(
+            "{cut}\n\n[shown: {max_chars} characters] [full output: {}]",
+            process.log.display()
+        ),
         None if output.is_empty() => "(no new output)".to_string(),
         None => output,
     };
@@ -595,43 +547,66 @@ fn exit_output(process: &Process, code: Option<i32>, max_chars: usize) -> ToolOu
 
 async fn wait_and_report(
     call: &ToolCall,
-    process: &Process,
+    process: &Arc<Process>,
     limit: Duration,
-    max_chars: usize,
+    arguments: &Value,
     context: &CallContext,
-) -> (WaitEnd, ToolOutput) {
-    let end = process
-        .wait(limit, &context.stop, &context.control, |chunk| {
-            let _ = context.events.send(Event::CommandOutput {
-                id: call.id.clone(),
-                chunk,
-            });
-        })
-        .await;
+    watch: Option<Watch>,
+) -> ToolOutput {
+    let max_chars = output_limit(arguments, context);
+    let end = if limit.is_zero() {
+        WaitEnd::TimedOut
+    } else {
+        process
+            .wait(limit, &context.stop, &context.control, |chunk| {
+                let _ = context.events.send(Event::CommandOutput {
+                    id: call.id.clone(),
+                    chunk,
+                });
+            })
+            .await
+    };
     let id = process.id;
     let log = process.log.display();
     // The user reads the result of their own command, so it speaks to them
     // as well as to the model.
     let users = call.name == "shell";
     let still_running = |why: &str| {
-        if users {
-            let status =
-                format!("Still running in the background as command {id}. Full output: {log}");
-            return ToolOutput::ok(finish(process, &status, max_chars));
-        }
-        let how = if context.toolbox.codex {
-            format!(
-                "It runs in the background with session ID {id}. You will be told when it ends, so do not poll or sleep for it. write_stdin reads more; send \\u0003 to interrupt it."
-            )
+        let label = if context.toolbox.codex {
+            "session ID"
         } else {
-            format!(
-                "It runs in the background with id {id}. You will be told when it ends, so do not poll or sleep for it. write_command reads more; stop_command ends it."
-            )
+            "id"
         };
-        let status = format!("{why} {how} Full output: {log}");
-        ToolOutput::ok(finish(process, &status, max_chars))
+        let mut status = if users {
+            format!("Still running in the background as command {id}.")
+        } else {
+            format!("{why} It runs in the background with {label} {id}.")
+        };
+        if let Some(policy) = &watch
+            && !users
+        {
+            let kind = if policy.keeps_running {
+                "service"
+            } else {
+                "job"
+            };
+            let wait = if context.toolbox.codex {
+                "yield_time_ms"
+            } else {
+                "wait_ms"
+            };
+            status.push_str(&format!(" {kind}; {wait}={}; interactive={}; check_in_ms={}; wake_on={:?}. Exit will be reported.",
+                limit.as_millis(), arguments["interactive"] == true, policy.check_in_ms.unwrap_or_default(), policy.wake_on));
+        }
+        let output = finish(process, &format!("{status} Full output: {log}"), max_chars);
+        // A process may exit between taking its output and registering the
+        // watcher. Once we return a running ID its exit must still be delivered.
+        if let Some(watch) = watch {
+            context.toolbox.tasks.add_command(process.clone(), watch);
+        }
+        ToolOutput::ok(output)
     };
-    let output = match (end, process.exit()) {
+    match (end, process.exit()) {
         (_, Some(code)) => {
             // This result is how the model learns of the end.
             process.claim_exit();
@@ -641,14 +616,16 @@ async fn wait_and_report(
         (WaitEnd::Steered, None) => {
             still_running("Returned early because the user sent a message.")
         }
-        (WaitEnd::Stopped, None) => still_running(
-            "The user interrupted the turn while you were waiting. The command was NOT stopped.",
-        ),
-        (WaitEnd::TimedOut | WaitEnd::Exited, None) => {
-            still_running(&format!("Not finished after {} ms.", limit.as_millis()))
+        (WaitEnd::Stopped, None) => {
+            still_running("The user interrupted the turn while you were waiting.")
         }
-    };
-    (end, output)
+        (WaitEnd::TimedOut, None) if call.name == "exec_command" => {
+            still_running("Started as a background task.")
+        }
+        (WaitEnd::TimedOut | WaitEnd::Exited, None) => {
+            still_running(&format!("Waited {} ms.", limit.as_millis()))
+        }
+    }
 }
 
 async fn exec_command(
@@ -660,7 +637,7 @@ async fn exec_command(
         .ok_or_else(|| ToolOutput::error("missing required string argument `command`"))?;
     let toolbox = &context.toolbox;
     let cwd = match arguments["workdir"].as_str() {
-        Some(dir) => resolve(&toolbox.cwd, dir),
+        Some(dir) => toolbox.cwd.join(dir),
         None => toolbox.cwd.clone(),
     };
     if !cwd.is_dir() {
@@ -669,52 +646,43 @@ async fn exec_command(
             cwd.display()
         )));
     }
-    let flag = |key: &str| arguments[key].as_bool().unwrap_or(false);
+    let service = arguments["kind"] == "service";
+    let check = arguments["check_in_ms"].as_u64();
+    let watch = Watch {
+        title: arguments["description"].as_str().map(str::to_owned),
+        keeps_running: service,
+        check_in_ms: Some(check.unwrap_or_else(|| {
+            if service {
+                0
+            } else {
+                toolbox.tasks.check_in().as_millis() as u64
+            }
+        })),
+        wake_on: arguments["wake_on"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect(),
+        users: false,
+    };
     let process = toolbox
         .processes
-        .spawn(command, &cwd, &toolbox.outputs, flag("interactive"))
+        .spawn(
+            command,
+            &cwd,
+            &toolbox.outputs,
+            arguments["interactive"] == true,
+        )
         .map_err(|error| ToolOutput::error(format!("could not start the command: {error}")))?;
     let default = if toolbox.codex {
         DEFAULT_YIELD_MS
     } else {
         DEFAULT_COMMAND_WAIT_MS
     };
-    // One sent to the background is watched just long enough to show that
-    // it started.
-    let background = flag("background");
-    let limit = if background {
-        BACKGROUND_START
-    } else {
-        wait_limit(arguments, default)
-    };
-    let (end, mut output) = wait_and_report(
-        call,
-        &process,
-        limit,
-        output_limit(arguments, context),
-        context,
-    )
-    .await;
-    if background && end == WaitEnd::TimedOut && process.exit().is_none() {
-        let waited = format!("Not finished after {} ms.", limit.as_millis());
-        output.output = output
-            .output
-            .replacen(&waited, "Started as a background task.", 1);
-    }
-    // Whatever ended the wait, a command still running carries on.
-    if process.exit().is_none() {
-        let text = |key: &str| arguments[key].as_str().map(str::to_string);
-        toolbox.tasks.add_command(
-            process,
-            Watch {
-                title: text("description"),
-                keeps_running: flag("keeps_running"),
-                wake_on: text("wake_on"),
-                users: false,
-            },
-        );
-    }
-    Ok(output)
+    let limit = wait_limit(arguments, default);
+    Ok(wait_and_report(call, &process, limit, arguments, context, Some(watch)).await)
 }
 
 /// A command the user typed with `!`: it is waited for until they stop
@@ -733,24 +701,19 @@ pub async fn run_user_command(command: &str, id: &str, context: &CallContext) ->
         name: "shell".into(),
         arguments: String::new(),
     };
-    let (_, output) = wait_and_report(
+    let watch = Watch {
+        users: true,
+        ..Watch::default()
+    };
+    wait_and_report(
         &call,
         &process,
         USER_COMMAND_WAIT,
-        context.toolbox.max_output_chars,
+        &Value::Null,
         context,
+        Some(watch),
     )
-    .await;
-    if process.exit().is_none() {
-        toolbox.tasks.add_command(
-            process,
-            Watch {
-                users: true,
-                ..Watch::default()
-            },
-        );
-    }
-    output
+    .await
 }
 
 async fn write_command(
@@ -759,45 +722,22 @@ async fn write_command(
     context: &CallContext,
 ) -> Result<ToolOutput, ToolOutput> {
     let process = find(arguments, context)?;
-    if let Some(input) = arguments["input"].as_str()
-        && !input.is_empty()
-    {
-        process
+    // Only Codex's write_stdin interprets Ctrl-C as an interrupt.
+    let codex = call.name == "write_stdin";
+    match arguments[if codex { "chars" } else { "input" }].as_str() {
+        Some("\u{3}") if codex => process.interrupt(),
+        Some(input) if !input.is_empty() => process
             .write_input(input)
-            .await
-            .map_err(|error| ToolOutput::error(format!("could not write input: {error}")))?;
-    }
-    if arguments["close_input"].as_bool().unwrap_or(false) {
-        process.close_input().await;
-    }
-    let limit = wait_limit(arguments, DEFAULT_POLL_WAIT_MS);
-    // Stopping only ends the wait: the command is already in the background.
-    let max_chars = output_limit(arguments, context);
-    Ok(wait_and_report(call, &process, limit, max_chars, context)
-        .await
-        .1)
-}
-
-/// Codex's `write_stdin`, over the same commands.
-async fn write_stdin(
-    call: &ToolCall,
-    arguments: &Value,
-    context: &CallContext,
-) -> Result<ToolOutput, ToolOutput> {
-    let process = find(arguments, context)?;
-    match arguments["chars"].as_str() {
-        Some("\u{3}") => process.interrupt(),
-        Some(chars) if !chars.is_empty() => process
-            .write_input(chars)
             .await
             .map_err(|error| ToolOutput::error(format!("could not write input: {error}")))?,
         _ => {}
     }
+    if arguments["close_input"] == true {
+        process.close_input().await;
+    }
     let limit = wait_limit(arguments, DEFAULT_POLL_WAIT_MS);
-    let max_chars = output_limit(arguments, context);
-    Ok(wait_and_report(call, &process, limit, max_chars, context)
-        .await
-        .1)
+    // Stopping only ends the wait: the command is already in the background.
+    Ok(wait_and_report(call, &process, limit, arguments, context, None).await)
 }
 
 /// How much output the model gets: it may ask for less than the limit.
@@ -808,6 +748,6 @@ fn output_limit(arguments: &Value, context: &CallContext) -> usize {
         .map_or(limit, |tokens| {
             usize::try_from(tokens.saturating_mul(4))
                 .unwrap_or(limit)
-                .clamp(limit.min(1_000), limit)
+                .min(limit)
         })
 }

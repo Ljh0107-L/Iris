@@ -8,15 +8,17 @@
 //! continues the interrupted task. A normal Cmd+Q never writes a marker, so
 //! ordinary quits stay idle until the user sends a message.
 
+use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use tokio::time::sleep;
 
 use crate::home::Home;
 use crate::message::Outgoing;
+use crate::tasks::PreservedTask;
 use crate::util;
 
 use super::hub::Hub;
@@ -33,17 +35,13 @@ pub struct ResumeMarker {
     pub at_ms: u64,
     /// Session ids whose turns were running when the update was installed.
     pub sessions: Vec<String>,
-    /// True for SSH-host update restarts where the new daemon must wait for
-    /// `remote.configure` to push provider credentials before resuming turns.
-    #[serde(default)]
-    pub wait_for_configure: bool,
 }
 
-fn marker_path(home: &Home) -> std::path::PathBuf {
+fn marker_path(home: &Home) -> PathBuf {
     home.root().join(MARKER_FILE)
 }
 
-fn preserved_tasks_path(home: &Home) -> std::path::PathBuf {
+fn preserved_tasks_path(home: &Home) -> PathBuf {
     home.run().join(PRESERVED_TASKS_FILE)
 }
 
@@ -54,24 +52,23 @@ pub fn marker_exists(home: &Home) -> bool {
 
 /// Persists running detachable background commands atomically so the replacement
 /// `irisd` binary can re-adopt them on startup.
-pub fn write_preserved_tasks(
-    home: &Home,
-    tasks: &[crate::tasks::PreservedTask],
-) -> Result<(), String> {
+pub fn write_preserved_tasks(home: &Home, tasks: &[PreservedTask]) -> Result<(), String> {
     if tasks.is_empty() {
         return Ok(());
     }
     home.ensure().map_err(|e| e.to_string())?;
-    let bytes = serde_json::to_vec_pretty(tasks).map_err(|e| e.to_string())?;
-    let path = preserved_tasks_path(home);
+    write_json(preserved_tasks_path(home), tasks)
+}
+
+fn write_json(path: PathBuf, value: impl Serialize) -> Result<(), String> {
+    let bytes = serde_json::to_vec_pretty(&value).map_err(|e| e.to_string())?;
     let draft = path.with_extension("json.tmp");
     std::fs::write(&draft, bytes).map_err(|e| e.to_string())?;
-    std::fs::rename(&draft, &path).map_err(|e| e.to_string())?;
-    Ok(())
+    std::fs::rename(draft, path).map_err(|e| e.to_string())
 }
 
 /// Reads and removes the persisted background task list, if any.
-pub fn take_preserved_tasks(home: &Home) -> Vec<crate::tasks::PreservedTask> {
+pub fn take_preserved_tasks(home: &Home) -> Vec<PreservedTask> {
     let path = preserved_tasks_path(home);
     let Ok(bytes) = std::fs::read(&path) else {
         return Vec::new();
@@ -80,40 +77,19 @@ pub fn take_preserved_tasks(home: &Home) -> Vec<crate::tasks::PreservedTask> {
     serde_json::from_slice(&bytes).unwrap_or_default()
 }
 
-/// Builds a `ResumeMarker` payload ready to persist locally or on an SSH host.
-pub fn build_marker(
-    from_version: &str,
-    to_version: &str,
-    sessions: Vec<String>,
-    wait_for_configure: bool,
-) -> ResumeMarker {
-    ResumeMarker {
-        from_version: from_version.trim().to_string(),
-        to_version: to_version.trim().to_string(),
-        at_ms: util::unix_millis(),
-        sessions,
-        wait_for_configure,
-    }
-}
-
 /// Writes the resume marker atomically.
 pub fn write_marker(
     home: &Home,
     to_version: &str,
     sessions: Vec<String>,
-    wait_for_configure: bool,
 ) -> Result<ResumeMarker, String> {
-    let marker = build_marker(
-        crate::daemon::VERSION,
-        to_version,
+    let marker = ResumeMarker {
+        from_version: crate::daemon::VERSION.to_string(),
+        to_version: to_version.trim().to_string(),
+        at_ms: util::unix_millis(),
         sessions,
-        wait_for_configure,
-    );
-    let bytes = serde_json::to_vec_pretty(&marker).map_err(|e| e.to_string())?;
-    let path = marker_path(home);
-    let draft = path.with_extension("json.tmp");
-    std::fs::write(&draft, bytes).map_err(|e| e.to_string())?;
-    std::fs::rename(&draft, &path).map_err(|e| e.to_string())?;
+    };
+    write_json(marker_path(home), &marker)?;
     Ok(marker)
 }
 
@@ -142,57 +118,38 @@ pub fn resume_prompt(version: &str) -> String {
 pub fn spawn_resume(hub: Arc<Hub>) {
     let marker = take_marker(&hub.home);
     let preserved = take_preserved_tasks(&hub.home);
-    if marker.is_none() && preserved.is_empty() {
-        return;
-    }
-    if let Some(m) = &marker {
-        hub.set_last_resume(m.clone());
-    }
-    tokio::spawn(async move {
-        let wait_for_configure = marker.as_ref().is_some_and(|m| m.wait_for_configure)
-            || (!preserved.is_empty()
-                && hub.config().map(|c| c.providers.is_empty()).unwrap_or(true));
-        if wait_for_configure {
-            // Remote daemons may rely on in-memory credentials pushed via
-            // `remote.configure`. Wait for that push (with a fallback timeout
-            // in case the host has its own config.toml and the client drops).
-            let _ = tokio::time::timeout(Duration::from_secs(15), hub.wait_configured()).await;
-            sleep(Duration::from_millis(300)).await;
-        } else if marker.is_some() {
-            // Let the new daemon's listeners and the connecting interface settle.
-            sleep(Duration::from_millis(1200)).await;
-        } else {
-            sleep(Duration::from_millis(100)).await;
+    let delay = match &marker {
+        // Let the new daemon's listeners and the connecting interface settle.
+        Some(marker) => {
+            hub.set_last_resume(marker.clone());
+            Duration::from_millis(1200)
         }
+        None if preserved.is_empty() => return,
+        None => Duration::from_millis(100),
+    };
+    tokio::spawn(async move {
+        sleep(delay).await;
 
         // 1. Re-adopt preserved background commands first so resumed turns see them.
-        if !preserved.is_empty() {
-            let mut by_session: std::collections::BTreeMap<
-                String,
-                Vec<crate::tasks::PreservedTask>,
-            > = std::collections::BTreeMap::new();
-            for task in preserved {
-                by_session
-                    .entry(task.session_id.clone())
-                    .or_default()
-                    .push(task);
-            }
-            for (session_id, tasks) in by_session {
-                let host = match hub.loaded(&session_id) {
-                    Some(host) => host,
-                    None => match hub.host(&session_id) {
-                        Ok(host) => host,
-                        Err(error) => {
-                            eprintln!(
-                                "irisd: cannot open {session_id} to re-adopt background tasks: {error}"
-                            );
-                            continue;
-                        }
-                    },
-                };
-                if let Err(error) = host.adopt_tasks(tasks).await {
-                    eprintln!("irisd: cannot re-adopt background tasks for {session_id}: {error}");
+        let mut by_session = BTreeMap::<String, Vec<PreservedTask>>::new();
+        for task in preserved {
+            by_session
+                .entry(task.session_id.clone())
+                .or_default()
+                .push(task);
+        }
+        for (session_id, tasks) in by_session {
+            let host = match hub.host(&session_id) {
+                Ok(host) => host,
+                Err(error) => {
+                    eprintln!(
+                        "irisd: cannot open {session_id} to re-adopt background tasks: {error}"
+                    );
+                    continue;
                 }
+            };
+            if let Err(error) = host.adopt_tasks(tasks).await {
+                eprintln!("irisd: cannot re-adopt background tasks for {session_id}: {error}");
             }
         }
 
@@ -200,27 +157,20 @@ pub fn spawn_resume(hub: Arc<Hub>) {
         let Some(marker) = marker else {
             return;
         };
+        let prompt = resume_prompt(&marker.to_version);
         for session_id in &marker.sessions {
-            let host = match hub.loaded(session_id) {
-                Some(host) => host,
-                None => match hub.host(session_id) {
-                    Ok(host) => host,
-                    Err(error) => {
-                        eprintln!("irisd: update resume cannot open {session_id}: {error}");
-                        continue;
-                    }
-                },
+            let host = match hub.host(session_id) {
+                Ok(host) => host,
+                Err(error) => {
+                    eprintln!("irisd: update resume cannot open {session_id}: {error}");
+                    continue;
+                }
             };
-            let text = resume_prompt(&marker.to_version);
-            if let Err(error) = host.send_internal(Outgoing::from(text), false).await {
+            if let Err(error) = host.send(Outgoing::from(prompt.as_str()), false).await {
                 eprintln!("irisd: update resume failed for {session_id}: {error}");
             }
             sleep(Duration::from_millis(300)).await;
         }
-        hub.broadcast(&json!({
-            "event": "update-resume",
-            "data": {"version": marker.to_version, "sessions": marker.sessions},
-        }));
     });
 }
 
@@ -232,7 +182,7 @@ mod tests {
     fn marker_roundtrips_and_is_consumed_once() {
         let dir = tempfile::tempdir().unwrap();
         let home = Home::new(dir.path().to_path_buf());
-        let marker = write_marker(&home, "9.9.9", vec!["s1".into(), "s2".into()], false).unwrap();
+        let marker = write_marker(&home, "9.9.9", vec!["s1".into(), "s2".into()]).unwrap();
         assert_eq!(marker.to_version, "9.9.9");
         let taken = take_marker(&home).expect("marker present");
         assert_eq!(taken.sessions, vec!["s1", "s2"]);

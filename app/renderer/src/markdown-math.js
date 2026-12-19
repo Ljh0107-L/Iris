@@ -5,8 +5,9 @@
 // the source), so it is inserted after sanitizing: the Markdown's own HTML is sanitized as before,
 // with each formula as a placeholder, and the placeholders are then filled in.
 import katex from 'katex';
+import { escapeHtml } from './markdown-blocks.js';
 
-const cache = new Map(); // streaming re-renders the whole reply on every update
+const cache = new Map(); // streaming can render the same formula on many updates
 export function renderMath(tex, display) {
   const key = (display ? 'D' : 'I') + tex;
   let html = cache.get(key);
@@ -15,7 +16,7 @@ export function renderMath(tex, display) {
       // A formula that does not parse shows its source, marked as an error, instead of failing the reply.
       html = katex.renderToString(tex, { displayMode: display, output: 'html', throwOnError: false, strict: 'ignore', trust: false, errorColor: '#f39a8a' });
     } catch {
-      html = `<code>${tex.replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]))}</code>`;
+      html = `<code>${escapeHtml(tex)}</code>`;
     }
     if (cache.size >= 500) cache.delete(cache.keys().next().value);
     cache.set(key, html);
@@ -37,7 +38,8 @@ export function withMath(parse, sanitize) {
   slots = own;
   let html;
   try { html = parse(); } finally { slots = outer; }
-  return sanitize(html).replace(new RegExp(`<span data-math-slot="${own.nonce}-(\\d+)"></span>`, 'g'), (_, i) => own[i] ?? '');
+  const clean = sanitize(html);
+  return own.length ? clean.replace(new RegExp(`<span data-math-slot="${own.nonce}-(\\d+)"></span>`, 'g'), (_, i) => own[i] ?? '') : clean;
 }
 
 // A display formula on its own lines: $$…$$ or \[…\].
