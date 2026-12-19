@@ -420,8 +420,7 @@ async fn dispatch(
             &toolbox.journal,
         )
         .into(),
-        "grep_files" => search::grep_files(arguments, &toolbox.cwd, toolbox.max_output_chars),
-        "glob_files" => search::glob_files(arguments, &toolbox.cwd, toolbox.max_output_chars),
+        "grep_files" | "glob_files" => search::run(args, context, call.name == "grep_files").await,
         "exec_command" => exec_command(call, arguments, context).await?,
         "write_command" | "write_stdin" => write_command(call, arguments, context).await?,
         "list_tasks" => ToolOutput::ok(

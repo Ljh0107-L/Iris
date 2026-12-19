@@ -230,7 +230,7 @@ fn common() -> Vec<ToolSpec> {
         ),
         spec(
             "grep_files",
-            "Search file contents with a regular expression. Returns `path:line:line text` hits sorted by path and line. Skips hidden files and dependency/build directories (.git, node_modules, target and the like). Prefer this over shell grep or rg for searching the codebase.",
+            "Search file contents with bundled ripgrep. Returns `path:line:line text` hits sorted by path and line. Respects .gitignore and .ignore; skips hidden files by default, dependencies, build directories and files over 2 MB. Prefer a narrow path and glob. The 30-second timeout applies to the whole search; max_results limits hits, not files scanned.",
             json!({
                 "pattern": {"type": "string", "description": "Regular expression to search for, e.g. `fn \\w+` or a literal like `TODO`."},
                 "path": {"type": "string", "description": "Directory to search. Default: the working directory."},
@@ -243,7 +243,7 @@ fn common() -> Vec<ToolSpec> {
         ),
         spec(
             "glob_files",
-            "Find files by glob. Hidden entries are optional; .git, node_modules, target, __pycache__, .venv and venv are always skipped during traversal.",
+            "Find files by glob within a directory. Respects .gitignore and .ignore. Hidden entries are optional; .git, node_modules, target, __pycache__, .venv and venv are skipped during traversal. Narrow path if the search times out after 30 seconds.",
             json!({
                 "pattern": {"type": "string", "description": "Glob: `*` matches within a name, `?` matches one character, `**` matches across directories."},
                 "path": {"type": "string", "description": "Directory to search in. Default: the working directory."},

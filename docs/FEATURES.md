@@ -231,8 +231,8 @@ Web Share、SSH 主机、Side Chat、模型的 *Local only* 开关和命令行�
 | Effort/Speed 选中一档后整个菜单自动关闭 | 完成 | `tests/ui/sessions.ui.mjs::model services, the Keychain, switching models, context and compaction` |
 | Ultracode 从 Effort 二级菜单移到输入框工具条，成为模型按钮旁的独立开关 | 完成 | `tests/ui/tools.ui.mjs::Esc leaves the command running, and nothing starts until you say something` `tests/ui/sessions.ui.mjs::model services, the Keychain, switching models, context and compaction` |
 | 旧目标记录可读，去除自动续跑指令和过期工具 | 完成 | `src/store.rs::old_objectives_reopen_without_loop_instructions_or_tools` |
-| 内置 `grep_files`（正则内容搜索）和 `glob_files`（glob 找文件），返回 path:line，跳过隐藏与依赖目录 | 完成 | `src/tools/search.rs::grep_finds_literal_and_regex_with_line_numbers` `src/tools/search.rs::glob_matches_recursive_and_basename_patterns` `src/tools/search.rs::grep_skips_hidden_and_dependency_dirs` |
-| 系统提示加入工作纪律（不扩大任务、如实报告、并行调用、path:line）；搜索建议按本机是否有 rg 给出 | 完成 | `src/prompt.rs::the_prompt_names_dedicated_search_tools_and_work_discipline` |
+| `grep_files` 使用随包 ripgrep，`glob_files` 使用 ignore 和 globset；遵循忽略规则，支持 Esc 和 30 秒超时 | 完成 | `src/tools/search/tests.rs::grep_finds_literal_and_regex_with_line_numbers` `src/tools/search/tests.rs::glob_matches_recursive_and_basename_patterns` `src/tools/search/tests.rs::grep_skips_hidden_and_dependency_dirs` `src/tools/search/tests.rs::timeout_or_stop_kills_the_running_search_process` |
+| 系统提示加入工作纪律（不扩大任务、如实报告、并行调用、path:line），要求优先在项目内缩小搜索范围 | 完成 | `src/prompt.rs::the_prompt_names_dedicated_search_tools_and_work_discipline` |
 | 每轮按消息相关性推送最多 3 个技能（英文词 + 中文二元组匹配） | 完成 | `src/skills.rs::english_keywords_rank_matching_skills` `src/skills.rs::cjk_bigrams_match_chinese_descriptions` |
 | 自动压缩连续失败 3 次后熔断（内核手动压缩仍可用并复位）；压缩输入里旧工具结果分层更短 | 完成 | `src/compact.rs::old_tool_results_are_cut_harder_than_recent_ones` `tests/rust/replay.rs::manual_compaction_and_its_failures` |
 

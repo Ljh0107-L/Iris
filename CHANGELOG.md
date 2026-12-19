@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.1.0
+
+- Code search now uses bundled ripgrep. No separate installation is required. Content and file-name searches respect `.gitignore` and `.ignore` and stop at the result limit.
+- Press Esc to stop a search without waiting for disk I/O. Searches time out after 30 seconds and suggest narrowing the scope. Iris cleans up its search process on cancellation or timeout.
+
 ## 2.0.3
 
 - Conversation summaries can use the model's full configured output budget instead of stopping at 4,096 tokens. Iris shortens the source transcript when needed to make room.

@@ -8,7 +8,7 @@ macOS 上的编码 agent：Rust 写的内核和后台进程 `irisd`，加一个�
 
 ## 安装
 
-需要 Apple Silicon 的 Mac。从源码打包需要 Rust 1.100、Node 24。
+需要 Apple Silicon 的 Mac。从源码打包需要 Rust 1.100、Node 24。首次打包会下载并校验官方 ripgrep 16.0.0，之后使用本地缓存。安装应用后无需另外安装 `rg`。单独跑 Rust 测试时可先运行 `node build/ripgrep.mjs`，或在 PATH 中提供 `rg`。
 
 ```bash
 npm install

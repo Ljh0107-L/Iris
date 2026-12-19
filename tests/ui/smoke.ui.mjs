@@ -42,6 +42,7 @@ test('from an empty data folder: read code, fix it, run the tests, restart and g
 
   await chooseProject(page);
 
+  provider.push([call('grep_files', { pattern: 'echo PASS', glob: '*.sh' }), call('glob_files', { pattern: '*.sh' })]);
   provider.push([thinking('Look first.'), text('Reading the code.'), call('read_file', { path: 'sum.sh' }), call('read_file', { path: 'test.sh' })]);
   provider.push([call('edit_file', { path: 'sum.sh', old_string: '$1 - $2', new_string: '$1 + $2' })]);
   provider.push([call('exec_command', { command: 'sh test.sh' })]);
@@ -49,6 +50,9 @@ test('from an empty data folder: read code, fix it, run the tests, restart and g
   await send(page, 'the test fails, fix it');
   await seen(page, 'The test passes now.');
   await settled(page);
+  const search = provider.requests[1].body.messages.at(-1).content;
+  assert.match(JSON.stringify(search[0]), /test\.sh:1:.*echo PASS/);
+  assert.match(JSON.stringify(search[1]), /sum\.sh\\ntest\.sh/);
   assert.match(readFileSync(join(w.project, 'sum.sh'), 'utf8'), /\$1 \+ \$2/);
   assert.equal(execFileSync('/bin/sh', ['test.sh'], { cwd: w.project, encoding: 'utf8' }).trim(), 'PASS');
   const results = JSON.stringify(provider.requests.at(-1).body.messages.at(-1));

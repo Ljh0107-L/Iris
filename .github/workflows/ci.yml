@@ -37,6 +37,7 @@ jobs:
       - uses: ./.github/actions/rust
         id: rust
         with: { cache: test }
+      - run: node build/ripgrep.mjs
       - run: cargo test --locked
       # Keep dependencies, not the linked test executables which change on every push.
       - if: steps.rust.outputs.cache-hit != 'true'

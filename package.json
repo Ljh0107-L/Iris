@@ -1,6 +1,6 @@
 {
   "name": "iris",
-  "version": "2.0.3",
+  "version": "2.1.0",
   "description": "A coding agent for this Mac",
   "private": true,
   "type": "module",
@@ -10,10 +10,10 @@
   "scripts": {
     "build": "vite build",
     "build:daemon": "cargo build --locked --release --bin irisd",
-    "start": "vite build && cargo build --bin irisd && electron .",
+    "start": "node build/ripgrep.mjs && vite build && cargo build --bin irisd && IRIS_IRISD=\"${IRIS_IRISD:-$PWD/target/debug/irisd}\" electron .",
     "pack": "npm run dist -- --dir",
     "dist": "npm run build:daemon && npm run bundle --",
-    "bundle": "vite build && ELECTRON_BUILDER_COMPRESSION_LEVEL=1 electron-builder --mac --arm64 --publish never",
+    "bundle": "node build/ripgrep.mjs && vite build && ELECTRON_BUILDER_COMPRESSION_LEVEL=1 electron-builder --mac --arm64 --publish never",
     "test": "node --test \"tests/unit/*.test.mjs\"",
     "test:perf": "node tests/perf/many-sessions.mjs",
     "test:ui": "npm run pack:test && node --test --test-concurrency=${IRIS_UI_JOBS:-3} \"tests/ui/*.ui.mjs\"",
@@ -57,6 +57,10 @@
       {
         "from": "target/release/irisd",
         "to": "irisd"
+      },
+      {
+        "from": "target/rg-dist/bin",
+        "to": "ripgrep"
       }
     ],
     "asar": false,
