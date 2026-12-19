@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.0.2
+
+- Existing conversations use a saved provider key and settings on their next request, without interrupting a reply in progress.
+- The thinking slider stays on the selected level when you release it. The label and model button stay in place.
+
 ## 2.0.1
 
 - Removed the floating **Latest** button. Scroll to the bottom or send a message to follow new output again.

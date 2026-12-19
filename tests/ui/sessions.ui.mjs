@@ -352,17 +352,39 @@ test('model services, the Keychain, switching models, context and compaction', a
     }
   };
   await checkAlignment();
+  const modelX = async () => (await bar.locator('.bar-model').boundingBox()).x;
+  const beforeEffort = await modelX();
+  const heading = await page.locator('.effort-value').elementHandle();
   const bounds = await slider.boundingBox();
   const moveTo = step => page.mouse.move(bounds.x + 14 + (bounds.width - 28) * step / 3, bounds.y + bounds.height / 2);
-  await moveTo(0);
+  await moveTo(.12); // Grab off-centre: the thumb must not jump under the pointer.
   await page.mouse.down();
-  await moveTo(1.25);
+  assert.equal(Number(await slider.inputValue()), 0);
+  await moveTo(1.37);
   assert.ok(Math.abs(Number(await slider.inputValue()) - 1.25) < .03);
-  await moveTo(3);
+  await moveTo(3.12);
   assert.equal(await slider.getAttribute('aria-valuetext'), 'Max');
   assert.equal(await bar.locator('.bar-effort').innerText(), 'Medium');
+  // A single frame of the old level on release makes the thumb reverse direction.
+  await slider.evaluate(el => {
+    el.changes = [];
+    el.observer = new MutationObserver(() => el.changes.push(el.getAttribute('aria-valuetext')));
+    el.observer.observe(el, { attributes: true, attributeFilter: ['aria-valuetext'] });
+  });
   await page.mouse.up();
   await bar.getByText('Max', { exact: true }).waitFor();
+  assert.deepEqual(await slider.evaluate(el => {
+    el.observer.disconnect();
+    return el.changes.filter(value => value !== 'Max');
+  }), []);
+  assert.equal(await heading.evaluate(el => el.isConnected && el.textContent), 'Max');
+  assert.ok(Math.abs(await modelX() - beforeEffort) < 1);
+  await moveTo(1.35);
+  await page.mouse.down();
+  assert.equal(Number(await slider.inputValue()), 1);
+  assert.equal(await bar.locator('.bar-effort').innerText(), 'Max');
+  await page.mouse.up();
+  await bar.getByText('High', { exact: true }).waitFor();
   assert.equal(await page.getByRole('button', { name: 'Reset effort and speed' }).count(), 0);
   await slider.press('Home');
   await bar.getByText('Medium', { exact: true }).waitFor();

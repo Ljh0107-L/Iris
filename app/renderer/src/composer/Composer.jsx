@@ -154,16 +154,36 @@ function SpeedIcon({ speed }) {
 }
 
 function ModelControls({ name, levels, thinking, speeds, speed, change, showModels }) {
-  // Track the pointer continuously but send just the nearest offered level on release.
+  const track = useRef(null);
   const [preview, setPreview] = useState(null);
-  const position = preview ?? levels.indexOf(thinking);
+  const position = preview?.position ?? levels.indexOf(thinking);
   const index = Math.round(position);
   const last = levels.length - 1;
   const label = levelName(levels[index]);
-  const commit = input => {
-    const next = levels[Math.round(input.valueAsNumber)];
+  const commit = value => {
+    const next = levels[Math.round(value)];
     setPreview(null);
     if (next && next !== thinking) change({ thinking: next });
+  };
+  const clamp = value => Math.max(0, Math.min(last, value));
+  const begin = e => {
+    if (e.button !== 0 || !e.isPrimary) return;
+    e.preventDefault();
+    e.currentTarget.focus({ preventScroll: true });
+    e.currentTarget.setPointerCapture(e.pointerId);
+    // Measure once. A press on the thumb keeps its grab offset; a track click picks a stop.
+    const { left, width } = track.current.getBoundingClientRect();
+    const step = width / last;
+    const offset = e.clientX - left - step * position;
+    const dragging = Math.abs(offset) <= (e.currentTarget.getBoundingClientRect().width - width) / 2;
+    const start = dragging ? position : Math.round(clamp((e.clientX - left) / step));
+    setPreview({ pointer: e.pointerId, x: e.clientX, step, start, position: start, dragging });
+  };
+  const move = e => {
+    if (preview?.pointer !== e.pointerId) return;
+    const dx = e.clientX - preview.x;
+    if (!preview.dragging && Math.abs(dx) < 4) return;
+    setPreview({ ...preview, dragging: true, position: clamp(preview.start + dx / preview.step) });
   };
   return <div className="model-controls" data-level={levels[index]} data-speed={speed}>
     <div className="model-controls-head">
@@ -175,27 +195,23 @@ function ModelControls({ name, levels, thinking, speeds, speed, change, showMode
         </button>)}
       </div>}
       <button type="button" className="model-choice" title={name} aria-label="Change model" onClick={showModels}>
-        {label && <span className="effort-value" key={label}>{label}</span>}
+        {label && <span className="effort-value">{label}</span>}
         <span className="model-choice-label">{name}</span>
         <Icon name="chevronDown" size={16} />
       </button>
     </div>
-    {last > 0 && <div className="effort-slider" style={{ '--progress': `${100 * position / last}%` }}>
-      <div className="effort-track" aria-hidden="true">
+    {last > 0 && <div className="effort-slider" data-dragging={preview?.dragging || undefined} style={{ '--progress': `${100 * position / last}%` }}>
+      <div ref={track} className="effort-track" aria-hidden="true">
         <span className="effort-fill" />
         {levels.map((level, i) => <i key={level} className={i <= position ? 'filled' : ''} />)}
         <span className="effort-thumb" />
       </div>
       <input type="range" min={0} max={last} step={preview === null ? 1 : .01} value={position} autoFocus
         aria-label="Thinking effort" aria-valuetext={label}
-        onPointerDown={e => {
-          if (e.button !== 0) return;
-          e.currentTarget.setPointerCapture(e.pointerId);
-          setPreview(position);
-        }}
-        onChange={e => preview === null ? commit(e.currentTarget) : setPreview(e.currentTarget.valueAsNumber)}
-        onPointerUp={e => { if (e.button === 0) commit(e.currentTarget); }}
-        onPointerCancel={() => setPreview(null)} />
+        onPointerDown={begin} onPointerMove={move}
+        onChange={e => { if (!preview) commit(e.currentTarget.valueAsNumber); }}
+        onPointerUp={e => { if (e.pointerId === preview?.pointer) commit(position); }}
+        onLostPointerCapture={() => setPreview(null)} />
     </div>}
   </div>;
 }
@@ -236,13 +252,23 @@ export const ComposerBar = memo(function ComposerBar({ session }) {
   const current = useStore(s => session ?? s.draft);
   const { service, id, model } = chosenModel(settings, current.provider, current.model);
   const levels = model?.levels ?? NONE;
-  const thinking = effectiveLevel(levels, current.thinking ?? '');
+  // The daemon batches session broadcasts. Hold the snapped position until it echoes back.
+  const [pending, setPending] = useState(null);
+  useEffect(() => {
+    if (pending && (pending.thinking === current.thinking || pending.model !== model)) setPending(null);
+  }, [pending, current.thinking, model]);
+  const thinking = effectiveLevel(levels, pending?.thinking ?? current.thinking ?? '');
   const speeds = model?.speeds ?? NONE;
   const speed = speeds.includes(current.speed) ? current.speed : 'standard';
   const name = id ? modelName(model, id) : 'Choose a model';
   const change = patch => {
     if (!session) { setDraft(patch); return; }
-    api('session.update', { id: session.id, ...patch }).catch(error => notify(error.message, 'error'));
+    const choice = patch.thinking && { thinking: patch.thinking, model };
+    if (choice) setPending(choice);
+    api('session.update', { id: session.id, ...patch }).catch(error => {
+      if (choice) setPending(latest => latest === choice ? null : latest);
+      notify(error.message, 'error');
+    });
   };
   const pick = (provider, next) => {
     change({ provider, model: next });

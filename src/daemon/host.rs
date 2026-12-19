@@ -575,16 +575,26 @@ impl Host {
         Ok(())
     }
 
-    /// Applies a changed model or thinking level from the next request on.
-    pub async fn retarget(&self) -> Result<(), String> {
-        if lock(&self.toolbox).is_none() {
+    /// Queue the saved settings at the next request boundary, never interrupt a stream.
+    pub(super) fn refresh_provider(
+        &self,
+        name: &str,
+        config: &crate::config::Config,
+    ) -> Result<(), String> {
+        let slot = lock(&self.info);
+        let info = &slot.info;
+        if info.provider != name {
             return Ok(());
         }
-        let info = self.info();
+        // Cold sessions load the latest config themselves. A first send may already
+        // be building its agent with the old config, before it publishes the toolbox.
+        if lock(&self.toolbox).is_none() && self.agent.try_lock().is_ok() {
+            return Ok(());
+        }
         let target = self
             .hub
-            .target(&info.provider, &info.model, &info.thinking, &info.speed)?
-            .scoped(&info);
+            .target_from(config, name, &info.model, &info.thinking, &info.speed)?
+            .scoped(info);
         self.control.set_target(target.provider, target.api_key);
         Ok(())
     }

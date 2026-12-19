@@ -224,7 +224,12 @@ pub fn save(hub: &Hub, params: &Value) -> Result<(), String> {
     if document.get("default").and_then(Item::as_str).is_none() {
         document["default"] = value(name);
     }
-    write(hub, &document)
+    write(hub, &document)?;
+    let config = hub.config()?;
+    for host in hub.loaded_hosts() {
+        host.refresh_provider(name, &config)?;
+    }
+    Ok(())
 }
 
 /// Takes the services Iris 1.5.2 and 1.5.3 wrote for signing in with ChatGPT

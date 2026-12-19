@@ -342,6 +342,55 @@ async fn model_protocol_routes_the_request_and_the_reply_on_a_shared_url() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn saved_keys_reach_idle_and_streaming_sessions_on_the_next_request() {
+    let world = World::new(Protocol::Anthropic).await;
+    let mut client = world.client().await;
+    let mut service = json!({
+        "name":"relay", "protocol":"openai-chat", "base_url":format!("{}/v1", world.server.url),
+        "models":[{"id":"fake-model","protocol":"anthropic","fast":true}]
+    });
+    client.call("providers.save", service.clone()).await;
+    let session = id(&client
+        .call(
+            "sessions.create",
+            json!({
+                "cwd":world.project(), "provider":"relay", "model":"fake-model",
+                "thinking":"xhigh", "speed":"fast"
+            }),
+        )
+        .await);
+    open(&mut client, &session).await;
+    world.server.push(status(401, &[], "missing key"));
+    say(&mut client, &session, "first try").await;
+    assert!(!world.server.requests()[0].headers.contains_key("x-api-key"));
+
+    service["previous_name"] = json!("relay");
+    service["api_key"] = json!("first-key");
+    client.call("providers.save", service.clone()).await;
+    world.server.push(
+        reply(vec![text("working")])
+            .paused_turn()
+            .pause_at(Point::Text),
+    );
+    world.server.push(reply(vec![text("done")]));
+    client
+        .call("session.send", json!({"id":session,"text":"try again"}))
+        .await;
+    world.server.wait_paused(1).await;
+    service["api_key"] = json!("rotated-key");
+    client.call("providers.save", service).await;
+    world.server.release();
+    client.idle().await;
+
+    let requests = world.server.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[1].headers["x-api-key"], "first-key");
+    assert_eq!(requests[2].headers["x-api-key"], "rotated-key");
+    assert_eq!(requests[2].body["output_config"]["effort"], "xhigh");
+    assert_eq!(requests[2].body["speed"], "fast");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn model_services_are_edited_and_keys_kept_in_the_keychain() {
     let world = World::new(Protocol::Anthropic).await;
     let config = world.path("data/config.toml");
