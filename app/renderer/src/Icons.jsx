@@ -1,7 +1,7 @@
 // Icons: Lucide line icons, plus custom glyphs for filled stop square and file-type badges.
 import { useEffect, useRef } from 'react';
 import {
-  Activity, Archive, ArrowDown, ArrowUp, ArrowUpRight, Braces, Check, ChevronDown, ChevronLeft, ChevronRight,
+  Activity, Archive, ArrowUp, ArrowUpRight, Braces, Check, ChevronDown, ChevronLeft, ChevronRight,
   ChevronUp, CircleEllipsis, Clock, Code, Copy, Download, Ellipsis, ExternalLink, File, FileCode, FileDiff,
   FileImage, FileText, Folder, FolderOpen, FoldVertical, GitFork, Globe, History, KeyRound, ListChecks,
   ListTree, Maximize2, Menu, MessageCircleQuestion, MessageSquare, Minimize2, Moon, PanelLeft,
@@ -15,7 +15,7 @@ const LUCIDE = {
   ArrowUpRight, panel: PanelRight, sidebar: PanelLeft, prompt: Terminal, file: StickyNote,
   x: X, alert: TriangleAlert, refresh: RefreshCw, server: Server, key: KeyRound, trash: Trash2, edit: Pencil, globe:
   Globe, more: Ellipsis, archive: Archive, back: ChevronLeft, compact: FoldVertical, copy: Copy, list: ListChecks,
-  question: MessageCircleQuestion, arrowDown: ArrowDown, fileText: FileText, fileCode: FileCode,
+  question: MessageCircleQuestion, fileText: FileText, fileCode: FileCode,
   fileImage: FileImage, listTree: ListTree, externalLink: ExternalLink, code: Code, fileAny: File, maximize:
   Maximize2, minimize: Minimize2, rewind: History, fork: GitFork, fileDiff: FileDiff, terminalPanel:
   SquareTerminal, download: Download, chat: MessageSquare, wrap: WrapText, braces: Braces, activity: Activity,

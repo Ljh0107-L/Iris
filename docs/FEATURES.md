@@ -12,7 +12,7 @@
 
 - 模型等待计时和切换会话：`tests/ui/activity.ui.mjs::model wait uses the last output, carries across Map, and clears on progress`。
 - 合并增量、检测漏包：`tests/unit/transcript.test.mjs::batching preserves interleaved calls, chunk order, duplicate guards and gap detection`。
-- 边输出边阅读和选择：`tests/ui/reading.ui.mjs::select and scroll up within a growing answer, jump back to live output and send from history`。
+- 边输出边阅读和选择，滚到底部恢复跟随：`tests/ui/reading.ui.mjs::select and scroll up within a growing answer, scroll back to live output and send from history`。
 - 流式代码高亮保留选区：`tests/ui/reading.ui.mjs::a backwards code selection survives streaming, highlighting and the final commit`。
 - 视口高亮、切换缓存、未知语言：`tests/ui/syntax.ui.mjs::large code keeps one source, visible syntax pages and a warm cache on return`。
 - 实时编辑、写入和失败清理：`tests/ui/live-changes.ui.mjs::open Changes mid-argument, follow edits and writes, and discard a failed preview`。

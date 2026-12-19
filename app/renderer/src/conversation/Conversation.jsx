@@ -962,15 +962,9 @@ export function Transcript({ session, transcript, finished, baseBlocks, readOnly
   const stick = useRef(true);
   const previousTop = useRef(0);
   const anchor = useRef(null);
-  const [following, setFollowing] = useState(true);
   const [expanded, setExpanded] = useState({});
   const keyOf = useReadingKeys(transcript);
   const [fileMenu, setFileMenu] = useState(null);
-  // "Latest" appears only when there is unseen content below — not merely because you opened a step.
-  const updateLatest = useCallback(() => {
-    const el = scroller.current;
-    if (el) setFollowing(stick.current || el.scrollHeight - el.scrollTop - el.clientHeight <= 1);
-  }, []);
   const setScrollTop = useCallback(top => {
     const el = scroller.current;
     if (!el) return;
@@ -981,19 +975,16 @@ export function Transcript({ session, transcript, finished, baseBlocks, readOnly
   const pauseFollowing = useCallback(() => {
     if (stick.current && scroller.current) anchor.current = readingAnchor(scroller.current);
     stick.current = false;
-    updateLatest();
-  }, [updateLatest]);
+  }, []);
   const holdInPlace = e => {
     const el = scroller.current;
     if (!el?.contains(e.target) || !e.target.closest('.history-virtual-row')) return;
     stick.current = false;
     anchor.current = readingAnchor(el, e.target);
-    updateLatest();
   };
   const followLatest = useCallback(() => {
     anchor.current = null;
     stick.current = true;
-    setFollowing(true);
     const el = scroller.current;
     if (el) setScrollTop(el.scrollHeight);
   }, [setScrollTop]);
@@ -1027,7 +1018,7 @@ export function Transcript({ session, transcript, finished, baseBlocks, readOnly
     return keys;
   }, [blocks, transcript.tools]);
   // Virtual rows can briefly shrink and clamp scrollTop during a commit, before Markdown
-  // finishes mounting. Don't interpret that intermediate position as a scroll away from Latest.
+  // finishes mounting. Don't interpret that intermediate position as scrolling up.
   const retainPosition = useCallback((scrolled = false) => {
     const el = scroller.current;
     if (!el || !el.clientHeight) return;
@@ -1051,8 +1042,7 @@ export function Transcript({ session, transcript, finished, baseBlocks, readOnly
         if (Math.abs(el.scrollTop - top - delta) > 1) anchor.current = readingAnchor(el);
       }
     }
-    updateLatest();
-  }, [setScrollTop, updateLatest]);
+  }, [setScrollTop]);
   useEffect(() => {
     const el = scroller.current;
     if (!el) return;
@@ -1132,7 +1122,6 @@ export function Transcript({ session, transcript, finished, baseBlocks, readOnly
         <div className="transcript-end" />
       </div>
     </div>
-    {!following && <button className="transcript-follow" aria-label="Jump to latest" onClick={followLatest}><Icon name="arrowDown" size={15} /> Latest</button>}
     {loading && <div className="transcript-loading" role="status" aria-label="Loading conversation"><Spinner size={26} /></div>}
     </div>
     <FileContextMenu menu={fileMenu} sessionId={readOnly ? null : session?.id} onOpen={onOpenFile} onClose={() => setFileMenu(null)} />

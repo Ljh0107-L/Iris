@@ -33,7 +33,7 @@ test('opening a group keeps its line where it is', async t => {
   assert.ok(seen.every(y => Math.abs(y - before) <= 1), `the line moved: ${before} to ${Math.min(...seen)}–${Math.max(...seen)}`);
   // A row opens the same way, to the whole command and what it printed.
   const row = transcript(page).locator('.tool-call-head', { hasText: 'Print step 3' });
-  // In the middle of the view, clear of what floats over its foot.
+  // Keep the row in the middle of the view.
   await row.evaluate(el => el.scrollIntoView({ block: 'center' }));
   await page.waitForTimeout(500);
   const rowBefore = (await row.boundingBox()).y;
@@ -41,10 +41,8 @@ test('opening a group keeps its line where it is', async t => {
   await transcript(page).locator('.tool-console', { hasText: 'echo step-3' }).waitFor();
   await page.waitForTimeout(500);
   assert.ok(Math.abs((await row.boundingBox()).y - rowBefore) <= 1);
-  // Rows below the view are reached again with one press, and following goes on.
-  await page.getByRole('button', { name: 'Jump to latest' }).click();
-  await page.waitForFunction(() => !document.querySelector('.transcript-follow'));
-  await page.waitForTimeout(300);
+  assert.equal(await page.locator('.transcript-follow').count(), 0);
+  await page.locator('.transcript').evaluate(el => el.scrollTo(0, el.scrollHeight));
   assert.ok(await atEnd());
   await shots(page, 'tools-open');
   w.check();

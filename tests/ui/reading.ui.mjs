@@ -6,11 +6,15 @@ import { call, text, thinking } from './fake-provider.mjs';
 import { seen, send, settled, transcript, world } from './harness.mjs';
 
 const paragraphs = (n, label) => Array.from({ length: n }, (_, i) => `${label} ${i}: details worth reading.`).join('\n\n');
-const latest = page => page.getByRole('button', { name: 'Jump to latest' });
 const atEnd = page => page.waitForFunction(() => {
   const el = document.querySelector('.transcript');
-  return el && el.scrollHeight - el.scrollTop - el.clientHeight <= 1 && !document.querySelector('.transcript-follow');
+  return el && el.scrollHeight - el.scrollTop - el.clientHeight <= 1;
 });
+async function scrollToEnd(page) {
+  assert.equal(await page.getByRole('button', { name: 'Jump to latest' }).count(), 0);
+  await page.locator('.transcript').evaluate(el => el.scrollTo(0, el.scrollHeight));
+  await atEnd(page);
+}
 const top = locator => locator.evaluate(el => el.getBoundingClientRect().top);
 async function stillAt(locator, before) {
   const after = await top(locator);
@@ -53,12 +57,11 @@ test('inspecting a live step survives its commit and the next reply, even when e
   await page.mouse.wheel(0, 120);
   await page.waitForFunction(() => document.querySelector('.tool-output').scrollTop > 0);
   await stillAt(step, before);
-  await latest(page).click();
-  await atEnd(page);
+  await scrollToEnd(page);
   w.check();
 });
 
-test('select and scroll up within a growing answer, jump back to live output and send from history', async t => {
+test('select and scroll up within a growing answer, scroll back to live output and send from history', async t => {
   const w = await world();
   t.after(() => w.close());
   const page = await w.launch();
@@ -80,13 +83,15 @@ test('select and scroll up within a growing answer, jump back to live output and
   await seen(page, 'Paragraph 47:');
   await stillAt(line, y);
   assert.match(await selected(), /aragraph/);
-  await latest(page).click();
-  await atEnd(page);
+  await scrollToEnd(page);
   await seen(page, 'Paragraph 55:');
   await atEnd(page);
   await page.mouse.move(x + 50, y);
   await page.mouse.wheel(0, -240);
-  await latest(page).waitFor();
+  await page.waitForFunction(() => {
+    const el = document.querySelector('.transcript');
+    return el.scrollHeight - el.scrollTop - el.clientHeight > 100;
+  });
   const scrollTop = () => page.locator('.transcript').evaluate(el => el.scrollTop);
   const scrolled = await scrollTop();
   await seen(page, 'Paragraph 79:');
@@ -157,8 +162,7 @@ test('Find, expand and revisit virtual history during a turn, then switch conver
   provider.release();
   await settled(page);
   await stillAt(detail, reading);
-  await latest(page).click();
-  await atEnd(page);
+  await scrollToEnd(page);
   await detail.waitFor({ state: 'detached' });
   await find();
   await detail.waitFor();
@@ -200,7 +204,7 @@ test('deep history pages support Find, scrolling away and returning to the lates
   await input.press('Escape');
   await page.locator('.transcript').evaluate(el => { el.scrollTop = 0; });
   await seen(page, 'Message 0.');
-  await latest(page).click();
+  await scrollToEnd(page);
   await seen(page, 'Message 139.');
   await atEnd(page);
   w.check();

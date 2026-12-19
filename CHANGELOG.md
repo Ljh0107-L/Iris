@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.0.1
+
+- Removed the floating **Latest** button. Scroll to the bottom or send a message to follow new output again.
+
 ## 2.0.0
 
 Iris 2 runs on your Mac. Pin projects and conversations, follow work across sessions on the Map, and review file changes alongside the conversation. This release removes SSH hosts, Web Share and Side Chat. If you need their local settings or chat history, back them up before updating.
