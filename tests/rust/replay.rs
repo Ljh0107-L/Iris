@@ -403,7 +403,8 @@ async fn compact_bounds_prefill_and_decode_on_all_protocols() {
         assert_eq!(bodies.len(), 4);
         assert!(limit(&bodies[0]) < 98_000);
         assert!(bodies[1].to_string().contains("# The conversation"));
-        assert!(limit(&bodies[1]) <= 4096);
+        // The short transcript leaves more than half the window for the summary.
+        assert!((49_000..89_000).contains(&limit(&bodies[1])));
         assert!(limit(&bodies[2]) < limit(&bodies[1]));
         assert!(bodies[2].to_string().len() < bodies[1].to_string().len());
         assert!(bodies[2].to_string().contains("continue here"));
@@ -414,7 +415,7 @@ async fn compact_bounds_prefill_and_decode_on_all_protocols() {
 }
 
 #[tokio::test]
-async fn manual_compact_uses_a_separate_decode_limit_and_recovers_from_relay_overflow() {
+async fn manual_compact_uses_the_model_limit_and_recovers_from_relay_overflow() {
     let mut harness = Harness::with(Protocol::Anthropic, |provider, _| {
         provider.max_output_tokens = 32_768;
     })
@@ -430,9 +431,35 @@ async fn manual_compact_uses_a_separate_decode_limit_and_recovers_from_relay_ove
     harness.assert_clean();
     let bodies = harness.server.bodies();
     assert_eq!(bodies[0]["max_tokens"], 32_768);
-    assert_eq!(bodies[1]["max_tokens"], 4096);
+    assert_eq!(bodies[1]["max_tokens"], 32_768);
+    assert_eq!(bodies[2]["max_tokens"], 32_768);
     assert!(bodies[2]["tools"].as_array().is_none_or(Vec::is_empty));
     assert!(bodies[2].to_string().contains("# The conversation"));
+    assert!(has_summary(&harness));
+}
+
+#[tokio::test]
+async fn auto_compact_keeps_the_model_output_budget_near_the_context_limit() {
+    let mut harness = Harness::with(Protocol::OpenaiResponses, |provider, _| {
+        provider.context_window = 500_000;
+        provider.max_output_tokens = 32_000;
+    })
+    .await;
+    harness
+        .server
+        .push(reply(vec![text("first")]).using(469_081));
+    harness.run("start").await;
+    let summary = "交接".repeat(5_000);
+    harness.server.push(reply(vec![text(&summary)]));
+    harness.server.push(reply(vec![text("done")]));
+    harness.run("continue").await;
+    harness.assert_clean();
+
+    let bodies = harness.server.bodies();
+    assert_eq!(bodies.len(), 3);
+    assert_eq!(bodies[1]["max_output_tokens"], 32_000);
+    assert!(bodies[1].to_string().contains("# The conversation"));
+    assert!(bodies[2].to_string().contains(&summary));
     assert!(has_summary(&harness));
 }
 

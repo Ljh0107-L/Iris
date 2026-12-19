@@ -41,7 +41,6 @@ const MAX_CONSECUTIVE_COMPACT_FAILURES: u32 = 3;
 
 /// The output limit is not lowered past this to make a request fit.
 const MIN_OUTPUT_TOKENS: u64 = 1024;
-const SUMMARY_OUTPUT_TOKENS: u64 = 4096;
 /// How long a Chat Completions stream may take to send usage after finishing.
 const TRAILING_USAGE_WAIT: Duration = Duration::from_secs(5);
 
@@ -957,8 +956,7 @@ impl Agent {
         let sent = Instant::now();
         let (mut first, mut thought) = (None, false);
         let mut end = stream_reply(
-            &self.client,
-            request,
+            transport::prepare(&self.client, request, self.role == tools::Role::Child),
             timeouts,
             self.provider.protocol,
             parser.as_mut(),
@@ -1109,24 +1107,21 @@ impl Agent {
         let mut failures = 0u32;
         let capacity = self.capacity();
         let room = capacity.saturating_sub(self.prefix_tokens);
-        let mut decode = self
-            .provider
-            .max_output_tokens
-            .min(SUMMARY_OUTPUT_TOKENS)
-            .min(room / 4);
-        if decode == 0 {
+        let mut decode = self.provider.max_output_tokens;
+        if room == 0 || decode == 0 {
             return Err(CompactError::Failed("System instructions and tools leave no room for a summary. Choose a larger context window.".into()));
         }
         let prompt = compact::text_tokens(compact::PROMPT) + 16;
         let system = compact::text_tokens(&self.session.meta.system);
-        // Preserve the cacheable prefix when it fits. Otherwise summarize a bounded
-        // transcript with no tool schemas, without first sending a known oversized request.
+        // Keep enough source material even if the configured output exceeds the window.
+        // This reserve sizes the transcript only; the actual input determines output room.
+        let reserve = decode.min(room.div_ceil(2));
         let plain_limit = capacity
-            .saturating_sub(system + prompt + decode + 64)
+            .saturating_sub(system + prompt + reserve + 64)
             .saturating_mul(2) as usize;
-        let mut text_budget = (reason == CompactReason::Overflow
-            || self.input_tokens().saturating_add(prompt + decode) > capacity)
-            .then_some(plain_limit);
+        let available = capacity.saturating_sub(self.input_tokens().saturating_add(prompt));
+        let mut text_budget =
+            (reason == CompactReason::Overflow || available < decode).then_some(plain_limit);
         let transcript = std::cell::OnceCell::new();
         loop {
             if stop.is_cancelled() {
@@ -1161,7 +1156,8 @@ impl Agent {
             // A character cap is not a token cap (especially for non-ASCII input).
             if let Some(budget) = text_budget {
                 let input = system + compact::estimate_tokens(&history);
-                if input + decode > capacity || budget == 0 {
+                let available = capacity.saturating_sub(input);
+                if available < reserve.min(decode) || budget == 0 {
                     if budget < 2 {
                         return Err(CompactError::Failed(
                             "No room for the summary prompt in this context window.".into(),
@@ -1170,6 +1166,7 @@ impl Agent {
                     text_budget = Some(budget / 2);
                     continue;
                 }
+                decode = decode.min(available);
             }
             let request = self.request(&history, decode, text_budget.is_some());
             let (end, reply) = self
@@ -1281,8 +1278,7 @@ struct StreamTimeouts {
 /// Sends a request and feeds the response to `parser`, until it ends, fails
 /// or `interrupted` resolves. Returning drops the connection.
 async fn stream_reply(
-    client: &reqwest::Client,
-    request: &HttpRequest,
+    prepare: impl Future<Output = Result<reqwest::RequestBuilder, ProviderError>>,
     timeouts: StreamTimeouts,
     protocol: Protocol,
     parser: &mut dyn Parser,
@@ -1290,12 +1286,21 @@ async fn stream_reply(
     mut on_update: impl FnMut(Update),
 ) -> SampleEnd {
     tokio::pin!(interrupted);
+    // Waiting for a local upload slot is cancellable and must not trigger a network retry.
+    let builder = tokio::select! {
+        biased;
+        signal = &mut interrupted => return SampleEnd::Cut(signal),
+        result = prepare => match result {
+            Ok(builder) => builder,
+            Err(error) => return SampleEnd::Failed(error),
+        },
+    };
     let mut window = timeouts.first_token;
     let mut deadline = tokio::time::Instant::now() + window;
     let mut stream = tokio::select! {
         biased;
         signal = &mut interrupted => return SampleEnd::Cut(signal),
-        stream = transport::open(client, request, window) => match stream {
+        stream = transport::send(builder, window) => match stream {
             Ok(stream) => stream,
             Err(error) => return SampleEnd::Failed(error),
         },
@@ -1559,8 +1564,7 @@ mod tests {
             );
             let mut parser = provider::parser(p.protocol);
             let end = stream_reply(
-                &client,
-                &request,
+                transport::prepare(&client, &request, false),
                 StreamTimeouts {
                     first_token: timeout,
                     stream_idle: timeout,

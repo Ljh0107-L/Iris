@@ -1,6 +1,6 @@
 {
   "name": "iris",
-  "version": "2.0.2",
+  "version": "2.0.3",
   "description": "A coding agent for this Mac",
   "private": true,
   "type": "module",

@@ -132,8 +132,7 @@ async fn live_cache_comparison() -> Result<(), String> {
             let mut parser = provider::parser(p.protocol);
             let timeout = Duration::from_secs(45);
             let end = stream_reply(
-                &client,
-                &req,
+                transport::prepare(&client, &req, child),
                 StreamTimeouts {
                     first_token: timeout,
                     stream_idle: timeout,

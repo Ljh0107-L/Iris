@@ -544,6 +544,38 @@ async fn tool_images_bound_pixels_and_bytes_before_entering_history() {
 }
 
 #[tokio::test]
+async fn large_opaque_tool_pngs_get_a_smaller_copy_without_resizing() {
+    let f = fixture();
+    let path = f.temp.path().join("plot.png");
+    let mut state = 1u32;
+    let mut image = image::RgbaImage::from_fn(400, 320, |_, _| {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        let [r, g, b, _] = state.to_be_bytes();
+        image::Rgba([r / 8, g / 8, b / 8, 255])
+    });
+    image.save(&path).unwrap();
+    let original = std::fs::read(&path).unwrap();
+    assert!((128 * 1024..768 * 1024).contains(&original.len()));
+    let result = f.call("view_image", json!({"path": "plot.png"})).await;
+    let copy = &result.images[0];
+    assert_eq!(copy.media_type, "image/jpeg");
+    let bytes = iris::util::decode_base64_strict(&copy.data).unwrap();
+    assert!(bytes.len() <= original.len() * 3 / 4);
+    let decoded = image::load_from_memory(&bytes).unwrap();
+    assert_eq!((decoded.width(), decoded.height()), image.dimensions());
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+
+    image.get_pixel_mut(0, 0)[3] = 0;
+    image.save(&path).unwrap();
+    let result = f.call("view_image", json!({"path": "plot.png"})).await;
+    assert_eq!(result.images[0].media_type, "image/png");
+    assert_eq!(
+        iris::util::decode_base64_strict(&result.images[0].data).unwrap(),
+        std::fs::read(&path).unwrap()
+    );
+}
+
+#[tokio::test]
 async fn read_file_and_view_image_load_single_and_multiple_images() {
     let f = fixture();
     // Write real valid PNG (12x8) and real valid GIF (4x3), plus a truncated fake PNG and a binary file.

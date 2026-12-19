@@ -215,14 +215,13 @@ pub fn decode_and_normalize_image(
         .sqrt()
         .min(f64::from(max_side) / f64::from(ow.max(oh)));
     let oversized = scale < 1.0;
-    // Gemini does not accept `image/gif` and OpenAI rejects animated GIFs, so GIFs always
-    // normalize to a clean still PNG frame; upright compact PNG/JPEG/WebP pass through losslessly.
+    // Gemini does not accept `image/gif` and OpenAI rejects animated GIFs.
     let needs_reencode = is_gif
         || orientation != image::metadata::Orientation::NoTransforms
         || oversized
         || raw_bytes.len() > MAX_ENCODED_IMAGE_BYTES;
 
-    let (media_type, bytes) = if needs_reencode {
+    let (mut media_type, mut bytes) = if needs_reencode {
         if oversized {
             let scaled = |dim| ((f64::from(dim) * scale) as u32).max(1);
             decoded = decoded.resize_exact(
@@ -251,6 +250,21 @@ pub fn decode_and_normalize_image(
     } else {
         (format.to_mime_type(), Cow::Borrowed(raw_bytes))
     };
+
+    // Every subsequent request replays these bytes. Compare once, before recording
+    // the result, so retries and resumed conversations keep an identical prefix.
+    if media_type == "image/png"
+        && bytes.len() >= 128 * 1024
+        && (!decoded.color().has_alpha()
+            || decoded
+                .as_rgba8()
+                .is_some_and(|img| img.pixels().all(|p| p[3] == 255)))
+        && let Ok(jpeg) = encode_jpeg(&decoded.to_rgb8(), 90)
+        && jpeg.len() <= bytes.len() * 3 / 4
+    {
+        media_type = "image/jpeg";
+        bytes = Cow::Owned(jpeg);
+    }
 
     let (fw, fh) = (decoded.width(), decoded.height());
     let size = bytes.len();

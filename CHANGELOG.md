@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.0.3
+
+- Conversation summaries can use the model's full configured output budget instead of stopping at 4,096 tokens. Iris shortens the source transcript when needed to make room.
+- Large child-session requests upload two at a time. Root conversations and small requests skip the queue, and a child releases its slot before waiting for the reply.
+- New large, opaque PNGs from tools use a same-resolution JPEG copy when it saves at least 25%. Original files, user attachments and existing history are unchanged.
+
 ## 2.0.2
 
 - Existing conversations use a saved provider key and settings on their next request, without interrupting a reply in progress.

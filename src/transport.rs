@@ -2,8 +2,10 @@
 
 use std::time::Duration;
 
+use bytes::Bytes;
 use futures_util::StreamExt;
 use futures_util::stream::BoxStream;
+use tokio::sync::Semaphore;
 
 use crate::provider::{HttpRequest, SseEvent};
 use crate::retry::ProviderError;
@@ -127,18 +129,65 @@ pub fn client(base_url: &str) -> Result<reqwest::Client, String> {
     builder.build().map_err(|error| error.to_string())
 }
 
+// Large parallel child turns otherwise compete for the same uplink. Keep interactive
+// sessions and small requests out of this queue.
+const LARGE_UPLOAD: usize = 512 * 1024;
+static CHILD_UPLOADS: Semaphore = Semaphore::const_new(2);
+
+pub(crate) async fn prepare(
+    client: &reqwest::Client,
+    request: &HttpRequest,
+    child: bool,
+) -> Result<reqwest::RequestBuilder, ProviderError> {
+    let body = serde_json::to_vec(&request.body)
+        .map_err(|error| ProviderError::fatal(error.to_string()))?;
+    let mut builder = client.post(&request.url);
+    for (name, value) in &request.headers {
+        builder = builder.header(name, value);
+    }
+    if !child
+        || body.len() < LARGE_UPLOAD
+        || request.headers.iter().any(|(name, _)| {
+            name.eq_ignore_ascii_case("content-length")
+                || name.eq_ignore_ascii_case("transfer-encoding")
+        })
+    {
+        return Ok(builder.body(body));
+    }
+
+    let permit = CHILD_UPLOADS
+        .acquire()
+        .await
+        .expect("upload queue is never closed");
+    // Drop the permit when HTTP has consumed the body (or the request is cancelled),
+    // not when the server sends headers, which can take the whole inference time.
+    let mut bytes = Bytes::from(body);
+    let len = bytes.len();
+    let mut permit = Some(permit);
+    let chunks = futures_util::stream::iter(std::iter::from_fn(move || {
+        let chunk = bytes.split_to(bytes.len().min(64 * 1024));
+        if bytes.is_empty() {
+            permit.take();
+        }
+        (!chunk.is_empty()).then_some(Ok::<_, std::io::Error>(chunk))
+    }));
+    Ok(builder
+        .header(reqwest::header::CONTENT_LENGTH, len)
+        .body(reqwest::Body::wrap_stream(chunks)))
+}
+
 pub async fn open(
     client: &reqwest::Client,
     request: &HttpRequest,
     idle: Duration,
 ) -> Result<EventStream, ProviderError> {
-    let mut builder = client.post(&request.url).body(
-        serde_json::to_vec(&request.body)
-            .map_err(|error| ProviderError::fatal(error.to_string()))?,
-    );
-    for (name, value) in &request.headers {
-        builder = builder.header(name, value);
-    }
+    send(prepare(client, request, false).await?, idle).await
+}
+
+pub(crate) async fn send(
+    builder: reqwest::RequestBuilder,
+    idle: Duration,
+) -> Result<EventStream, ProviderError> {
     let response = tokio::time::timeout(idle, builder.send())
         .await
         .map_err(|_| {
@@ -182,6 +231,61 @@ pub async fn open(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn large_child_uploads_release_slots_before_response_headers() {
+        use futures_util::FutureExt;
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut request = HttpRequest {
+            url: format!("http://{}", listener.local_addr().unwrap()),
+            headers: vec![],
+            body: serde_json::json!("x".repeat(LARGE_UPLOAD)),
+        };
+        let client = client(&request.url).unwrap();
+        let first = prepare(&client, &request, true).await.unwrap();
+        let second = prepare(&client, &request, true).await.unwrap();
+        assert!(prepare(&client, &request, true).now_or_never().is_none());
+        // Neither a root turn nor a small child request waits behind these two.
+        assert!(matches!(
+            prepare(&client, &request, false).now_or_never(),
+            Some(Ok(_))
+        ));
+        let large = request.body.take();
+        assert!(matches!(
+            prepare(&client, &request, true).now_or_never(),
+            Some(Ok(_))
+        ));
+        request.body = large;
+
+        let sending = tokio::spawn(first.send());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(socket);
+            let mut headers = String::new();
+            while !headers.ends_with("\r\n\r\n") {
+                assert_ne!(reader.read_line(&mut headers).await.unwrap(), 0);
+            }
+            let expected = serde_json::to_vec(&request.body).unwrap();
+            assert!(
+                headers
+                    .to_lowercase()
+                    .contains(&format!("content-length: {}\r\n", expected.len()))
+            );
+            let mut body = vec![0; expected.len()];
+            reader.read_exact(&mut body).await.unwrap();
+            assert!(body == expected);
+            // The server hasn't replied yet, but the next upload can already start.
+            let next = prepare(&client, &request, true).await.unwrap();
+            assert!(!sending.is_finished());
+            drop((next, second));
+            assert_eq!(CHILD_UPLOADS.available_permits(), 2);
+        })
+        .await
+        .unwrap();
+        sending.abort();
+    }
 
     #[test]
     fn empty_data_is_an_event_but_a_lone_event_name_is_not() {
