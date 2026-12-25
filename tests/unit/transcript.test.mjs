@@ -325,6 +325,30 @@ test('plans follow the latest turn before its footer, steering does not split a 
   assert.deepEqual(listsAtTurnEnd([...blocks, plan('completed')]), [first, steer, latest, footer, next, footer]);
 });
 
+test('an interrupted plan stays in the stopped turn until the agent writes one again', () => {
+  const plan = (...states) => ({ kind: 'todos', call: { arguments: { todos: states.map(status => ({ status })) } } });
+  const first = { kind: 'user' }, next = { kind: 'user' }, last = { kind: 'user' };
+  const work = { kind: 'work' }, footer = { kind: 'changes' }, stop = { kind: 'notice', interrupted: true };
+  const left = plan('completed', 'in_progress'), again = plan('in_progress');
+  // Written in the stopped turn, or carried into it from an earlier one.
+  assert.deepEqual(listsAtTurnEnd([first, left, work, stop, footer]), [first, work, left, stop, footer]);
+  assert.deepEqual(listsAtTurnEnd([first, left, work, stop, footer, next, work, last]), [first, work, left, stop, footer, next, work, last]);
+  assert.deepEqual(listsAtTurnEnd([first, left, next, work, stop, last]), [first, next, work, left, stop, last]);
+  assert.deepEqual(listsAtTurnEnd([first, left, stop, next, again, work, last]), [first, left, stop, next, work, last, again]);
+  // An empty plan clears the list, also one left by an earlier turn.
+  assert.deepEqual(listsAtTurnEnd([first, left, work, plan(), next]), [first, work, next]);
+
+  const t = run([entry(1, user('go')), entry(2, assistant([
+    { type: 'tool_call', id: 'plan', name: 'update_plan', arguments: '{"plan":[{"step":"check","status":"in_progress"}]}' },
+  ])), entry(3, result('plan', 'Plan updated.')), entry(4, user('[The user interrupted the previous turn.]', 'interrupted'))]);
+  const view = state => { const tools = finishedTools(state.entries); return streamBlocks(committedBlocks(state.entries, state.notes, tools), state, tools); };
+  assert.deepEqual(view(t).blocks.map(b => b.kind), ['user', 'todos', 'notice']);
+  // Nothing says the stopped plan is being carried out while the next message is answered.
+  const asked = run([{ type: 'turn_start' }, entry(5, user('never mind')), { type: 'text_delta', text: 'Fine.' }], t);
+  assert.deepEqual(view(asked).blocks.map(b => b.kind), ['user', 'todos', 'notice', 'user', 'text']);
+  assert.equal(view(asked).plan, null);
+});
+
 test('folded diff counts match expanded lines for writes, blank lines and final newline edits', () => {
   const hunks = [
     { oldText: null, newText: 'file\n\n' },

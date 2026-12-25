@@ -23,7 +23,11 @@ pub fn update_plan(arguments: &Value) -> ToolOutput {
     {
         return ToolOutput::error("at most one plan step may be in_progress");
     }
-    ToolOutput::ok("Plan updated.")
+    ToolOutput::ok(if steps.is_empty() {
+        "Plan cleared."
+    } else {
+        "Plan updated."
+    })
 }
 
 /// Waits for the user, giving up when the turn stops or a message arrives.

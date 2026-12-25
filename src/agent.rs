@@ -31,6 +31,8 @@ use crate::tools::{self, CallContext, ToolOutput, Toolbox};
 use crate::transport;
 
 pub const INTERRUPTED_NOTE: &str = "[The user interrupted the previous turn. Act on their next correction or request to continue. Keep the interrupted task paused during unrelated questions and automatic wake-ups. Commands can continue in the background. Check what ran before repeating a call.]";
+const PLAN_LEFT_NOTE: &str = "Your task list was left unfinished, and new turns do not show it. If you resume that work, first call update_plan with the steps as they stand now.";
+const PLAN_STEER_NOTE: &str = "[Your task list still has unfinished steps. If the user's new message changes them, call update_plan before going on: send the steps as they stand now, or an empty plan if that work is dropped.]";
 const CUT_OFF_NOTE: &str = "[Your reply was cut off by the output limit. Continue from where it stopped. If you were writing a tool call, split the work into smaller calls.]";
 
 const MAX_CUT_OFF_CONTINUATIONS: u32 = 3;
@@ -408,14 +410,44 @@ impl Agent {
 
     /// What the model is told after a stop, with what is still running.
     fn interrupted_note(&self) -> String {
-        let running = self.toolbox.tasks.running_lines();
-        if running.is_empty() {
-            return INTERRUPTED_NOTE.into();
+        let mut note = String::from(INTERRUPTED_NOTE);
+        if self.plan_is_open() {
+            note.push_str(&format!("\n\n{PLAN_LEFT_NOTE}"));
         }
-        format!(
-            "{INTERRUPTED_NOTE}\n\nStill running in the background:\n- {}",
-            running.join("\n- ")
-        )
+        let running = self.toolbox.tasks.running_lines();
+        if !running.is_empty() {
+            note.push_str(&format!(
+                "\n\nStill running in the background:\n- {}",
+                running.join("\n- ")
+            ));
+        }
+        note
+    }
+
+    /// Whether the user is shown a task list with steps left: the latest one,
+    /// unless they interrupted after it was written.
+    fn plan_is_open(&self) -> bool {
+        self.session
+            .history()
+            .iter()
+            .rev()
+            .find_map(|entry| match entry {
+                Entry::User {
+                    kind: UserKind::Interrupted,
+                    ..
+                } => Some(false),
+                Entry::Assistant(reply) => {
+                    let call = reply
+                        .tool_calls()
+                        .filter(|c| c.name == "update_plan")
+                        .last()?;
+                    let arguments = call.parsed().ok()?;
+                    let steps = arguments["plan"].as_array()?;
+                    Some(steps.iter().any(|step| step["status"] != "completed"))
+                }
+                _ => None,
+            })
+            .unwrap_or(false)
     }
 
     fn deliver_news(&mut self) -> Result<(), String> {
@@ -582,8 +614,13 @@ impl Agent {
     }
 
     fn deliver_steers(&mut self) -> Result<(), String> {
+        let mut steered = false;
         for message in self.control.take_steers() {
+            steered |= message.kind(UserKind::Steer) == UserKind::Steer;
             self.deliver_message(message, UserKind::Steer)?;
+        }
+        if steered && self.plan_is_open() {
+            self.append_user(PLAN_STEER_NOTE.into(), UserKind::Notice, Vec::new())?;
         }
         Ok(())
     }

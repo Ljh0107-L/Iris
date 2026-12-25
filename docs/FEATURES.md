@@ -55,7 +55,8 @@
 |---|---|---|
 | 文件面板（查看、下载） | 完成 | `tests/rust/daemon_workspace.rs::files_are_listed_read_and_found` `tests/ui/workspace.ui.mjs::the file pane, downloads and the terminal` |
 | 贴图和附件 | 完成 | `tests/rust/daemon_workspace.rs::images_reach_every_protocol` `tests/ui/workspace.ui.mjs::attachments and plain text without command prefixes` |
-| 斜杠开头的消息按原文发送 | 完成 | `tests/rust/daemon_workspace.rs::slash_text_is_literal_even_when_a_matching_file_exists` |
+| `/compact` 手动压缩，运行中或没有对话时说明原因并保留输入 | 完成 | `tests/ui/sessions.ui.mjs::model services, the Keychain, switching models, context and compaction` `tests/ui/delegation.ui.mjs::an interrupted task list stays behind, and an empty one is taken down` |
+| 其他斜杠开头的消息按原文发送 | 完成 | `tests/rust/daemon_workspace.rs::slash_text_is_literal_even_when_a_matching_file_exists` |
 | 内核支持显式运行命令，输入框不解析特殊前缀 | 完成 | `tests/rust/daemon_workspace.rs::a_command_of_your_own_runs_without_the_model_and_is_remembered` `tests/ui/workspace.ui.mjs::attachments and plain text without command prefixes` |
 | 终端面板 | 完成 | `tests/rust/daemon_workspace.rs::the_terminal_runs_a_shell_and_survives_reconnecting` `tests/ui/workspace.ui.mjs::the file pane, downloads and the terminal` |
 
@@ -66,6 +67,7 @@
 | 不询问权限：改文件、跑命令直接执行 | 完成 | `tests/ui/delegation.ui.mjs::a question and the task list, with nothing to allow first` |
 | 提问等待时停止或插话 | 完成 | `tests/rust/agent_powers.rs::stopping_or_sending_a_message_ends_a_waiting_question` |
 | 任务列表 | 完成 | `tests/rust/agent_powers.rs::the_agent_asks_and_keeps_a_task_list` `tests/ui/delegation.ui.mjs::a question and the task list, with nothing to allow first` |
+| 打断后任务列表留在那一轮；打断和插话都提醒模型更新或清空列表 | 完成 | `tests/rust/interrupt.rs::a_task_list_left_behind_is_brought_up_to_date` `tests/unit/transcript.test.mjs::an interrupted plan stays in the stopped turn until the agent writes one again` `tests/ui/delegation.ui.mjs::an interrupted task list stays behind, and an empty one is taken down` |
 | 向用户提问 | 完成 | `tests/rust/agent_powers.rs::the_agent_asks_and_keeps_a_task_list` `tests/ui/delegation.ui.mjs::a question and the task list, with nothing to allow first` |
 | 回退对话和文件 | 完成 | `tests/rust/agent_powers.rs::going_back_restores_the_conversation_and_the_files` `tests/ui/delegation.ui.mjs::going back restores the conversation and the files` |
 | 抓网页 | 完成 | `tests/rust/agent_powers.rs::pages_are_fetched_as_text` |

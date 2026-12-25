@@ -175,7 +175,7 @@ function SessionTranscript({ session, finished, baseBlocks, activityKey }) {
 const SessionDock = memo(function SessionDock({ session }) {
   // Subscribe only to coarse turn/queue fields so streaming deltas never re-render the composer.
   const dock = useTranscript(session.id, t => ({
-    running: Boolean(t?.running),
+    running: Boolean(t?.running || t?.compacting),
     pending: (t?.queue?.steers?.length ?? 0) + (t?.queue?.followups?.length ?? 0),
   }));
   const onSubmit = useCallback((text, options) => sendMessage(session.id, text, options), [session.id]);

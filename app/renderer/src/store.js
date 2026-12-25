@@ -336,14 +336,19 @@ export function composed(text, attachments = []) {
 
 export const replyAsk = (id, ask, reply) => api('session.reply', { id, ask, reply });
 
+// The one command of the message box; any other text goes to the agent as it was typed.
+const isCompact = (text, attachments = []) => text === '/compact' && !attachments.length;
+
 /** Enter steers a running turn; Tab waits for the turn to end. */
 export async function sendMessage(id, text, { queue = false, attachments = [] } = {}) {
   requestFollow(id);
+  if (isCompact(text, attachments)) return whileSending(id, () => api('session.compact', { id }));
   const send = () => api('session.send', { id, ...composed(text, attachments), mode: queue ? 'queue' : 'send' });
   return state.transcripts[id]?.running ? send() : whileSending(id, send);
 }
 
 export async function startSession(text, options) {
+  if (isCompact(text, options?.attachments)) throw new Error('There is nothing to compact yet.');
   const { cwd, provider, model, thinking, speed } = state.draft;
   const { warnings = [], ...info } = await api('sessions.create', { cwd, ...(provider ? { provider } : {}), ...(model ? { model } : {}), thinking, ...(speed ? { speed } : {}) });
   if (cwd && state.draft.cwd === cwd) setDraft({ cwd: null });

@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.1.1
+
+- After you press Esc, an unfinished task list stays in the interrupted turn instead of following every later one. The agent is told to send an updated list if it resumes that work.
+- When you send a message while the agent works through a task list, it is reminded to update the list or clear it.
+- Send `/compact` to replace the conversation history with a summary. Press Esc to cancel. It is the only command; any other text that starts with a slash goes to the agent as typed.
+
 ## 2.1.0
 
 - Code search now uses bundled ripgrep. No separate installation is required. Content and file-name searches respect `.gitignore` and `.ignore` and stop at the result limit.

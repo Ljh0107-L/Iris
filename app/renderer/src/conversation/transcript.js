@@ -372,7 +372,7 @@ export function committedBlocks(entries, rawNotes, tools) {
       } else if (entry.kind === 'shell') {
         push({ kind: 'shell', key: `s${id}`, entryId: id, ...shellRun(entry.text) });
       } else if (entry.kind === 'interrupted') {
-        push({ kind: 'notice', key: `i${id}`, text: 'Interrupted' });
+        push({ kind: 'notice', key: `i${id}`, text: 'Interrupted', interrupted: true });
       } else if (entry.kind === 'summary') {
         push({ kind: 'compaction', key: `c${id}`, entryId: id, summary: entry.text });
       } else if (/instruction files (changed|were removed)/.test(entry.text)) push({ kind: 'notice', key: `m${id}`, text: 'Project instructions changed' });
@@ -507,40 +507,35 @@ export function collapseWork(blocks) {
   return out;
 }
 
-// A turn's task list stands at the end of the turn.
 // A turn's task list stands at the end of the turn, under what was done and said (as the latest state of the
 // work, it reads last), and once: a list updated again in the same turn is shown as it stands now. Once all
-// its steps are done, it is not shown at all. A message sent into the turn under way (steered) is part of the turn.
-// The latest list, while steps of it are left and its run was stopped (or failed, or goes on), is the plan as it
-// stands: it is carried to the end of the latest turn (it is shown again), not left behind where it
-// was written, until a later run finishes (`completedAfter`: when the latest run that finished began). A list of a
-// run that finished stays where it was left, done or not: the agent ended there.
-export function listsAtTurnEnd(blocks, { completedAfter = null } = {}) {
+// its steps are done, or the agent cleared it, it is not shown at all. A message sent into the turn under way
+// (steered) is part of the turn.
+// The latest list, while steps of it are left, is carried to the end of the latest turn, until you interrupt:
+// it then stays above "Interrupted", as it stood, and later turns show a list again once the agent writes one.
+export function listsAtTurnEnd(blocks) {
   const latest = blocks.findLastIndex(b => b.kind === 'todos');
   if (latest < 0) return blocks;
-  const opens = block => (block.kind === 'user' && !block.steer) || block.kind === 'continued' || block.opens === true;
-  const todosOf = list => list?.call?.arguments?.todos;
-  const done = list => { const todos = todosOf(list); return Array.isArray(todos) && todos.length > 0 && todos.every(todo => todo?.status === 'completed'); };
-  const lastTurn = blocks.findLastIndex(opens) + 1;
-  // (A list not read yet, of an earlier page, is left where it is: whether steps of it are left is not known.)
-  const open = list => !['stop', 'length'].includes(list.ended) && !(completedAfter != null && list.at != null && completedAfter > list.at);
-  const carried = latest < lastTurn && Array.isArray(todosOf(blocks[latest])) && !done(blocks[latest]) && open(blocks[latest]) ? blocks[latest] : null;
+  const opens = block => (block.kind === 'user' && !block.steer) || block.opens === true;
+  const done = list => list.call.arguments.todos.every(todo => todo.status === 'completed');
+  const carried = done(blocks[latest]) ? null : blocks[latest];
+  const stopped = blocks.findIndex((b, i) => i > latest && b.interrupted);
   const out = [];
   let list = null, footer = null;
   const flush = () => {
-    // A list whose every step is done has served its purpose: it goes (as the agent's plan does once carried out).
     if (list && !done(list)) out.splice(footer ?? out.length, 0, list);
     list = footer = null;
   };
-  for (const block of blocks) {
-    if (opens(block)) flush();
+  blocks.forEach((block, i) => {
+    if (i === stopped) list ??= carried;
+    if (opens(block) || block.interrupted) flush();
     if (block.kind === 'todos') list = block === carried ? null : block;
     else {
       if (block.kind === 'changes') footer ??= out.length;
       out.push(block);
     }
-  }
-  list ??= carried;
+  });
+  if (stopped < 0) list ??= carried;
   flush();
   return out;
 }

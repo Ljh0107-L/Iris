@@ -410,3 +410,77 @@ async fn stopping_while_polling_leaves_a_background_command_running() {
     harness.assert_clean();
     harness.toolbox.processes.kill_all();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_list_left_behind_is_brought_up_to_date() {
+    const LEFT: &str = "Your task list was left unfinished";
+    const CHANGED: &str = "Your task list still has unfinished steps";
+    let plan = |status: &str| {
+        call(
+            "update_plan",
+            json!({"plan": [{"step": "Build", "status": status}]}),
+        )
+    };
+    let mut harness = Harness::new(Protocol::Anthropic).await;
+    // Stopped with steps left: the model is told once, with the next message.
+    harness.server.push(reply(vec![plan("in_progress")]));
+    harness
+        .server
+        .push(reply(vec![text("building")]).pause_at(Point::Text));
+    harness.start("build it");
+    harness.server.wait_paused(1).await;
+    harness.control.stop();
+    harness.idle().await;
+    harness
+        .server
+        .push(reply(vec![text("fine")]).pause_at(Point::Text));
+    harness.start("never mind");
+    harness.server.wait_paused(2).await;
+    assert!(harness.last_body().to_string().contains(LEFT));
+    // That list is gone already: a message sent now has nothing to change.
+    fire(&harness, Signal::Steer);
+    harness.idle().await;
+    assert!(!harness.last_body().to_string().contains(CHANGED));
+
+    // A message into a turn that works through a list asks for the list too.
+    harness.server.push(reply(vec![plan("pending")]));
+    harness
+        .server
+        .push(reply(vec![text("working")]).pause_at(Point::Text));
+    harness.start("build it again");
+    harness.server.wait_paused(3).await;
+    harness
+        .server
+        .push(reply(vec![call("update_plan", json!({"plan": []}))]));
+    harness.server.push(reply(vec![text("dropped")]));
+    harness.control.steer(STEER);
+    harness.idle().await;
+    let body = harness.last_body().to_string();
+    assert_eq!(body.matches(CHANGED).count(), 1);
+    assert!(body.find(STEER) < body.find(CHANGED));
+    assert!(body.contains("Plan cleared."));
+
+    // Cleared or done, a list needs no word.
+    for steps in [json!([]), json!([{"step": "Build", "status": "completed"}])] {
+        harness
+            .server
+            .push(reply(vec![call("update_plan", json!({"plan": steps}))]));
+        harness
+            .server
+            .push(reply(vec![text("more")]).pause_at(Point::Text));
+        let paused = harness.server.bodies().len();
+        harness.start("go on");
+        while harness.server.bodies().len() < paused + 2 {
+            settle().await;
+        }
+        settle().await;
+        harness.control.stop();
+        harness.idle().await;
+    }
+    harness.server.push(reply(vec![text("ok")]));
+    harness.run("bye").await;
+    let body = harness.last_body().to_string();
+    assert_eq!(body.matches(LEFT).count(), 1);
+    assert_eq!(body.matches(CHANGED).count(), 1);
+    harness.assert_clean();
+}

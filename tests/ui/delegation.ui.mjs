@@ -45,6 +45,54 @@ test('a question and the task list, with nothing to allow first', async t => {
   w.check();
 });
 
+test('an interrupted task list stays behind, and an empty one is taken down', async t => {
+  const w = await world();
+  t.after(() => w.close());
+  const page = await w.launch();
+  const { provider } = w;
+  const list = transcript(page).getByRole('region', { name: 'Task checklist' });
+  const plan = (...steps) => call('update_plan', { plan: steps.map(([step, status]) => ({ step, status })) });
+  const kinds = () => transcript(page).locator('.history-virtual-row').evaluateAll(rows => rows.map(row => row.dataset.blockKind));
+  // Nothing to compact before a conversation starts: no session is made for it.
+  await send(page, '/compact');
+  await page.locator('.toast.error', { hasText: 'nothing to compact' }).waitFor();
+  assert.equal(await composer(page).inputValue(), '/compact');
+
+  provider.push([plan(['Dig the hole', 'in_progress'], ['Fill it', 'pending'])]);
+  provider.push([text('Digging now.')], { pauseAt: 'text' });
+  await send(page, 'plant a tree');
+  await provider.waitForPause(1);
+  await list.getByText('Dig the hole').waitFor();
+  await composer(page).press('Escape');
+  await transcript(page).getByText('Interrupted', { exact: true }).waitFor();
+  await settled(page);
+  provider.push([text('I will leave it to you.')], { pauseAt: 'text' });
+  await send(page, 'no need, I will do it');
+  await provider.waitForPause(2);
+  await seen(page, 'I will leave');
+  assert.equal(await list.locator('.todo-ring').count(), 0, 'a stopped step does not look under way');
+  provider.release();
+  await seen(page, 'leave it to you.');
+  await settled(page);
+  assert.deepEqual((await kinds()).slice(-4), ['todos', 'notice', 'user', 'text']);
+  await shots(page, 'stage4-tasks-interrupted');
+
+  // A message into a turn with a list: the agent takes the list down.
+  provider.push([plan(['Water the lawn', 'in_progress'])]);
+  provider.push([text('Watering.')], { pauseAt: 'text' });
+  await send(page, 'water the lawn');
+  await provider.waitForPause(3);
+  await list.getByText('Water the lawn').waitFor();
+  provider.push([plan()]);
+  provider.push([text('Left the lawn alone.')]);
+  await send(page, 'it rains, drop that');
+  await seen(page, 'Left the lawn alone.');
+  await settled(page);
+  assert.equal(await list.getByText('Water the lawn').count(), 0);
+  assert.match(JSON.stringify(provider.requests.at(-2).body.messages), /it rains, drop that.*task list still has unfinished steps/s);
+  w.check();
+});
+
 test('going back restores the conversation and the files', async t => {
   const w = await world({ setup: ({ project }) => writeFileSync(join(project, 'a.txt'), 'before\n') });
   t.after(() => w.close());

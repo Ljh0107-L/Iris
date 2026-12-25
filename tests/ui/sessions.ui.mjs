@@ -447,14 +447,25 @@ test('model services, the Keychain, switching models, context and compaction', a
   await panel.getByRole('meter', { name: 'Context window used' }).waitFor();
   assert.deepEqual(await panel.getByRole('region').evaluateAll(list => list.map(el => el.getAttribute('aria-label'))), ['Context', 'TPS']);
 
-  provider.push([text('SUMMARY: said hello twice.')], { pauseAt: 'text' });
-  // Drive compaction through the daemon, without an input command or a menu item.
-  await page.evaluate(async () => {
-    const [session] = await window.iris.invoke('sessions.list');
-    await window.iris.invoke('session.compact', { id: session.id });
-  });
+  // /compact in the message box. Stopping it leaves the conversation as it was.
+  const rows = await transcript(page).locator('.history-virtual-row').count();
+  provider.push([text('Half a summary')], { pauseAt: 'text' });
+  await send(page, '/compact');
   await provider.waitForPause(1);
   await page.getByText('Compacting conversation').waitFor();
+  assert.equal(await composer(page).inputValue(), '');
+  await page.getByRole('button', { name: 'Stop', exact: true }).click();
+  await settled(page);
+  assert.equal(await transcript(page).locator('.history-virtual-row').count(), rows);
+  provider.push([text('SUMMARY: said hello twice.')], { pauseAt: 'text' });
+  await send(page, '/compact');
+  await provider.waitForPause(2);
+  await page.getByText('Compacting conversation').waitFor();
+  // Not twice at once: the command comes back to the box, with the reason.
+  await send(page, '/compact');
+  await page.locator('.toast.error', { hasText: 'wait for the current turn to finish' }).waitFor();
+  assert.equal(await composer(page).inputValue(), '/compact');
+  await composer(page).fill('');
   provider.release();
   await transcript(page).getByText('Conversation compacted').waitFor();
   await settled(page);

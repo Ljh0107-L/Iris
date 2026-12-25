@@ -878,7 +878,7 @@ function WorkingRow({ session, transcript, sending = false, step = null, readOnl
   const tokens = useMemo(() => Math.round((transcript.reply?.blocks ?? []).reduce(
     (n, b) => n + estimateTokens(b.text ?? b.arguments ?? ''), 0,
   )), [session.id, transcript.reply?.started_at, Math.floor(now / 250)]);
-  if (sending && !transcript.running) return <div className="working"><Spinner size={14} spectrum /><span className="shimmer">Thinking</span></div>;
+  if (sending && !transcript.running && !transcript.compacting) return <div className="working"><Spinner size={14} spectrum /><span className="shimmer">Thinking</span></div>;
   const startedAt = transcript.turn_started_at;
   const last = transcript.reply?.blocks.at(-1);
   const tools = Object.values(transcript.tools);
